@@ -160,10 +160,11 @@ impl Qwen3_5ModelRank {
         )?;
         Self::record_dump_f16(&self.stream, normed, vec![rows, h], "final_norm", dump)?;
         if rows <= self.max_tap_rows {
+            let total_taps = self.tap_layer_ids.len() + usize::from(self.tap_final_postnorm);
             if let Some(buf) = &self.tap_aux_bf16
-                && !self.tap_layer_ids.is_empty()
+                && total_taps > 0
             {
-                let cols = self.tap_layer_ids.len() * h;
+                let cols = total_taps * h;
                 let mut host = vec![0u16; rows * cols];
                 check_rc(
                     // SAFETY: tap capacity is bounded by max_tap_rows; host lives through synchronization.

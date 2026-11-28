@@ -379,6 +379,11 @@ impl Qwen3_5ModelRank {
     /// Call on every TP rank with identical arguments before any forward or
     /// graph capture, enforcing the same row capacity. Engine callers must also
     /// propagate configuration failures before dispatching any rank forward.
+    #[inline]
+    pub(crate) fn has_speculative_taps(&self) -> bool {
+        !self.tap_layer_ids.is_empty() || self.tap_final_postnorm
+    }
+
     pub fn configure_speculative_taps(
         &mut self,
         tap_layer_ids: &[usize],
@@ -407,6 +412,11 @@ impl Qwen3_5ModelRank {
             .any(|(i, &id)| id >= self.execution_plan.len() || tap_layer_ids[..i].contains(&id))
         {
             return Err(loader_err("tap layer ids must be unique and in range"));
+        }
+        if tap_final_postnorm && self.final_residual.exports_pre_norm_hidden() {
+            return Err(loader_err(
+                "final_postnorm speculative tap is incompatible with folded final-norm signs",
+            ));
         }
         if let Some(mhc) = self.cfg.mhc {
             for &id in tap_layer_ids {
@@ -452,7 +462,7 @@ impl Qwen3_5ModelRank {
                 .batched_decode_io
                 .ensure_pipeline_hidden_slot_ptr(0, self.cfg.hyper_hidden_size() * 2);
         }
-        if tap_layer_ids.is_empty() && !export_final_hidden && max_tap_rows == 0 {
+        if total_taps == 0 && !export_final_hidden && max_tap_rows == 0 {
             self.speculative_logits_rows = 0;
             self.speculative_logits = None;
         }

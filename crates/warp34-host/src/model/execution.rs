@@ -317,7 +317,7 @@ impl Qwen3_5Engine {
         if num_tokens > max_prefill_chunk
             && custom_positions.is_none()
             && dump_out.is_none()
-            && self.ranks[0].tap_layer_ids.is_empty()
+            && !self.ranks[0].has_speculative_taps()
             && self.ranks[0].last_final_hidden_f16.is_none()
             && self.ranks[0].pending_visual_splice.is_none()
         {

@@ -115,7 +115,7 @@ impl DFlash2Config {
                 model.quant,
                 QuantScheme::Unquantized
                     | QuantScheme::CompressedTensors {
-                        num_bits: 4,
+                        num_bits: 4 | 8,
                         symmetric: true,
                         ..
                     }
@@ -123,7 +123,7 @@ impl DFlash2Config {
         {
             return Err(loader_err_ctx(
                 "DFlash model config",
-                "unsupported quantized DFlash2 drafter; only compressed-tensors W4A16 / W4A16-HGPTQ or unquantized BF16/FP16 drafter weights are supported",
+                "unsupported quantized DFlash2 drafter; only compressed-tensors W4A16/W8A16 (incl. HGPTQ) or unquantized BF16/FP16 drafter weights are supported",
             ));
         }
         let dc = root.get("dflash_config").unwrap_or(&root);
@@ -167,9 +167,14 @@ impl DFlash2Config {
             0
         };
         let mut tap_final_postnorm = false;
-        if let Some(sources) = root.get("target_feature_sources").and_then(Value::as_array)
-            && !sources.is_empty()
+        if let Some(raw_sources) = root
+            .get("target_feature_sources")
+            .or_else(|| dc.get("target_feature_sources"))
         {
+            let sources = raw_sources
+                .as_array()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| loader_err("invalid DFlash target_feature_sources"))?;
             let mut numeric = Vec::with_capacity(sources.len());
             for (idx, item) in sources.iter().enumerate() {
                 if let Some(n) = item.as_u64().and_then(|v| usize::try_from(v).ok()) {
@@ -630,20 +635,27 @@ fn weight_arena_bytes(
                     .quant
                     .for_linear(&name)
                     .map_err(|e| loader_err_ctx("DFlash fused quantization", e.to_string()))?;
-                let signature = if matches!(quant, QuantScheme::Unquantized) {
-                    (false, 0, None)
-                } else {
-                    let s = a
-                        .tensor_info(&format!("{name}.weight_scale"))
-                        .map_err(|e| loader_err_ctx("DFlash fused scales", e.to_string()))?;
-                    let groups = s.shape.get(1).copied().unwrap_or(0);
-                    (
-                        true,
-                        groups,
-                        c.quant
-                            .input_hadamard(&name)
-                            .map_err(|e| loader_err_ctx("DFlash fused Hadamard", e.to_string()))?,
-                    )
+                let signature = match quant {
+                    QuantScheme::Unquantized => (0usize, 0usize, None),
+                    QuantScheme::CompressedTensors { num_bits, .. } => {
+                        let s = a
+                            .tensor_info(&format!("{name}.weight_scale"))
+                            .map_err(|e| loader_err_ctx("DFlash fused scales", e.to_string()))?;
+                        let groups = s.shape.get(1).copied().unwrap_or(0);
+                        (
+                            num_bits,
+                            groups,
+                            c.quant.input_hadamard(&name).map_err(|e| {
+                                loader_err_ctx("DFlash fused Hadamard", e.to_string())
+                            })?,
+                        )
+                    }
+                    _ => {
+                        return Err(loader_err_ctx(
+                            "unsupported DFlash linear quantization",
+                            name,
+                        ));
+                    }
                 };
                 if first.as_ref().is_some_and(|s| s != &signature) {
                     return Err(loader_err_ctx("mismatched fused DFlash projections", name));
@@ -910,10 +922,9 @@ impl DFlash2Rank {
         let rope_rows = capacity + cfg.block_size;
         let mut weights =
             DeviceArena::new_on_stream(t.device.device_id, total_weight_bytes, &t.stream)?;
-        let max_repack_bytes = (2 * i.max(q + 2 * kv))
-            .saturating_mul(h.saturating_mul(cfg.feature_count().max(1)))
-            .div_ceil(2)
-            .max(16 * 1024 * 1024);
+        let fc_max_bytes = h.saturating_mul(h.saturating_mul(cfg.feature_count().max(1)));
+        let layer_max_bytes = (2 * i).max(q + 2 * kv).saturating_mul(h);
+        let max_repack_bytes = fc_max_bytes.max(layer_max_bytes).max(16 * 1024 * 1024);
         let mut upload_ring =
             crate::cuda::PinnedUploadRing::new(t.device.device_id, max_repack_bytes, &t.stream)?;
         fn read(a: &SafetensorsArchive, name: &str, shape: &[usize]) -> Result<Vec<u16>> {
@@ -1048,10 +1059,18 @@ impl DFlash2Rank {
                     };
                     let hadamard_block = match c
                         .quant
-                        .input_hadamard(name)
+                        .input_hadamard_with_signs(name)
                         .map_err(|e| loader_err_ctx("DFlash input Hadamard rule", e.to_string()))?
                     {
-                        Some(block_size) => {
+                        Some((block_size, signs)) => {
+                            if signs.is_some() {
+                                return Err(loader_err_ctx(
+                                    "DFlash Hadamard input signs",
+                                    format!(
+                                        "input sign-flip vectors are not supported on DFlash2 '{name}'"
+                                    ),
+                                ));
+                            }
                             if !SUPPORTED_HADAMARD_BLOCKS.contains(&block_size)
                                 || !cs.is_multiple_of(block_size)
                                 || !cn.is_multiple_of(block_size)
@@ -3845,6 +3864,49 @@ mod memory_tests {
         let mut oob = parsed;
         oob.target_layers = vec![3, 27, 51, 56];
         assert!(oob.validate_target_taps(&target).is_err());
+
+        // Negative target_feature_sources cases must fail closed.
+        for bad_sources in [
+            serde_json::json!([]),
+            serde_json::json!("final_postnorm"),
+            serde_json::json!(["final_postnorm", 3, 27, 51, 54]),
+            serde_json::json!([3, 27, 51, 54, "unknown_source"]),
+            serde_json::json!([3, 27, 50, 54, "final_postnorm"]),
+        ] {
+            let mut bad = cfg.clone();
+            bad["target_feature_sources"] = bad_sources;
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(DFlash2Config::load(dir.path()).is_err());
+        }
+
+        // Pure W8A16 compressed-tensors drafter must load cleanly.
+        let mut w8 = cfg;
+        w8["quantization_config"] = serde_json::json!({
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "int",
+                        "symmetric": true,
+                        "strategy": "group",
+                        "group_size": 64
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&w8).unwrap(),
+        )
+        .unwrap();
+        assert!(DFlash2Config::load(dir.path()).is_ok());
     }
 }
 

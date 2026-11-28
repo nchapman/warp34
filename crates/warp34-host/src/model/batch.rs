@@ -1761,7 +1761,7 @@ impl Qwen3_5Engine {
                 .iter()
                 .all(|r| r.supports_cuda_graph_for_tokens_with_lora(total_q, lora_mode))
             && self.ranks.iter().all(|r| {
-                let taps_fit = (r.tap_layer_ids.is_empty() && r.last_final_hidden_f16.is_none())
+                let taps_fit = (!r.has_speculative_taps() && r.last_final_hidden_f16.is_none())
                     || total_q <= r.max_tap_rows;
                 r.current_pos_plane_stride == 0
                     && r.pending_visual_splice.is_none()

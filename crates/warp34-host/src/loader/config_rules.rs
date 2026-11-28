@@ -505,9 +505,8 @@ impl CompressedTensorRules {
                 }
             }
         }
-        if let Some(offline_hd) = offline
-            && Some(offline_hd) != input.as_ref().map(|(hd, _)| *hd)
-        {
+        let has_offline_rules = self.transforms.iter().any(|r| r.offline);
+        if has_offline_rules && offline != input.as_ref().map(|(hd, _)| *hd) {
             return Err(invalid(format!(
                 "inconsistent offline/input transform for {name}"
             )));
