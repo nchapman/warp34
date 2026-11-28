@@ -2990,14 +2990,34 @@ impl NativeProposer {
         }
 
         let comm = engine.tp2_comm.as_deref();
-        let use_graph = engine.use_cuda_graph;
         let outputs_res: Result<Vec<Vec<Vec<i32>>>> = {
             let Ranks::DFlash(rs) = &mut self.ranks else {
                 unreachable!()
             };
+            let use_graph = engine.use_cuda_graph && rs.iter().all(|r| !r.graph_oom_disabled());
             for r in rs.iter_mut() {
                 r.use_cuda_graph = use_graph;
             }
+            let run_eager = |rs: &mut [DFlash2Rank],
+                             already_prepared: bool|
+             -> Result<Vec<Vec<Vec<i32>>>> {
+                let pool = engine.tp_workers.clone();
+                crate::coordinated::run_tp_closures(
+                    pool.as_deref(),
+                    rs.iter_mut().zip(&engine.ranks).map(|(r, t)| {
+                        move || -> Result<Vec<Vec<i32>>> {
+                            t.device.make_current()?;
+                            if !already_prepared {
+                                r.prepare_batched_select_greedy_inputs_async(t, slots, anchors)?;
+                            }
+                            r.forward_batched_select_greedy_eager_async(t, b_reqs, comm)?;
+                            r.collect_batched_select_greedy_host(t, b_reqs)
+                        }
+                    }),
+                )
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+            };
             if use_graph {
                 use crate::coordinated::{ReplayPhase, replay_ranks};
                 let replay_res = replay_ranks(rs.len(), |phase, rank| {
@@ -3030,24 +3050,21 @@ impl NativeProposer {
                             );
                             std::process::abort();
                         }
-                        Err(error.source)
+                        if rs.iter().any(|r| r.graph_oom_disabled()) {
+                            // Graph capture hit low VRAM / OOM before Launch: disable batched
+                            // graphs symmetrically across ranks and finish this step eagerly.
+                            for r in rs.iter_mut() {
+                                r.set_graph_oom_disabled(true);
+                                r.use_cuda_graph = false;
+                            }
+                            run_eager(rs, true)
+                        } else {
+                            Err(error.source)
+                        }
                     }
                 }
             } else {
-                let pool = engine.tp_workers.clone();
-                crate::coordinated::run_tp_closures(
-                    pool.as_deref(),
-                    rs.iter_mut().zip(&engine.ranks).map(|(r, t)| {
-                        move || -> Result<Vec<Vec<i32>>> {
-                            t.device.make_current()?;
-                            r.prepare_batched_select_greedy_inputs_async(t, slots, anchors)?;
-                            r.forward_batched_select_greedy_eager_async(t, b_reqs, comm)?;
-                            r.collect_batched_select_greedy_host(t, b_reqs)
-                        }
-                    }),
-                )
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
+                run_eager(rs, false)
             }
         };
 

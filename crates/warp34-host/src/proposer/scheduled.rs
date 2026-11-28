@@ -1279,7 +1279,7 @@ impl NativeProposer {
             }
             Ranks::DFlash(_) => {
                 if batch_len >= 3 {
-                    self.k.min(5)
+                    self.k.min(7)
                 } else {
                     self.k
                 }

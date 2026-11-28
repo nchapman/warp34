@@ -2939,12 +2939,21 @@ impl DFlash2Rank {
         Ok(())
     }
 
+    pub fn graph_oom_disabled(&self) -> bool {
+        self.graph_io.oom_disabled
+    }
+
+    pub fn set_graph_oom_disabled(&mut self, disabled: bool) {
+        self.graph_io.oom_disabled = disabled;
+    }
+
     pub fn ensure_batched_select_greedy_graph(
         &mut self,
         t: &Qwen3_5ModelRank,
         batch_size: usize,
         comm: Option<&Tp2Collectives>,
     ) -> Result<()> {
+        const MIN_DFLASH_BATCH_GRAPH_HARD_VRAM_BYTES: usize = 64 * 1024 * 1024;
         if !(2..=MAX_DFLASH_DRAFT_BATCH).contains(&batch_size) {
             return Err(loader_err("invalid DFlash batch graph size"));
         }
@@ -2953,10 +2962,26 @@ impl DFlash2Rank {
         if self.batch_io.as_ref().unwrap().graphs[g_idx].is_some() {
             return Ok(());
         }
+        if self.graph_io.oom_disabled
+            || t.device.mem_info()?.0 < MIN_DFLASH_BATCH_GRAPH_HARD_VRAM_BYTES
+        {
+            self.graph_io.oom_disabled = true;
+            return Err(loader_err(
+                "insufficient free VRAM for DFlash batched CUDA Graph capture",
+            ));
+        }
         t.stream.synchronize()?;
-        let graph = CudaGraph::capture(&t.stream, || {
+        let graph = match CudaGraph::capture(&t.stream, || {
             self.enqueue_batched_select_greedy_body(t, batch_size, comm)
-        })?;
+        }) {
+            Ok(g) => g,
+            Err(e) => {
+                if e.code == 2 {
+                    self.graph_io.oom_disabled = true;
+                }
+                return Err(e);
+            }
+        };
         self.batch_io.as_mut().unwrap().graphs[g_idx] = Some(graph);
         Ok(())
     }

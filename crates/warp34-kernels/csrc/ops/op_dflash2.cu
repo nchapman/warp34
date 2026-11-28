@@ -235,7 +235,7 @@ __global__ void __launch_bounds__(128) norm_bf16_vec8_4warp(
 }
 
 template <int ROUNDS>
-__global__ void norm_bf16_vec8_cta4w(
+__global__ __launch_bounds__(128) void norm_bf16_vec8_cta4w(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
@@ -1256,7 +1256,7 @@ int warp34_rms_norm_bf16(
     int hidden,
     float eps) {
     if (!ex || !x || !weight || !y || rows < 0 || hidden <= 0 ||
-        !(eps > 0.0f) || !isfinite(eps) ||
+        !(eps > 0.0f) || !isfinite(eps) || weight == y ||
         (residual && (residual == x || residual == y))) {
         return (int)cudaErrorInvalidValue;
     }
