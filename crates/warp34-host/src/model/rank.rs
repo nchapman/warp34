@@ -55,6 +55,12 @@ pub struct Qwen3_5ModelRank {
     pub local_vocab_size: usize,
     pub vocab_offset: usize,
     pub layers: Vec<DecoderLayerWeights>,
+    /// Ordered physical layer indices executed per forward pass (`0..num_hidden_layers` for
+    /// non-looped models; repeated `[start..end)` for `SenseNova-Loop`).
+    pub execution_plan: Vec<usize>,
+    /// Per-execution-step ordinal into `kv_pool.layers` (for full attention) or
+    /// `state_pool.layers` (for linear attention), giving each loop visit an independent cache slot.
+    pub exec_cache_ordinals: Vec<usize>,
     pub kv_pool: KvPool,
     pub state_pool: StateBundlePool,
     pub checkpoint_pool: Option<crate::cache::GdnCheckpointPool>,
@@ -377,6 +383,8 @@ pub(super) struct PrePoolModelRank {
     vocab_offset: usize,
     full_attn_layer_ids: Vec<usize>,
     gdn_layer_ids: Vec<usize>,
+    execution_plan: Vec<usize>,
+    exec_cache_ordinals: Vec<usize>,
     weight_arena: DeviceArena,
     scratch_arena: DeviceArena,
     batch_meta_arena: DeviceArena,
@@ -1718,6 +1726,53 @@ impl Qwen3_5ModelRank {
                     } else {
                         None
                     };
+                    let mhc = if let Some(mhc_cfg) = cfg.mhc
+                        && layer_id >= mhc_cfg.start
+                        && layer_id < mhc_cfg.end
+                    {
+                        let load_mhc_router = |suffix: &str,
+                                               arena: &mut DeviceArena,
+                                               ring: &mut crate::cuda::PinnedUploadRing|
+                         -> Result<(u64, u64)> {
+                            let w_key = archive
+                                .resolve_name(&format!("{pfx}.{suffix}.weight"))
+                                .ok_or_else(|| loader_err("missing mhc router weight"))?;
+                            let b_key = archive
+                                .resolve_name(&format!("{pfx}.{suffix}.bias"))
+                                .ok_or_else(|| loader_err("missing mhc router bias"))?;
+                            let w = archive
+                                .read_f32(&w_key)
+                                .map_err(|_| loader_err("read mhc router weight"))?;
+                            let b = archive
+                                .read_f32(&b_key)
+                                .map_err(|_| loader_err("read mhc router bias"))?;
+                            let out_dim = 2 * mhc_cfg.streams
+                                + if mhc_cfg.fixed_identity {
+                                    0
+                                } else {
+                                    mhc_cfg.streams * mhc_cfg.streams
+                                };
+                            let expected_w = out_dim * mhc_cfg.streams * cfg.hidden_size;
+                            if w.len() != expected_w || b.len() != out_dim {
+                                return Err(loader_err("unexpected mhc router tensor shape"));
+                            }
+                            let w_ptr = ring.upload_slice(arena, &w, &stream)?;
+                            let b_ptr = ring.upload_slice(arena, &b, &stream)?;
+                            Ok((w_ptr, b_ptr))
+                        };
+                        let (attn_weight_ptr, attn_bias_ptr) =
+                            load_mhc_router("mhc_attn", &mut weight_arena, &mut upload_ring)?;
+                        let (ffn_weight_ptr, ffn_bias_ptr) =
+                            load_mhc_router("mhc_ffn", &mut weight_arena, &mut upload_ring)?;
+                        Some(MhcLayerWeights {
+                            attn_weight_ptr,
+                            attn_bias_ptr,
+                            ffn_weight_ptr,
+                            ffn_bias_ptr,
+                        })
+                    } else {
+                        None
+                    };
 
                     let block = match preloaded.attn {
                         PreloadedAttnShards::FullAttention { qkv_shard, o_shard } => {
@@ -1911,6 +1966,7 @@ impl Qwen3_5ModelRank {
                     layers.push(DecoderLayerWeights {
                         layer_id,
                         residual,
+                        mhc,
                         ple,
                         block,
                         ffn,
@@ -1931,6 +1987,27 @@ impl Qwen3_5ModelRank {
         stream.synchronize()?;
         aux_stream.synchronize()?;
 
+        // Build virtual execution plan & independent per-visit KV/GDN cache ordinals.
+        // For non-looped models `execution_plan == 0..num_hidden_layers`, preserving exact 1:1 ordinals.
+        let execution_plan = cfg.execution_plan();
+        let mut exec_cache_ordinals = Vec::with_capacity(execution_plan.len());
+        let mut exec_full_attn_layer_ids = Vec::new();
+        let mut exec_gdn_layer_ids = Vec::new();
+        for (exec_idx, &phys_idx) in execution_plan.iter().enumerate() {
+            match cfg.layer_types[phys_idx] {
+                LayerKind::FullAttention => {
+                    exec_cache_ordinals.push(exec_full_attn_layer_ids.len());
+                    exec_full_attn_layer_ids.push(exec_idx);
+                }
+                LayerKind::LinearAttention => {
+                    exec_cache_ordinals.push(exec_gdn_layer_ids.len());
+                    exec_gdn_layer_ids.push(exec_idx);
+                }
+            }
+        }
+        full_attn_layer_ids = exec_full_attn_layer_ids;
+        gdn_layer_ids = exec_gdn_layer_ids;
+
         Ok(PrePoolModelRank {
             rank,
             tp_size,
@@ -1950,6 +2027,8 @@ impl Qwen3_5ModelRank {
             vocab_offset,
             full_attn_layer_ids,
             gdn_layer_ids,
+            execution_plan,
+            exec_cache_ordinals,
             weight_arena,
             scratch_arena,
             batch_meta_arena,
@@ -2001,6 +2080,8 @@ impl PrePoolModelRank {
             vocab_offset,
             full_attn_layer_ids,
             gdn_layer_ids,
+            execution_plan,
+            exec_cache_ordinals,
             weight_arena,
             scratch_arena,
             batch_meta_arena,
@@ -2383,6 +2464,8 @@ impl PrePoolModelRank {
             local_vocab_size,
             vocab_offset,
             layers,
+            execution_plan,
+            exec_cache_ordinals,
             kv_pool,
             state_pool,
             checkpoint_pool,

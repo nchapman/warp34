@@ -164,6 +164,26 @@ pub enum LayerKind {
     FullAttention,
 }
 
+/// Shared-weight looped execution settings (e.g. `SenseNova-Loop-9B`): physical layers
+/// `[start..end)` execute `eval_count` times with independent per-visit KV/GDN cache slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopSettings {
+    pub start: usize,
+    pub end: usize,
+    pub eval_count: usize,
+}
+
+/// Manifold-Constrained Hyper-Connections (`mhc`) settings on physical layers `[start..end)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MhcConfig {
+    pub start: usize,
+    pub end: usize,
+    pub streams: usize,
+    pub iterations: usize,
+    pub fixed_identity: bool,
+    pub pre_scale: f32,
+}
+
 /// High-level checkpoint family used to select the execution engine, CUDA kernel warmup plan,
 /// CLI subcommand compatibility, and enabled HTTP REST routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -330,6 +350,10 @@ pub struct ModelConfig {
     pub prefix_bidir: bool,
     /// Non-overlapping midloop recurrence specifications `(start_layer, end_layer, passes)`.
     pub midloop: Vec<(usize, usize, usize)>,
+    /// Shared-weight looped transformer execution plan (`SenseNova-Loop`).
+    pub loop_settings: Option<LoopSettings>,
+    /// Manifold-Constrained Hyper-Connections (`mhc`) residual routing (`SenseNova-Loop`).
+    pub mhc: Option<MhcConfig>,
     // Qwen 3.8 Flash-Next (`qwen4_exp`) extensions:
     pub hc_count: usize,
     pub hc_lowrank: usize,
@@ -1228,6 +1252,8 @@ impl ModelConfig {
         } else {
             Vec::new()
         };
+        let (loop_settings, mhc) =
+            Self::parse_loop_and_mhc(root, tc, num_hidden_layers, &layer_types)?;
 
         let output_gate_type = tc
             .get("output_gate_type")
@@ -1281,6 +1307,8 @@ impl ModelConfig {
             noncausal_full_attention,
             prefix_bidir,
             midloop,
+            loop_settings,
+            mhc,
             hc_count,
             hc_lowrank,
             ple_layer_ids,
@@ -2006,6 +2034,192 @@ impl ModelConfig {
 
     pub fn uses_hyper_connection(&self) -> bool {
         self.hc_count > 1
+    }
+
+    pub fn uses_mhc(&self) -> bool {
+        self.mhc.is_some()
+    }
+
+    /// Returns the ordered sequence of physical layer indices executed during a forward pass.
+    /// For non-looped models this is `0..num_hidden_layers`; for `SenseNova-Loop` it repeats
+    /// `[start..end)` `eval_count` times (`4 + 24*2 + 4 = 56` virtual layers for `SenseNova-Loop-9B`).
+    pub fn execution_plan(&self) -> Vec<usize> {
+        if let Some(lp) = self.loop_settings {
+            let mut plan = Vec::with_capacity(
+                lp.start
+                    .saturating_add((lp.end - lp.start).saturating_mul(lp.eval_count))
+                    .saturating_add(self.num_hidden_layers - lp.end),
+            );
+            plan.extend(0..lp.start);
+            for _ in 0..lp.eval_count {
+                plan.extend(lp.start..lp.end);
+            }
+            plan.extend(lp.end..self.num_hidden_layers);
+            plan
+        } else {
+            (0..self.num_hidden_layers).collect()
+        }
+    }
+
+    /// Number of full-attention virtual cache layers across [`Self::execution_plan`].
+    pub fn exec_full_attn_layer_count(&self) -> usize {
+        self.execution_plan()
+            .into_iter()
+            .filter(|&p| self.layer_types.get(p) == Some(&LayerKind::FullAttention))
+            .count()
+    }
+
+    /// Number of linear-attention (GDN) virtual state layers across [`Self::execution_plan`].
+    pub fn exec_linear_attn_layer_count(&self) -> usize {
+        self.execution_plan()
+            .into_iter()
+            .filter(|&p| self.layer_types.get(p) == Some(&LayerKind::LinearAttention))
+            .count()
+    }
+
+    fn parse_loop_and_mhc(
+        root: &Json,
+        tc: &Json,
+        num_hidden_layers: usize,
+        layer_types: &[LayerKind],
+    ) -> io::Result<(Option<LoopSettings>, Option<MhcConfig>)> {
+        let loop_settings = if let Some(lp) = root
+            .get("loop_settings")
+            .or_else(|| tc.get("loop_settings"))
+            .filter(|v| !v.is_null())
+        {
+            let obj = lp.as_object().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "loop_settings must be a JSON object",
+                )
+            })?;
+            let get_usize = |key: &str| -> io::Result<usize> {
+                obj.get(key)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid loop_settings.{key}"),
+                        )
+                    })
+            };
+            let start = get_usize("start")?;
+            let end = get_usize("end")?;
+            let eval_count = get_usize("eval_count")?;
+            const MAX_LOOP_EVAL_COUNT: usize = 16;
+            if !(start < end
+                && end <= num_hidden_layers
+                && (1..=MAX_LOOP_EVAL_COUNT).contains(&eval_count))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid loop_settings interval [{start}, {end}) eval_count={eval_count} (max {MAX_LOOP_EVAL_COUNT}) for num_hidden_layers={num_hidden_layers}"
+                    ),
+                ));
+            }
+            if let Some(counts) = obj.get("counts").and_then(|v| v.as_array()) {
+                let valid = counts.len() == 1 && counts[0].as_u64() == Some(eval_count as u64);
+                if !valid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "only fixed-count loop_settings (counts == [eval_count]) are supported",
+                    ));
+                }
+            }
+            if !layer_types.contains(&LayerKind::FullAttention) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "loop_settings requires at least one full_attention layer",
+                ));
+            }
+            Some(LoopSettings {
+                start,
+                end,
+                eval_count,
+            })
+        } else {
+            None
+        };
+
+        let mhc = if let Some(m) = root
+            .get("mhc")
+            .or_else(|| tc.get("mhc"))
+            .filter(|v| !v.is_null())
+        {
+            let obj = m.as_object().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "mhc must be a JSON object")
+            })?;
+            let get_usize = |key: &str| -> io::Result<usize> {
+                obj.get(key)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("invalid mhc.{key}"))
+                    })
+            };
+            let start = get_usize("start")?;
+            let end = get_usize("end")?;
+            let streams = get_usize("streams")?;
+            let iterations = get_usize("iterations")?;
+            let fixed_identity = obj
+                .get("fixed_identity")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mhc.fixed_identity must be a boolean",
+                    )
+                })?;
+            let pre_scale = obj
+                .get("pre_scale")
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                        .map(|x| x as f32)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid mhc.pre_scale")
+                        })
+                })
+                .transpose()?
+                .unwrap_or(1.0);
+            const MAX_MHC_ITERATIONS: usize = 256;
+            if !(start < end && end <= num_hidden_layers)
+                || !matches!(streams, 2 | 4)
+                || !(1..=MAX_MHC_ITERATIONS).contains(&iterations)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid mhc range [{start}, {end}) streams={streams} iterations={iterations} (max {MAX_MHC_ITERATIONS})"
+                    ),
+                ));
+            }
+            if let Some(lp) = loop_settings {
+                let phases = [0, lp.start, lp.end, num_hidden_layers];
+                let within_phase = phases.windows(2).any(|w| w[0] <= start && end <= w[1]);
+                if !within_phase {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mhc range cannot cross a loop_settings phase boundary",
+                    ));
+                }
+            }
+            Some(MhcConfig {
+                start,
+                end,
+                streams,
+                iterations,
+                fixed_identity,
+                pre_scale,
+            })
+        } else {
+            None
+        };
+
+        Ok((loop_settings, mhc))
     }
 
     pub fn hyper_hidden_size(&self) -> usize {

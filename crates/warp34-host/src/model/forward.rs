@@ -10,6 +10,10 @@ struct ForwardScratch {
     block: u64,
     mlp: u64,
     injection: u64,
+    mhc_residual: u64,
+    mhc_post: u64,
+    mhc_mix: u64,
+    mhc_branch: u64,
     midloop_residual: u64,
     midloop_gdn_snaps: Vec<(u64, usize, u64, usize)>,
     attention: [u64; 6],
@@ -37,6 +41,18 @@ impl Qwen3_5ModelRank {
             self.scratch_arena.alloc_aligned(rows * streams * 4)?
         } else {
             0
+        };
+        let (mhc_residual, mhc_post, mhc_mix, mhc_branch) = if let Some(mhc) = self.cfg.mhc {
+            (
+                self.scratch_arena
+                    .alloc_aligned(rows * mhc.streams * h * 2)?,
+                self.scratch_arena.alloc_aligned(rows * mhc.streams * 4)?,
+                self.scratch_arena
+                    .alloc_aligned(rows * mhc.streams * mhc.streams * 4)?,
+                self.scratch_arena.alloc_aligned(rows * h * 2)?,
+            )
+        } else {
+            (0, 0, 0, 0)
         };
         let midloop_specs = self.active_midloop_specs();
         let has_active_midloop = midloop_specs.iter().any(|&(_, _, passes)| passes > 1);
@@ -85,6 +101,10 @@ impl Qwen3_5ModelRank {
             block,
             mlp,
             injection,
+            mhc_residual,
+            mhc_post,
+            mhc_mix,
+            mhc_branch,
             midloop_residual,
             midloop_gdn_snaps,
             attention,
@@ -705,8 +725,11 @@ impl Qwen3_5ModelRank {
             tm.sync_all_dirty_from_device(&self.stream)?;
         }
         let mut active_midloop: Option<(usize, usize, usize, usize)> = None;
-        let mut layer_idx = 0usize;
-        while layer_idx < self.layers.len() {
+        let mut exec_idx = 0usize;
+        while exec_idx < self.execution_plan.len() {
+            let phys_idx = self.execution_plan[exec_idx];
+            let cache_ord = self.exec_cache_ordinals[exec_idx];
+            let layer_idx = phys_idx;
             if active_midloop.is_none()
                 && let Some(&(a, b, passes)) = self
                     .active_midloop_specs()
@@ -767,6 +790,230 @@ impl Qwen3_5ModelRank {
                 active_midloop = Some((a, b, passes, 0));
             }
             let layer = &self.layers[layer_idx];
+            if let (Some(mhc_cfg), Some(mhc_w)) = (self.cfg.mhc, layer.mhc.as_ref()) {
+                // SenseNova-Loop mHC layer: multi-stream residual with Sinkhorn routing.
+                if phys_idx == mhc_cfg.start {
+                    crate::ple::gpu_ops::hc_init_streams_f16(
+                        ex,
+                        s.residual,
+                        s.mhc_residual,
+                        0,
+                        rows,
+                        mhc_cfg.streams,
+                        h,
+                    )?;
+                }
+                crate::ple::gpu_ops::mhc_route_and_pre_f16(
+                    ex,
+                    s.mhc_residual,
+                    mhc_w.attn_weight_ptr,
+                    mhc_w.attn_bias_ptr,
+                    s.mhc_branch,
+                    s.mhc_post,
+                    s.mhc_mix,
+                    0,
+                    rows,
+                    mhc_cfg.streams,
+                    h,
+                    mhc_cfg.iterations,
+                    mhc_cfg.fixed_identity,
+                    mhc_cfg.pre_scale,
+                )?;
+                let allow_h512_norm =
+                    tp2.is_none() && layer.residual.single_stream_input_norm_ptr().is_some();
+                let (pre_attn_targets, pre_attn_had_block) = layer
+                    .block
+                    .pre_attn_norm_targets_with_block(s.normed, ex, rows, h, allow_h512_norm);
+                let mhc_branch_ctx = super::HcStepContext {
+                    ex,
+                    cublas: &self.cublas,
+                    marlin_ws_ptr: mw,
+                    marlin_ws_ints: mi,
+                    residual_buf: s.mhc_branch,
+                    hc_residual_buf: s.mhc_branch,
+                    hc_inj_weights_buf: 0,
+                    ple_bufs: [pa, pb, pv],
+                    num_tokens: rows,
+                    hc_count: 1,
+                    hc_lowrank: 0,
+                    h_dim: h,
+                    eps,
+                };
+                layer.residual.pre_attn_with_targets_block(
+                    0,
+                    false,
+                    &mhc_branch_ctx,
+                    pre_attn_targets,
+                    pre_attn_had_block,
+                )?;
+                self.run_attention_block(
+                    ex,
+                    layer_idx,
+                    cache_ord,
+                    positions,
+                    rows,
+                    attn,
+                    gdn_batch,
+                    s,
+                    pre_attn_targets,
+                )?;
+                if let Some(tp2) = tp2 {
+                    tp2.all_reduce_f16(ex, s.block, s.block, self.rank as i32, (rows * h) as i32)?;
+                }
+                if let Some(dump) = dump_out.as_deref_mut()
+                    && self.rank == 0
+                {
+                    Self::record_dump_f16(
+                        &self.stream,
+                        s.block,
+                        vec![rows, h],
+                        &format!("exec_{exec_idx}_layer_{layer_idx}_attn_or_gdn_out"),
+                        dump,
+                    )?;
+                }
+                crate::ple::gpu_ops::mhc_merge_f16(
+                    ex,
+                    s.mhc_residual,
+                    s.block,
+                    s.mhc_post,
+                    s.mhc_mix,
+                    0,
+                    0,
+                    rows,
+                    mhc_cfg.streams,
+                    h,
+                )?;
+                crate::ple::gpu_ops::mhc_route_and_pre_f16(
+                    ex,
+                    s.mhc_residual,
+                    mhc_w.ffn_weight_ptr,
+                    mhc_w.ffn_bias_ptr,
+                    s.mhc_branch,
+                    s.mhc_post,
+                    s.mhc_mix,
+                    0,
+                    rows,
+                    mhc_cfg.streams,
+                    h,
+                    mhc_cfg.iterations,
+                    mhc_cfg.fixed_identity,
+                    mhc_cfg.pre_scale,
+                )?;
+                let (pre_mlp_targets, pre_mlp_had_block) = layer
+                    .ffn
+                    .pre_mlp_norm_targets_with_block(s.normed, s.mlp, ex, rows, h, allow_h512_norm);
+                let post_ln_ptr = layer
+                    .residual
+                    .single_stream_post_attn_norm_ptr()
+                    .ok_or_else(|| {
+                        CudaError::new(-1, "mHC layer missing post_attention_layernorm_ptr")
+                    })?;
+                if pre_mlp_targets[1] != 0 && pre_mlp_had_block > 0 {
+                    let norm_fn = match pre_mlp_had_block {
+                        512 => ffi::warp34_gemma_rms_norm_hadamard512_f16,
+                        1024 => ffi::warp34_gemma_rms_norm_hadamard1024_f16,
+                        _ => ffi::warp34_gemma_rms_norm_hadamard_f16,
+                    };
+                    check_rc(
+                        // SAFETY: mhc_branch and pre_mlp_targets hold rows * h FP16 elements.
+                        unsafe {
+                            norm_fn(
+                                ex,
+                                s.mhc_branch as *const c_void,
+                                post_ln_ptr as *const c_void,
+                                pre_mlp_targets[0] as *mut c_void,
+                                pre_mlp_targets[1] as *mut c_void,
+                                core::ptr::null(),
+                                rows as i32,
+                                h as i32,
+                                eps,
+                            )
+                        },
+                        "mhc post_attn_norm_hadamard",
+                    )?;
+                } else {
+                    check_rc(
+                        // SAFETY: mhc_branch and s.normed hold rows * h FP16 elements.
+                        unsafe {
+                            ffi::warp34_gemma_rms_norm_f16(
+                                ex,
+                                s.mhc_branch as *const c_void,
+                                post_ln_ptr as *const c_void,
+                                s.normed as *mut c_void,
+                                core::ptr::null(),
+                                rows as i32,
+                                h as i32,
+                                eps,
+                            )
+                        },
+                        "mhc post_attn_norm",
+                    )?;
+                }
+                layer.ffn.forward_and_execute_tiered_overlapped(
+                    self.tiered_moe.as_mut(),
+                    ex,
+                    &self.stream,
+                    self.is_capturing_graph,
+                    &self.cublas,
+                    mw,
+                    mi,
+                    s.normed,
+                    s.mlp,
+                    rows,
+                    h,
+                    self.cfg.intermediate_size / self.tp_size,
+                    gu,
+                    act,
+                    router,
+                    topw,
+                    topids,
+                    interm,
+                    shgu,
+                    shact,
+                    shout,
+                    shgate,
+                    pre_mlp_targets[1],
+                )?;
+                if let Some(tp2) = tp2 {
+                    tp2.all_reduce_f16(ex, s.mlp, s.mlp, self.rank as i32, (rows * h) as i32)?;
+                }
+                let is_leave = phys_idx == mhc_cfg.end - 1;
+                crate::ple::gpu_ops::mhc_merge_f16(
+                    ex,
+                    s.mhc_residual,
+                    s.mlp,
+                    s.mhc_post,
+                    s.mhc_mix,
+                    if is_leave { s.residual } else { 0 },
+                    0,
+                    rows,
+                    mhc_cfg.streams,
+                    h,
+                )?;
+                if is_leave
+                    && exec_idx + 1 == self.execution_plan.len()
+                    && let Some(norm_w) = self.final_residual.single_stream_norm_ptr()
+                {
+                    check_rc(
+                        // SAFETY: s.residual and final_out hold rows * h FP16 elements.
+                        unsafe {
+                            ffi::warp34_gemma_rms_norm_f16(
+                                ex,
+                                s.residual as *const c_void,
+                                norm_w as *const c_void,
+                                final_out as *mut c_void,
+                                core::ptr::null(),
+                                rows as i32,
+                                h as i32,
+                                eps,
+                            )
+                        },
+                        "mhc final_rms_norm",
+                    )?;
+                }
+                exec_idx += 1;
+                continue;
+            }
             if let Some(ple) = &layer.ple {
                 ple.forward(
                     ex,
@@ -791,14 +1038,17 @@ impl Qwen3_5ModelRank {
             // rather than consume the norm fused by its predecessor before that mutation.
             // Similarly, midloop pass > 0 at loop start `a` or the layer `b + 1` immediately
             // following a midloop damped-Euler update must recompute its input norm from `s.residual`.
+            let prev_was_mhc =
+                exec_idx > 0 && self.layers[self.execution_plan[exec_idx - 1]].mhc.is_some();
             let redo_input_norm = layer.ple.is_some()
+                || prev_was_mhc
                 || active_midloop.is_some_and(|(a, _, _, pass_idx)| layer_idx == a && pass_idx > 0)
                 || self
                     .active_midloop_specs()
                     .iter()
                     .any(|&(_, b, passes)| passes > 1 && b + 1 == layer_idx);
-            let norm_layer_idx = if redo_input_norm { 0 } else { layer_idx };
-            let hc_pre_normed = tp2.is_none() && !redo_input_norm && layer_idx > 0;
+            let norm_layer_idx = if redo_input_norm { 0 } else { exec_idx };
+            let hc_pre_normed = tp2.is_none() && !redo_input_norm && exec_idx > 0;
             let hc_ctx = super::HcStepContext {
                 ex,
                 cublas: &self.cublas,
@@ -829,6 +1079,7 @@ impl Qwen3_5ModelRank {
             self.run_attention_block(
                 ex,
                 layer_idx,
+                cache_ord,
                 positions,
                 rows,
                 attn,
@@ -891,9 +1142,10 @@ impl Qwen3_5ModelRank {
             )?;
             let is_midloop_end = active_midloop.is_some_and(|(_, b, _, _)| layer_idx == b);
             let ([next_weight, next_out, next_had64], next_had_block) =
-                if let Some(next) = self.layers.get(layer_idx + 1) {
+                if let Some(&next_phys) = self.execution_plan.get(exec_idx + 1) {
+                    let next = &self.layers[next_phys];
                     if let Some(w) = next.residual.single_stream_input_norm_ptr() {
-                        let ([no, nh], hb) = if next.ple.is_some() {
+                        let ([no, nh], hb) = if next.ple.is_some() || next.mhc.is_some() {
                             ([s.normed, 0], 0)
                         } else {
                             next.block.pre_attn_norm_targets_with_block(
@@ -1013,11 +1265,11 @@ impl Qwen3_5ModelRank {
                         }
                     }
                     active_midloop = Some((a, b, passes, pass_idx + 1));
-                    layer_idx = a;
+                    exec_idx = a;
                     continue;
                 }
                 active_midloop = None;
-                if layer_idx + 1 == self.layers.len()
+                if exec_idx + 1 == self.execution_plan.len()
                     && let Some(norm_w) = self.final_residual.single_stream_norm_ptr()
                 {
                     check_rc(
@@ -1050,7 +1302,7 @@ impl Qwen3_5ModelRank {
                     dump,
                 )?;
             }
-            layer_idx += 1;
+            exec_idx += 1;
         }
         let final_hc_ctx = super::HcStepContext {
             ex,
@@ -1111,6 +1363,7 @@ impl Qwen3_5ModelRank {
         &self,
         ex: &Warp34Exec,
         layer_idx: usize,
+        cache_ord: usize,
         positions: u64,
         rows: usize,
         attn: &Warp34AttentionBatch,
@@ -1180,7 +1433,7 @@ impl Qwen3_5ModelRank {
                     },
                     "warp34_fused_qk_rmsnorm_rope_gate_strided_yarn_f16",
                 )?;
-                let layout = &self.kv_pool.layers[fa.kv_layer_ordinal].layout;
+                let layout = &self.kv_pool.layers[cache_ord].layout;
                 check_rc(
                     // SAFETY: K is contiguous, V is the packed projection suffix; batch slots index the owned KV pool.
                     unsafe {
@@ -1320,7 +1573,7 @@ impl Qwen3_5ModelRank {
                     gdn.in_proj_ba
                         .forward(ex, &self.cublas, mw, mi, s.normed, ba, rows)?;
                 }
-                let state = &self.state_pool.layers[gdn.gdn_layer_ordinal];
+                let state = &self.state_pool.layers[cache_ord];
                 check_rc(
                     // SAFETY: QKV is the cd prefix of each row; state indices are supplied by the batch caller.
                     unsafe {

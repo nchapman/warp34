@@ -714,6 +714,54 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
         ),
         "warmup warp34_small_n_gemm_dual_f16 (8x4)"
     )?;
+    for streams in [2i32, 4i32] {
+        warmup_ffi!(
+            ffi::warp34_hc_init_streams_f16(
+                &ex,
+                buf_a as *const c_void,
+                buf_b as *mut c_void,
+                core::ptr::null(),
+                1,
+                streams,
+                64,
+            ),
+            "warmup warp34_hc_init_streams_f16"
+        )?;
+        warmup_ffi!(
+            ffi::warp34_mhc_route_and_pre_f16(
+                &ex,
+                buf_b as *const c_void,
+                buf_ws as *const f32,
+                buf_c as *const f32,
+                buf_d as *mut c_void,
+                buf_c as *mut f32,
+                buf_c as *mut f32,
+                core::ptr::null(),
+                1,
+                streams,
+                64,
+                2,
+                0,
+                1.0,
+            ),
+            "warmup warp34_mhc_route_and_pre_f16"
+        )?;
+        warmup_ffi!(
+            ffi::warp34_mhc_merge_f16(
+                &ex,
+                buf_b as *mut c_void,
+                buf_d as *const c_void,
+                buf_c as *const f32,
+                buf_c as *const f32,
+                buf_a as *mut c_void,
+                core::ptr::null(),
+                1,
+                streams,
+                64,
+            ),
+            "warmup warp34_mhc_merge_f16"
+        )?;
+    }
     for hs in [128i32, 3072, 5120, 6144] {
         // SAFETY: Pure query returning constant signal struct byte size.
         let sig_bytes = unsafe { ffi::warp34_tp2_signal_bytes() };

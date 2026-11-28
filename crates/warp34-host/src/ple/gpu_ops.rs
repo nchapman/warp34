@@ -39,6 +39,90 @@ pub fn hc_init_streams_f16(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn mhc_route_and_pre_f16(
+    ex: &Warp34Exec,
+    residual: u64,
+    weight: u64,
+    bias: u64,
+    branch_out: u64,
+    post_out: u64,
+    mix_out: u64,
+    valid_token_mask: u64,
+    num_tokens: usize,
+    streams: usize,
+    hidden_size: usize,
+    iterations: usize,
+    fixed_identity: bool,
+    pre_scale: f32,
+) -> Result<()> {
+    let num_tokens_i32 = i32::try_from(num_tokens)
+        .map_err(|_| CudaError::new(-10, "mhc num_tokens exceeds i32::MAX"))?;
+    let streams_i32 =
+        i32::try_from(streams).map_err(|_| CudaError::new(-10, "mhc streams exceeds i32::MAX"))?;
+    let hidden_size_i32 = i32::try_from(hidden_size)
+        .map_err(|_| CudaError::new(-10, "mhc hidden_size exceeds i32::MAX"))?;
+    let iterations_i32 = i32::try_from(iterations)
+        .map_err(|_| CudaError::new(-10, "mhc iterations exceeds i32::MAX"))?;
+    // SAFETY: Device pointers are validated by the caller and sized for `num_tokens`.
+    let rc = unsafe {
+        ffi::warp34_mhc_route_and_pre_f16(
+            ex,
+            residual as usize as *const c_void,
+            weight as usize as *const f32,
+            bias as usize as *const f32,
+            branch_out as usize as *mut c_void,
+            post_out as usize as *mut f32,
+            mix_out as usize as *mut f32,
+            valid_token_mask as usize as *const u8,
+            num_tokens_i32,
+            streams_i32,
+            hidden_size_i32,
+            iterations_i32,
+            i32::from(fixed_identity),
+            pre_scale,
+        )
+    };
+    check(rc, "warp34_mhc_route_and_pre_f16")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mhc_merge_f16(
+    ex: &Warp34Exec,
+    residual: u64,
+    branch_out: u64,
+    post_in: u64,
+    mix_in: u64,
+    hidden_out: u64,
+    valid_token_mask: u64,
+    num_tokens: usize,
+    streams: usize,
+    hidden_size: usize,
+) -> Result<()> {
+    let num_tokens_i32 = i32::try_from(num_tokens)
+        .map_err(|_| CudaError::new(-10, "mhc num_tokens exceeds i32::MAX"))?;
+    let streams_i32 =
+        i32::try_from(streams).map_err(|_| CudaError::new(-10, "mhc streams exceeds i32::MAX"))?;
+    let hidden_size_i32 = i32::try_from(hidden_size)
+        .map_err(|_| CudaError::new(-10, "mhc hidden_size exceeds i32::MAX"))?;
+    // SAFETY: Device pointers are validated by the caller and sized for `num_tokens`.
+    let rc = unsafe {
+        ffi::warp34_mhc_merge_f16(
+            ex,
+            residual as usize as *mut c_void,
+            branch_out as usize as *const c_void,
+            post_in as usize as *const f32,
+            mix_in as usize as *const f32,
+            hidden_out as usize as *mut c_void,
+            valid_token_mask as usize as *const u8,
+            num_tokens_i32,
+            streams_i32,
+            hidden_size_i32,
+        )
+    };
+    check(rc, "warp34_mhc_merge_f16")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn hc_rmsnorm_f16(
     ex: &Warp34Exec,
     residual_in: u64,

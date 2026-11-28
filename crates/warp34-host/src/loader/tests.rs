@@ -1611,3 +1611,108 @@ fn compressed_tensors_parses_embed_w2_without_linear_transform_groups() {
         );
     }
 }
+
+#[test]
+fn test_sensenova_loop_config_parsing_and_execution_plan() {
+    let mut layer_types = Vec::with_capacity(32);
+    for i in 0..32 {
+        layer_types.push(if (i + 1) % 4 == 0 {
+            "full_attention"
+        } else {
+            "linear_attention"
+        });
+    }
+    let tmp = std::env::temp_dir().join(format!("warp34_sensenova_loop_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let base_json = |loop_settings: serde_json::Value, mhc: serde_json::Value| {
+        serde_json::json!({
+            "model_type": "sensenova_loop",
+            "text_config": {
+                "model_type": "sensenova_loop_text",
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "layer_types": layer_types,
+                "loop_settings": loop_settings,
+                "mhc": mhc
+            }
+        })
+    };
+    let valid = base_json(
+        serde_json::json!({"start": 4, "end": 28, "eval_count": 2, "counts": [2]}),
+        serde_json::json!({
+            "start": 4,
+            "end": 28,
+            "streams": 2,
+            "iterations": 20,
+            "pre_scale": 1.0,
+            "fixed_identity": false
+        }),
+    );
+    std::fs::write(tmp.join("config.json"), serde_json::to_vec(&valid).unwrap()).unwrap();
+    let cfg = ModelConfig::from_dir(&tmp).unwrap();
+    assert_eq!(cfg.loop_settings.unwrap().eval_count, 2);
+    assert_eq!(cfg.mhc.unwrap().streams, 2);
+    let plan = cfg.execution_plan();
+    assert_eq!(plan.len(), 56);
+    assert_eq!(&plan[..4], &[0, 1, 2, 3]);
+    assert_eq!(&plan[4..28], &(4..28).collect::<Vec<_>>()[..]);
+    assert_eq!(&plan[28..52], &(4..28).collect::<Vec<_>>()[..]);
+    assert_eq!(&plan[52..], &[28, 29, 30, 31]);
+    assert_eq!(cfg.exec_full_attn_layer_count(), 14);
+    assert_eq!(cfg.exec_linear_attn_layer_count(), 42);
+
+    // Invalid mhc.streams = 3 must be rejected.
+    let bad_streams = base_json(
+        serde_json::json!({"start": 4, "end": 28, "eval_count": 2}),
+        serde_json::json!({"start": 4, "end": 28, "streams": 3, "iterations": 20}),
+    );
+    std::fs::write(
+        tmp.join("config.json"),
+        serde_json::to_vec(&bad_streams).unwrap(),
+    )
+    .unwrap();
+    assert!(ModelConfig::from_dir(&tmp).is_err());
+
+    // Invalid loop_settings range must be rejected.
+    let bad_loop = base_json(
+        serde_json::json!({"start": 28, "end": 4, "eval_count": 2}),
+        serde_json::json!({"start": 4, "end": 28, "streams": 2, "iterations": 20}),
+    );
+    std::fs::write(
+        tmp.join("config.json"),
+        serde_json::to_vec(&bad_loop).unwrap(),
+    )
+    .unwrap();
+    assert!(ModelConfig::from_dir(&tmp).is_err());
+
+    // Excessively large eval_count and mhc.iterations must be rejected.
+    let bad_eval = base_json(
+        serde_json::json!({"start": 4, "end": 28, "eval_count": 999}),
+        serde_json::json!({"start": 4, "end": 28, "streams": 2, "iterations": 20}),
+    );
+    std::fs::write(
+        tmp.join("config.json"),
+        serde_json::to_vec(&bad_eval).unwrap(),
+    )
+    .unwrap();
+    assert!(ModelConfig::from_dir(&tmp).is_err());
+
+    let bad_iters = base_json(
+        serde_json::json!({"start": 4, "end": 28, "eval_count": 2}),
+        serde_json::json!({"start": 4, "end": 28, "streams": 2, "iterations": 9999}),
+    );
+    std::fs::write(
+        tmp.join("config.json"),
+        serde_json::to_vec(&bad_iters).unwrap(),
+    )
+    .unwrap();
+    assert!(ModelConfig::from_dir(&tmp).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

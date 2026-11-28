@@ -493,6 +493,20 @@ impl Qwen3_5ModelRank {
                 } else {
                     0
                 };
+                let mhc_extra = if let Some(mhc) = self.cfg.mhc {
+                    tokens
+                        .saturating_mul(mhc.streams + 1)
+                        .saturating_mul(self.cfg.hidden_size)
+                        .saturating_mul(2)
+                        .saturating_add(
+                            tokens
+                                .saturating_mul(mhc.streams + mhc.streams * mhc.streams)
+                                .saturating_mul(4),
+                        )
+                        .saturating_add(1024)
+                } else {
+                    0
+                };
                 let midloop_extra = if has_active_midloop {
                     tokens
                         .saturating_mul(streams)
@@ -541,6 +555,7 @@ impl Qwen3_5ModelRank {
                             0
                         };
                         l.0.saturating_add(hc_extra)
+                            .saturating_add(mhc_extra)
                             .saturating_add(midloop_extra)
                             .saturating_add(transform)
                     })
