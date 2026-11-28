@@ -41,13 +41,14 @@ const DFLASH2_KV_PAGE_BLOCK_TOKENS: usize = 16;
 pub const MAX_DFLASH_BATCH_SLOTS: usize = 16;
 
 /// Maximum concurrent sequences drafted in a single batched `DFlash2` forward + verify pass.
-pub const MAX_DFLASH_DRAFT_BATCH: usize = 4;
+pub const MAX_DFLASH_DRAFT_BATCH: usize = 8;
 
 /// Alignment/padding slack (`1 MiB`) added to the `DFlash2Rank` weight arena capacity.
 const DFLASH2_WEIGHT_ARENA_SLACK_BYTES: usize = 1024 * 1024;
 
-/// Capacity (`32 MiB`) of the fixed-address scratch arena used during `DFlash2` CUDA Graph capture.
-const DFLASH2_FORWARD_GRAPH_ARENA_BYTES: usize = 32 * 1024 * 1024;
+/// Capacity (`48 MiB`) of the fixed-address scratch arena used during `DFlash2` CUDA Graph capture.
+/// Fits up to `batch_size = 8, block_size = 8, vocab = 248320` (`~34 MiB`) with headroom.
+const DFLASH2_FORWARD_GRAPH_ARENA_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct DFlash2Config {
@@ -3643,7 +3644,8 @@ mod memory_tests {
         assert_eq!(next - base, 16 * 5 * 4 * 128 * 4);
         let kv = (256usize + 8).div_ceil(16) * 16 * 5 * 4 * 128 * 4;
         let expected = kv
-            + 64 * 1024 * 1024
+            + DFLASH2_FORWARD_GRAPH_ARENA_BYTES
+            + 32 * 1024 * 1024
             + 8 * 256 * 2
             + 7 * 128 * 2
             + (3 * 8 + 4) * 4

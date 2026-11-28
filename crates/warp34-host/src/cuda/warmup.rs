@@ -1880,7 +1880,7 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
         ),
         "warmup rms_norm_bf16"
     )?;
-    for hs_bf16 in (256..=3072).step_by(256) {
+    for hs_bf16 in (256..=3072).step_by(256).chain([4096, 5120]) {
         warmup_ffi!(
             ffi::warp34_rms_norm_bf16(
                 &ex,

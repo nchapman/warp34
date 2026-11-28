@@ -375,3 +375,103 @@ fn test_dflash2_bf16u8_and_null_mlp_tap_gpu() {
     let rel_l2 = (err / nrm).sqrt();
     assert!(rel_l2 < 2e-3, "marlin_bf16u8_vs_ref={rel_l2}");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_dflash2_rms_norm_bf16_cta4w_gpu() {
+    use crate::cuda::{CudaDevice, CudaStream, DeviceBuffer};
+    use std::ffi::c_void;
+    use warp34_kernels::ffi;
+
+    let f32_to_bf16 = |v: f32| -> u16 {
+        (v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) as u16
+    };
+    let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let ex = stream.exec(0, 0);
+    let rows = 8usize;
+    let eps = 1e-6f32;
+
+    for &hidden in &[4096usize, 5120usize] {
+        let x_bf16: Vec<u16> = (0..rows * hidden)
+            .map(|i| f32_to_bf16(((i % 97) as f32 - 48.0) * 0.03125))
+            .collect();
+        let r_init_bf16: Vec<u16> = (0..rows * hidden)
+            .map(|i| f32_to_bf16((((i * 7) % 61) as f32 - 30.0) * 0.025))
+            .collect();
+        let w_bf16: Vec<u16> = (0..hidden)
+            .map(|i| f32_to_bf16(0.5 + ((i % 31) as f32) * 0.03))
+            .collect();
+
+        let x_dev = DeviceBuffer::alloc(0, x_bf16.len() * 2).unwrap();
+        let r_dev = DeviceBuffer::alloc(0, r_init_bf16.len() * 2).unwrap();
+        let w_dev = DeviceBuffer::alloc(0, w_bf16.len() * 2).unwrap();
+        let y_dev = DeviceBuffer::alloc(0, x_bf16.len() * 2).unwrap();
+        x_dev.copy_from_host(&x_bf16, &stream).unwrap();
+        w_dev.copy_from_host(&w_bf16, &stream).unwrap();
+
+        for &with_residual in &[false, true] {
+            if with_residual {
+                r_dev.copy_from_host(&r_init_bf16, &stream).unwrap();
+            }
+            // SAFETY: x_dev, r_dev, w_dev, y_dev are 256B-aligned device buffers of rows*hidden bf16s.
+            let rc = unsafe {
+                ffi::warp34_rms_norm_bf16(
+                    &ex,
+                    x_dev.addr() as *const c_void,
+                    if with_residual {
+                        r_dev.addr() as *mut c_void
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    w_dev.addr() as *const c_void,
+                    y_dev.addr() as *mut c_void,
+                    rows as i32,
+                    hidden as i32,
+                    eps,
+                )
+            };
+            assert_eq!(rc, 0, "hidden={hidden} with_residual={with_residual}");
+
+            let mut y_host = vec![0u16; rows * hidden];
+            let mut r_host = vec![0u16; rows * hidden];
+            y_dev.copy_to_host(&mut y_host, &stream).unwrap();
+            if with_residual {
+                r_dev.copy_to_host(&mut r_host, &stream).unwrap();
+            }
+
+            let mut max_abs_y = 0.0f32;
+            let mut max_abs_r = 0.0f32;
+            for row in 0..rows {
+                let mut vals = vec![0.0f32; hidden];
+                let mut sq = 0.0f64;
+                for (c, slot) in vals.iter_mut().enumerate() {
+                    let idx = row * hidden + c;
+                    let mut v = bf16_to_f32(x_bf16[idx]);
+                    if with_residual {
+                        v += bf16_to_f32(r_init_bf16[idx]);
+                        max_abs_r = max_abs_r.max((bf16_to_f32(r_host[idx]) - v).abs());
+                    }
+                    *slot = v;
+                    sq += (v as f64) * (v as f64);
+                }
+                let inv = (1.0 / ((sq / hidden as f64) + eps as f64).sqrt()) as f32;
+                for c in 0..hidden {
+                    let idx = row * hidden + c;
+                    let expected = vals[c] * inv * bf16_to_f32(w_bf16[c]);
+                    max_abs_y = max_abs_y.max((bf16_to_f32(y_host[idx]) - expected).abs());
+                }
+            }
+            assert!(
+                max_abs_y < 1.5e-2,
+                "hidden={hidden} with_residual={with_residual} max_abs_y={max_abs_y}"
+            );
+            assert!(
+                max_abs_r < 1.5e-2,
+                "hidden={hidden} with_residual={with_residual} max_abs_r={max_abs_r}"
+            );
+        }
+    }
+}
