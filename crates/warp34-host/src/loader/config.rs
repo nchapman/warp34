@@ -2197,8 +2197,8 @@ impl ModelConfig {
                 .get("pre_scale")
                 .map(|v| {
                     v.as_f64()
-                        .filter(|x| x.is_finite() && *x > 0.0)
                         .map(|x| x as f32)
+                        .filter(|x| x.is_finite() && *x > 0.0)
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "invalid mhc.pre_scale")
                         })

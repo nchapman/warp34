@@ -2156,8 +2156,10 @@ impl NativeProposer {
                     return Ok(ids);
                 }
                 let comm = engine.tp2_comm.as_deref();
-                let dflash_graph =
-                    use_graph && rs.iter().all(DFlash2Rank::can_capture_select_greedy);
+                let dflash_graph = use_graph
+                    && rs
+                        .iter()
+                        .all(|r| r.can_capture_select_greedy() && !r.graph_oom_disabled());
                 let mut memo_prev_lens = None;
                 let mut pending_pinned_memo_copy = None;
                 let outputs_res: Result<Vec<Vec<i32>>> = if dflash_graph {
@@ -2593,8 +2595,10 @@ impl NativeProposer {
                     ids.truncate(k);
                     return Ok(ids);
                 }
-                let dflash_graph =
-                    use_graph && rs.iter().all(DFlash2Rank::can_capture_select_greedy);
+                let dflash_graph = use_graph
+                    && rs
+                        .iter()
+                        .all(|r| r.can_capture_select_greedy() && !r.graph_oom_disabled());
                 let mut outputs = if dflash_graph {
                     use crate::coordinated::{ReplayPhase, replay_ranks};
                     let replay_res = replay_ranks(rs.len(), |phase, rank| {
