@@ -238,6 +238,7 @@ pub(super) fn validate_config(dir: &Path, role: ModelRole) -> io::Result<()> {
                     | "qwen4_exp"
                     | "qwen4_exp_text"
                     | "sensenova_loop"
+                    | "sensenova_loop_text"
             ) {
                 return Err(invalid(format!(
                     "unsupported target model_type '{}'; expected a Qwen 3.5/3.6/3.8 hybrid checkpoint; remote model code is never executed",

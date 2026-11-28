@@ -285,6 +285,37 @@ impl Tp2Collectives {
         )
     }
 
+    /// Chunked `FP16` AllReduce that safely handles tensors larger than `max_stage_bytes_per_epoch`
+    /// (e.g. unchunked Vision/MTP prefills on TP=2/TP=4).
+    pub fn all_reduce_chunked_f16(
+        &self,
+        ex: &Warp34Exec,
+        local_in_ptr: u64,
+        out_ptr: u64,
+        rank: i32,
+        total_elems: usize,
+    ) -> Result<()> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let max_elems = ((self.max_stage_bytes_per_epoch / 2) & !7).max(8);
+        let mut offset = 0usize;
+        while offset < total_elems {
+            let chunk = (total_elems - offset).min(max_elems);
+            let byte_off = (offset as u64).saturating_mul(2);
+            self.all_reduce_f16(
+                ex,
+                local_in_ptr + byte_off,
+                out_ptr + byte_off,
+                rank,
+                i32::try_from(chunk)
+                    .map_err(|_| CudaError::new(-10, "all_reduce_chunked_f16 chunk overflow"))?,
+            )?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
     /// Full-duplex pipelined `TP=2` `FP16` AllReduce for real 2-GPU execution (`rank` running on device `rank`).
     /// Overlaps Copy-Engine PCIe Upstream DMA TX (`dma_pipes[rank].stream`) with SM PCIe Downstream RX (`ex.stream`)
     /// across up to 8 chunks, while remaining 100% CUDA-Graph capturable.

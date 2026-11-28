@@ -109,8 +109,9 @@ impl FullAttentionLayerWeights {
         local_q_heads: usize,
         skip_topk: bool,
         fuse_o_h64: bool,
+        cache_ord: usize,
     ) -> Result<()> {
-        let kv_bufs = &kv_pool.layers[self.kv_layer_ordinal];
+        let kv_bufs = &kv_pool.layers[cache_ord];
         qsa_idx.index_qk_proj.forward(
             ex,
             cublas,

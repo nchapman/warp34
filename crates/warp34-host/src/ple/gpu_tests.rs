@@ -1981,18 +1981,20 @@ fn fused_hc_combine_tap_rmsnorm_matches_unfused_zero_ulp() {
 fn test_mhc_route_and_merge_gpu_parity() {
     let _dev = CudaDevice::set_current(0).unwrap();
     let stream = CudaStream::new(0).unwrap();
-    let ex = stream.exec(0, 0);
-    let num_tokens = 3usize;
-    let hidden = 128usize;
+    let scratch = DeviceBuffer::alloc(0, 1024 * 1024).unwrap();
+    let ex = stream.exec(scratch.addr(), 1024 * 1024);
     let iterations = 20usize;
-    let pre_scale = 1.0f32;
 
-    for &(streams, fixed_identity, use_mask, with_leave) in &[
-        (2usize, false, false, false),
-        (2, false, false, true),
-        (2, true, false, true),
-        (2, false, true, true),
-        (4, false, false, true),
+    for &(num_tokens, hidden, streams, fixed_identity, use_mask, with_leave, pre_scale) in &[
+        (1usize, 4096usize, 2usize, false, false, false, 1.0f32),
+        (1, 4096, 2, false, false, true, 1.0),
+        (3, 128, 2, false, false, false, 1.0),
+        (3, 128, 2, true, false, true, 0.5),
+        (3, 300, 2, false, true, true, 1.0),
+        (3, 128, 2, false, true, false, 1.0),
+        (3, 128, 4, false, false, true, 1.0),
+        (2, 256, 4, true, false, true, 0.75),
+        (12, 256, 2, false, false, true, 1.0),
     ] {
         let flat = streams * hidden;
         let out_dim = 2 * streams + if fixed_identity { 0 } else { streams * streams };
@@ -2008,7 +2010,7 @@ fn test_mhc_route_and_merge_gpu_parity() {
         let bias: Vec<f32> = (0..out_dim)
             .map(|i| ((i as f32) - (out_dim as f32) * 0.5) * 0.15)
             .collect();
-        let mask: Vec<u8> = vec![1, 0, 1];
+        let mask: Vec<u8> = (0..num_tokens).map(|t| u8::from(t % 2 == 0)).collect();
 
         let d_res = dev_from_slice(&res_f16, &stream);
         let d_branch_in = dev_from_slice(&branch_in_f16, &stream);
@@ -2063,9 +2065,14 @@ fn test_mhc_route_and_merge_gpu_parity() {
             if use_mask && mask[tok] == 0 {
                 for d in 0..hidden {
                     assert_eq!(h_branch_out[tok * hidden + d], f32_to_f16(0.0));
+                    if with_leave {
+                        assert_eq!(h_leave[tok * hidden + d], f32_to_f16(0.0));
+                    }
                 }
-                for k in 0..flat {
-                    assert_eq!(h_res_out[tok * flat + k], res_f16[tok * flat + k]);
+                if !with_leave {
+                    for k in 0..flat {
+                        assert_eq!(h_res_out[tok * flat + k], f32_to_f16(0.0));
+                    }
                 }
                 continue;
             }

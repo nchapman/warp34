@@ -792,12 +792,13 @@ impl Qwen3_5ModelRank {
             let layer = &self.layers[layer_idx];
             if let (Some(mhc_cfg), Some(mhc_w)) = (self.cfg.mhc, layer.mhc.as_ref()) {
                 // SenseNova-Loop mHC layer: multi-stream residual with Sinkhorn routing.
+                let valid_mask_ptr = attn.valid_token_mask as usize as u64;
                 if phys_idx == mhc_cfg.start {
                     crate::ple::gpu_ops::hc_init_streams_f16(
                         ex,
                         s.residual,
                         s.mhc_residual,
-                        0,
+                        valid_mask_ptr,
                         rows,
                         mhc_cfg.streams,
                         h,
@@ -811,7 +812,7 @@ impl Qwen3_5ModelRank {
                     s.mhc_branch,
                     s.mhc_post,
                     s.mhc_mix,
-                    0,
+                    valid_mask_ptr,
                     rows,
                     mhc_cfg.streams,
                     h,
@@ -858,7 +859,7 @@ impl Qwen3_5ModelRank {
                     pre_attn_targets,
                 )?;
                 if let Some(tp2) = tp2 {
-                    tp2.all_reduce_f16(ex, s.block, s.block, self.rank as i32, (rows * h) as i32)?;
+                    tp2.all_reduce_chunked_f16(ex, s.block, s.block, self.rank as i32, rows * h)?;
                 }
                 if let Some(dump) = dump_out.as_deref_mut()
                     && self.rank == 0
@@ -878,7 +879,7 @@ impl Qwen3_5ModelRank {
                     s.mhc_post,
                     s.mhc_mix,
                     0,
-                    0,
+                    valid_mask_ptr,
                     rows,
                     mhc_cfg.streams,
                     h,
@@ -891,7 +892,7 @@ impl Qwen3_5ModelRank {
                     s.mhc_branch,
                     s.mhc_post,
                     s.mhc_mix,
-                    0,
+                    valid_mask_ptr,
                     rows,
                     mhc_cfg.streams,
                     h,
@@ -923,7 +924,7 @@ impl Qwen3_5ModelRank {
                                 post_ln_ptr as *const c_void,
                                 pre_mlp_targets[0] as *mut c_void,
                                 pre_mlp_targets[1] as *mut c_void,
-                                core::ptr::null(),
+                                attn.valid_token_mask,
                                 rows as i32,
                                 h as i32,
                                 eps,
@@ -940,7 +941,7 @@ impl Qwen3_5ModelRank {
                                 s.mhc_branch as *const c_void,
                                 post_ln_ptr as *const c_void,
                                 s.normed as *mut c_void,
-                                core::ptr::null(),
+                                attn.valid_token_mask,
                                 rows as i32,
                                 h as i32,
                                 eps,
@@ -975,7 +976,7 @@ impl Qwen3_5ModelRank {
                     pre_mlp_targets[1],
                 )?;
                 if let Some(tp2) = tp2 {
-                    tp2.all_reduce_f16(ex, s.mlp, s.mlp, self.rank as i32, (rows * h) as i32)?;
+                    tp2.all_reduce_chunked_f16(ex, s.mlp, s.mlp, self.rank as i32, rows * h)?;
                 }
                 let is_leave = phys_idx == mhc_cfg.end - 1;
                 crate::ple::gpu_ops::mhc_merge_f16(
@@ -985,11 +986,33 @@ impl Qwen3_5ModelRank {
                     s.mhc_post,
                     s.mhc_mix,
                     if is_leave { s.residual } else { 0 },
-                    0,
+                    valid_mask_ptr,
                     rows,
                     mhc_cfg.streams,
                     h,
                 )?;
+                if let Some(dump) = dump_out.as_deref_mut()
+                    && self.rank == 0
+                    && exec_idx + 1 < self.execution_plan.len()
+                {
+                    if is_leave {
+                        Self::record_dump_f16(
+                            &self.stream,
+                            s.residual,
+                            vec![rows, h],
+                            &format!("exec_{exec_idx}_layer_{layer_idx}_hidden_after"),
+                            dump,
+                        )?;
+                    } else {
+                        Self::record_dump_f16(
+                            &self.stream,
+                            s.mhc_residual,
+                            vec![rows, mhc_cfg.streams * h],
+                            &format!("exec_{exec_idx}_layer_{layer_idx}_mhc_after"),
+                            dump,
+                        )?;
+                    }
+                }
                 if is_leave
                     && exec_idx + 1 == self.execution_plan.len()
                     && let Some(norm_w) = self.final_residual.single_stream_norm_ptr()
@@ -1002,7 +1025,7 @@ impl Qwen3_5ModelRank {
                                 s.residual as *const c_void,
                                 norm_w as *const c_void,
                                 final_out as *mut c_void,
-                                core::ptr::null(),
+                                attn.valid_token_mask,
                                 rows as i32,
                                 h as i32,
                                 eps,
@@ -1290,15 +1313,20 @@ impl Qwen3_5ModelRank {
                     )?;
                 }
             }
-            if layer_idx + 1 < self.layers.len()
+            if exec_idx + 1 < self.execution_plan.len()
                 && let Some(dump) = dump_out.as_deref_mut()
                 && self.rank == 0
             {
+                let key = if self.cfg.loop_settings.is_some() {
+                    format!("exec_{exec_idx}_layer_{layer_idx}_hidden_after")
+                } else {
+                    format!("layer_{layer_idx}_hidden_after")
+                };
                 Self::record_dump_f16(
                     &self.stream,
                     s.residual,
                     vec![rows, streams * h],
-                    &format!("layer_{layer_idx}_hidden_after"),
+                    &key,
                     dump,
                 )?;
             }
@@ -1479,6 +1507,7 @@ impl Qwen3_5ModelRank {
                         qh,
                         false,
                         fuse_o_h64,
+                        cache_ord,
                     )?;
                 } else {
                     check_rc(

@@ -719,6 +719,11 @@ pub(crate) fn serving_reserve(
     capacity: usize,
 ) -> Result<ServingReserve> {
     let cfg = DFlash2Config::load(dir)?;
+    if target.loop_settings.is_some() || target.mhc.is_some() {
+        return Err(loader_err(
+            "DFlash2 speculative decoding is not supported on looped/mHC target models",
+        ));
+    }
     if cfg.model.hidden_size != target.hidden_size
         || cfg.model.vocab_size != target.vocab_size
         || cfg
@@ -809,6 +814,11 @@ impl DFlash2Rank {
         max_rows: usize,
     ) -> Result<Self> {
         let cfg = DFlash2Config::load(dir)?;
+        if t.cfg.loop_settings.is_some() || t.cfg.mhc.is_some() {
+            return Err(loader_err(
+                "DFlash2 speculative decoding is not supported on looped/mHC target models",
+            ));
+        }
         let c = &cfg.model;
         let (h, d, tp, r) = (c.hidden_size, c.head_dim, t.tp_size, t.rank);
         if !matches!(tp, 1 | 2 | 4)

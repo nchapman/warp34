@@ -1254,6 +1254,26 @@ impl ModelConfig {
         };
         let (loop_settings, mhc) =
             Self::parse_loop_and_mhc(root, tc, num_hidden_layers, &layer_types)?;
+        if (loop_settings.is_some() || mhc.is_some())
+            && midloop.iter().any(|&(_, _, passes)| passes > 1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "midloop is not supported together with loop_settings or mhc",
+            ));
+        }
+        if mhc.is_some() && hc_count > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mhc is not supported together with hc_count > 1",
+            ));
+        }
+        if loop_settings.is_some() && ple_embed_dim > 0 && !ple_layer_ids.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "loop_settings is not supported together with PLE",
+            ));
+        }
 
         let output_gate_type = tc
             .get("output_gate_type")

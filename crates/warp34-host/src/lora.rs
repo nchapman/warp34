@@ -1760,6 +1760,12 @@ pub fn attach_lora_to_rank(
 
     for ad in adapters {
         for &(a, b, passes) in &ad.midloop {
+            if passes > 1 && (cfg.loop_settings.is_some() || cfg.mhc.is_some()) {
+                return Err(loader_err_msg(format!(
+                    "LoRA adapter '{}': midloop is not supported on looped/mHC models",
+                    ad.name
+                )));
+            }
             if passes < 1 || a > b || b >= cfg.num_hidden_layers {
                 return Err(loader_err_msg(format!(
                     "LoRA adapter '{}': invalid midloop triple [{a}, {b}, {passes}] for num_hidden_layers={}",

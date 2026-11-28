@@ -292,6 +292,67 @@ fn warmup_hadamard_and_bonsai_kernels(
 }
 
 #[cfg(feature = "cuda")]
+fn warmup_mhc_kernels(
+    ex: &Warp34Exec,
+    buf_a: u64,
+    buf_b: u64,
+    buf_c: u64,
+    buf_d: u64,
+    buf_ws: u64,
+    streams: i32,
+) -> Result<()> {
+    let mhc_bias = buf_c;
+    let mhc_post = buf_c + 1024;
+    let mhc_mix = buf_c + 2048;
+    for fixed_identity in [0i32, 1i32] {
+        for num_tokens in [1i32, 9i32] {
+            check_rc(
+                // SAFETY: Warmup arena buffers are aligned and disjoint across bias/post/mix.
+                unsafe {
+                    ffi::warp34_mhc_route_and_pre_f16(
+                        ex,
+                        buf_b as *const c_void,
+                        buf_ws as *const f32,
+                        mhc_bias as *const f32,
+                        buf_d as *mut c_void,
+                        mhc_post as *mut f32,
+                        mhc_mix as *mut f32,
+                        core::ptr::null(),
+                        num_tokens,
+                        streams,
+                        64,
+                        2,
+                        fixed_identity,
+                        1.0,
+                    )
+                },
+                "warmup warp34_mhc_route_and_pre_f16",
+            )?;
+        }
+    }
+    for hs in [64i32, 60i32] {
+        check_rc(
+            // SAFETY: Warmup arena buffers are aligned and sized for both vec8 and scalar merge.
+            unsafe {
+                ffi::warp34_mhc_merge_f16(
+                    ex,
+                    buf_b as *mut c_void,
+                    buf_d as *const c_void,
+                    mhc_post as *const f32,
+                    mhc_mix as *const f32,
+                    buf_a as *mut c_void,
+                    core::ptr::null(),
+                    1,
+                    streams,
+                    hs,
+                )
+            },
+            "warmup warp34_mhc_merge_f16",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
     let dev = CudaDevice::set_current(device_id)?;
     let dev_props = dev.props()?;
@@ -727,40 +788,7 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
             ),
             "warmup warp34_hc_init_streams_f16"
         )?;
-        warmup_ffi!(
-            ffi::warp34_mhc_route_and_pre_f16(
-                &ex,
-                buf_b as *const c_void,
-                buf_ws as *const f32,
-                buf_c as *const f32,
-                buf_d as *mut c_void,
-                buf_c as *mut f32,
-                buf_c as *mut f32,
-                core::ptr::null(),
-                1,
-                streams,
-                64,
-                2,
-                0,
-                1.0,
-            ),
-            "warmup warp34_mhc_route_and_pre_f16"
-        )?;
-        warmup_ffi!(
-            ffi::warp34_mhc_merge_f16(
-                &ex,
-                buf_b as *mut c_void,
-                buf_d as *const c_void,
-                buf_c as *const f32,
-                buf_c as *const f32,
-                buf_a as *mut c_void,
-                core::ptr::null(),
-                1,
-                streams,
-                64,
-            ),
-            "warmup warp34_mhc_merge_f16"
-        )?;
+        warmup_mhc_kernels(&ex, buf_a, buf_b, buf_c, buf_d, buf_ws, streams)?;
     }
     for hs in [128i32, 3072, 5120, 6144] {
         // SAFETY: Pure query returning constant signal struct byte size.

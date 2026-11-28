@@ -667,6 +667,8 @@ impl Qwen3_5ModelRank {
             }
             let is_replicated = name.contains("norm.")
                 || name.contains("hyper_connection")
+                || name.contains(".mhc_attn.")
+                || name.contains(".mhc_ffn.")
                 || name.contains(".ple.")
                 || name.contains(".indexer.")
                 || name.ends_with(".mlp.gate.weight")
@@ -703,7 +705,10 @@ impl Qwen3_5ModelRank {
                     }
                 }
                 "F32" => {
-                    if name.ends_with(".A_log") {
+                    if name.ends_with(".A_log")
+                        || name.contains(".mhc_attn.")
+                        || name.contains(".mhc_ffn.")
+                    {
                         info.num_elems().saturating_mul(4)
                     } else {
                         info.num_elems().saturating_mul(2)

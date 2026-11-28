@@ -399,6 +399,12 @@ impl Qwen3_5ModelRank {
         if (export_final_hidden || !tap_layer_ids.is_empty()) && max_tap_rows == 0 {
             return Err(loader_err("speculative tap capacity must be positive"));
         }
+        if !tap_layer_ids.is_empty() && (self.cfg.loop_settings.is_some() || self.cfg.mhc.is_some())
+        {
+            return Err(loader_err(
+                "DFlash2 layer taps are not supported on looped/mHC models",
+            ));
+        }
         if tap_layer_ids
             .iter()
             .enumerate()
