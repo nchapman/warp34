@@ -649,6 +649,10 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
                     "warmup warp34_marlin_gemm_bf16u4",
                 ),
                 (
+                    ffi::warp34_marlin_gemm_bf16u8 as MarlinGemmFn,
+                    "warmup warp34_marlin_gemm_bf16u8",
+                ),
+                (
                     ffi::warp34_marlin_gemm_f16u8 as MarlinGemmFn,
                     "warmup warp34_marlin_gemm_f16u8",
                 ),

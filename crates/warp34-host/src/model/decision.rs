@@ -681,7 +681,7 @@ impl Qwen3_5Engine {
             rank.batched_decode_graphs.clear();
             rank.speculative_logits_rows = 0;
             rank.speculative_logits = None;
-            rank.configure_speculative_taps(&[], false, 0)?;
+            rank.configure_speculative_taps(&[], false, false, 0)?;
         }
         Ok(())
     }

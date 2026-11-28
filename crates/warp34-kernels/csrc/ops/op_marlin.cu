@@ -624,6 +624,43 @@ static MarlinFuncPtr get_marlin_kernel_bf16u4(thread_config_t const& th_config,
     return nullptr;
 }
 
+static MarlinFuncPtr get_marlin_kernel_bf16u8(thread_config_t const& th_config,
+                                              int thread_m_blocks,
+                                              bool m_block_size_8,
+                                              int group_blocks) {
+    if (group_blocks == -1) {
+        MARLIN_CASES_15_ATYPE(marlin::kBF16, marlin::kU8B128, -1)
+        return nullptr;
+    }
+    if (group_blocks == 2) {
+        MARLIN_CASES_15_ATYPE(marlin::kBF16, marlin::kU8B128, 2)
+        return nullptr;
+    }
+    if (group_blocks == 4) {
+        MARLIN_CASES_15_ATYPE(marlin::kBF16, marlin::kU8B128, 4)
+        return nullptr;
+    }
+    if (group_blocks == 8) {
+        MARLIN_CASES_15_ATYPE(marlin::kBF16, marlin::kU8B128, 8)
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static MarlinFuncPtr get_marlin_kernel_bf16(thread_config_t const& th_config,
+                                            int num_bits,
+                                            int thread_m_blocks,
+                                            bool m_block_size_8,
+                                            int group_blocks) {
+    if (num_bits == 8) {
+        return get_marlin_kernel_bf16u8(th_config, thread_m_blocks, m_block_size_8, group_blocks);
+    }
+    if (num_bits == 4) {
+        return get_marlin_kernel_bf16u4(th_config, thread_m_blocks, m_block_size_8, group_blocks);
+    }
+    return nullptr;
+}
+
 static MarlinFuncPtr get_marlin_kernel_f16u2(thread_config_t const& th_config,
                                              int thread_m_blocks,
                                              bool m_block_size_8,
@@ -771,7 +808,7 @@ static thread_config_t choose_thread_config(int prob_m, int prob_n, int prob_k,
         if (is_s8_shared) {
             return get_marlin_kernel_s8_shared(cfg, num_bits, u2_sym, thread_m_blocks, m_block_size_8, group_blocks) != nullptr;
         }
-        return is_bf16 ? (get_marlin_kernel_bf16u4(cfg, thread_m_blocks, m_block_size_8, group_blocks) != nullptr)
+        return is_bf16 ? (get_marlin_kernel_bf16(cfg, num_bits, thread_m_blocks, m_block_size_8, group_blocks) != nullptr)
                        : (get_marlin_kernel_f16(cfg, num_bits, has_zp, thread_m_blocks, m_block_size_8, group_blocks, u2_sym) != nullptr);
     };
     if (thread_m_blocks > 1) {
@@ -989,7 +1026,7 @@ static int marlin_gemm_impl(const warp34_exec* ex, const void* A, const void* B,
                 const bool cfg128_has_kernel = chunk_s8
                     ? (get_marlin_kernel_s8_shared(cfg128, num_bits, u2_sym, thread_m_blocks, m_block_size_8, group_blocks) != nullptr)
                     : (is_bf16
-                        ? (get_marlin_kernel_bf16u4(cfg128, thread_m_blocks, m_block_size_8, group_blocks) != nullptr)
+                        ? (get_marlin_kernel_bf16(cfg128, num_bits, thread_m_blocks, m_block_size_8, group_blocks) != nullptr)
                         : (get_marlin_kernel_f16(cfg128, num_bits, has_zp, thread_m_blocks, m_block_size_8, group_blocks, u2_sym) != nullptr));
                 if (is_valid_config(cfg128, thread_m_blocks, prob_m_split, prob_n, prob_k,
                                     num_bits, groupsize, has_zp, stages, max_shared_mem, chunk_s8) &&
@@ -1049,7 +1086,7 @@ static int marlin_gemm_impl(const warp34_exec* ex, const void* A, const void* B,
         auto kernel = chunk_s8
             ? get_marlin_kernel_s8_shared(th_cfg, num_bits, u2_sym, thread_m_blocks, m_block_size_8, group_blocks)
             : (is_bf16
-                ? get_marlin_kernel_bf16u4(th_cfg, thread_m_blocks, m_block_size_8, group_blocks)
+                ? get_marlin_kernel_bf16(th_cfg, num_bits, thread_m_blocks, m_block_size_8, group_blocks)
                 : get_marlin_kernel_f16(
                       th_cfg, num_bits, has_zp, thread_m_blocks, m_block_size_8, group_blocks,
                       u2_sym));
@@ -1113,8 +1150,9 @@ static int warmup_all_specializations_impl(int max_shared_mem) {
     static constexpr int kGroups[4] = {-1, 2, 4, 8};
     for (int gb : kGroups) {
         for (const auto& sc : kCases) {
-            MarlinFuncPtr fns[9] = {
+            MarlinFuncPtr fns[10] = {
                 get_marlin_kernel_bf16u4(sc.cfg, sc.m_blocks, sc.m8, gb),
+                get_marlin_kernel_bf16u8(sc.cfg, sc.m_blocks, sc.m8, gb),
                 get_marlin_kernel_f16u2(sc.cfg, sc.m_blocks, sc.m8, gb),
                 get_marlin_kernel_f16u2_sym(sc.cfg, sc.m_blocks, sc.m8, gb),
                 get_marlin_kernel_f16u4(sc.cfg, sc.m_blocks, sc.m8, gb),
@@ -1276,6 +1314,14 @@ extern "C" int warp34_marlin_gemm_bf16u4(const warp34_exec* ex, const void* a, c
                                       int64_t workspace_ints, int group_blocks) {
     return warp34_marlin::marlin_gemm_impl(
         ex, a, b, scales, nullptr, c, workspace, m, n, k, workspace_ints, group_blocks, 4, false, true);
+}
+
+extern "C" int warp34_marlin_gemm_bf16u8(const warp34_exec* ex, const void* a, const void* b,
+                                      const void* scales, void* c, int32_t* workspace,
+                                      int64_t m, int64_t n, int64_t k,
+                                      int64_t workspace_ints, int group_blocks) {
+    return warp34_marlin::marlin_gemm_impl(
+        ex, a, b, scales, nullptr, c, workspace, m, n, k, workspace_ints, group_blocks, 8, false, true);
 }
 
 extern "C" int warp34_marlin_gemm_f16u4_zp(const warp34_exec* ex, const void* a, const void* b,

@@ -127,9 +127,10 @@ impl Qwen3_5ModelRank {
             && let Some(slot) = self.tap_layer_ids.iter().position(|&id| id == layer_idx)
             && let Some(buf) = &self.tap_aux_bf16
         {
+            let total_taps = self.tap_layer_ids.len() + usize::from(self.tap_final_postnorm);
             (
                 buf.addr(),
-                (self.tap_layer_ids.len() * h_dim) as i32,
+                (total_taps * h_dim) as i32,
                 (slot * h_dim) as i32,
             )
         } else {
@@ -991,6 +992,28 @@ impl Qwen3_5ModelRank {
                     mhc_cfg.streams,
                     h,
                 )?;
+                if is_leave {
+                    let (tap_dst, tap_stride, tap_offset) =
+                        self.layer_tap_target(exec_idx, rows, h);
+                    if tap_dst != 0 {
+                        check_rc(
+                            // SAFETY: s.residual holds rows * h FP16s; tap_dst is sized for rows * tap_stride BF16s.
+                            unsafe {
+                                ffi::warp34_tap_add_f16_to_bf16(
+                                    ex,
+                                    s.residual as *const c_void,
+                                    core::ptr::null(),
+                                    tap_dst as *mut c_void,
+                                    rows as i32,
+                                    h as i32,
+                                    tap_stride,
+                                    tap_offset,
+                                )
+                            },
+                            "mhc leave layer tap",
+                        )?;
+                    }
+                }
                 if let Some(dump) = dump_out.as_deref_mut()
                     && self.rank == 0
                     && exec_idx + 1 < self.execution_plan.len()
@@ -1195,7 +1218,7 @@ impl Qwen3_5ModelRank {
             let is_final_midloop_pass =
                 active_midloop.is_none_or(|(_, _, passes, pass_idx)| pass_idx + 1 == passes);
             let (dst, stride, offset) = if is_final_midloop_pass {
-                self.layer_tap_target(layer_idx, rows, h)
+                self.layer_tap_target(exec_idx, rows, h)
             } else {
                 (0, 0, 0)
             };
@@ -1364,6 +1387,28 @@ impl Qwen3_5ModelRank {
             },
             final_hc_pre_normed,
         )?;
+        if self.tap_final_postnorm
+            && rows <= self.max_tap_rows
+            && let Some(buf) = &self.tap_aux_bf16
+        {
+            let total_taps = self.tap_layer_ids.len() + 1;
+            check_rc(
+                // SAFETY: final_out holds rows * h FP16s; tap_aux_bf16 holds rows * total_taps * h BF16s.
+                unsafe {
+                    ffi::warp34_tap_add_f16_to_bf16(
+                        ex,
+                        final_out as *const c_void,
+                        core::ptr::null(),
+                        buf.addr() as *mut c_void,
+                        rows as i32,
+                        h as i32,
+                        (total_taps * h) as i32,
+                        (self.tap_layer_ids.len() * h) as i32,
+                    )
+                },
+                "final_postnorm layer tap",
+            )?;
+        }
         self.last_norm_hidden_ptr = final_out;
         self.last_norm_hidden_rows = rows;
         self.last_mtp_hidden_ptr = match &self.final_residual {

@@ -286,7 +286,7 @@ impl NativeProposer {
         let h = engine.cfg.hidden_size;
         let mtp_row_bytes = engine.cfg.hyper_hidden_size() * 2;
         let use_graph = engine.use_cuda_graph;
-        let (ranks, taps, k, row_bytes, tap_row_bytes) = match config.kind {
+        let (ranks, taps, tap_final_postnorm, k, row_bytes, tap_row_bytes) = match config.kind {
             SpeculativeKind::Mtp => {
                 let model_dir = &engine.model_dir;
                 let ranks = if engine.ranks.len() <= 1 {
@@ -325,6 +325,7 @@ impl NativeProposer {
                 (
                     Ranks::Mtp(ranks),
                     vec![],
+                    false,
                     config.mtp_k,
                     mtp_row_bytes,
                     mtp_row_bytes,
@@ -373,12 +374,20 @@ impl NativeProposer {
                     })?
                 };
                 let taps = ranks[0].cfg.target_layers.clone();
+                let tap_final_postnorm = ranks[0].cfg.tap_final_postnorm;
                 let k = ranks[0].cfg.block_size - 1;
                 // Host memos store projected `ctx = rms_norm(fc(tap_aux))` (`1 × H × 2B`, 5× smaller
                 // than raw `tap_aux_bf16` and 0-ULP exact); `tap_row_bytes` tracks raw GPU tap stride.
                 let row_bytes = h * 2;
-                let tap_row_bytes = h * taps.len() * 2;
-                (Ranks::DFlash(ranks), taps, k, row_bytes, tap_row_bytes)
+                let tap_row_bytes = h * ranks[0].cfg.feature_count() * 2;
+                (
+                    Ranks::DFlash(ranks),
+                    taps,
+                    tap_final_postnorm,
+                    k,
+                    row_bytes,
+                    tap_row_bytes,
+                )
             }
         };
         let tail = engine
@@ -402,11 +411,12 @@ impl NativeProposer {
             for rank in 0..engine.ranks.len() {
                 if let Err(e) = engine.ranks[rank].configure_speculative_taps(
                     &taps,
+                    tap_final_postnorm,
                     config.kind == SpeculativeKind::Mtp,
                     rows,
                 ) {
                     for t in &mut engine.ranks {
-                        let _ = t.configure_speculative_taps(&[], false, 0);
+                        let _ = t.configure_speculative_taps(&[], false, false, 0);
                     }
                     return Err(e);
                 }

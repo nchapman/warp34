@@ -19,7 +19,7 @@ fn cached_4b_mtp_k123() {
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 1, KvFormatPolicy::Fp16, Some(8), false).unwrap();
     let tokens = engine.encode("The capital of France is").unwrap();
     engine.ranks[0]
-        .configure_speculative_taps(&[], true, 64)
+        .configure_speculative_taps(&[], false, true, 64)
         .unwrap();
     let page = engine.alloc_kv_page().unwrap();
     let state = engine.alloc_state_slot().unwrap();
@@ -111,7 +111,7 @@ fn cached_4b_mtp_k123() {
     engine.ranks[0].spec_verify_graphs.clear();
     engine.ranks[0].batched_decode_graphs.clear();
     engine.ranks[0]
-        .configure_speculative_taps(&[], true, 2)
+        .configure_speculative_taps(&[], false, true, 2)
         .unwrap();
     engine.reset_all_states().unwrap();
     let fallback_page = engine.alloc_kv_page().unwrap();

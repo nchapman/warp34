@@ -382,6 +382,7 @@ impl Qwen3_5ModelRank {
     pub fn configure_speculative_taps(
         &mut self,
         tap_layer_ids: &[usize],
+        tap_final_postnorm: bool,
         export_final_hidden: bool,
         max_tap_rows: usize,
     ) -> Result<()> {
@@ -396,30 +397,35 @@ impl Qwen3_5ModelRank {
                 "configure speculative taps before decode graph capture",
             ));
         }
-        if (export_final_hidden || !tap_layer_ids.is_empty()) && max_tap_rows == 0 {
+        let total_taps = tap_layer_ids.len() + usize::from(tap_final_postnorm);
+        if (export_final_hidden || total_taps > 0) && max_tap_rows == 0 {
             return Err(loader_err("speculative tap capacity must be positive"));
-        }
-        if !tap_layer_ids.is_empty() && (self.cfg.loop_settings.is_some() || self.cfg.mhc.is_some())
-        {
-            return Err(loader_err(
-                "DFlash2 layer taps are not supported on looped/mHC models",
-            ));
         }
         if tap_layer_ids
             .iter()
             .enumerate()
-            .any(|(i, &id)| id >= self.layers.len() || tap_layer_ids[..i].contains(&id))
+            .any(|(i, &id)| id >= self.execution_plan.len() || tap_layer_ids[..i].contains(&id))
         {
             return Err(loader_err("tap layer ids must be unique and in range"));
+        }
+        if let Some(mhc) = self.cfg.mhc {
+            for &id in tap_layer_ids {
+                let phys = self.execution_plan[id];
+                if phys >= mhc.start && phys < mhc.end - 1 {
+                    return Err(loader_err(
+                        "speculative taps cannot target interior (non-leave) mHC layers",
+                    ));
+                }
+            }
         }
         self.device.make_current()?;
         self.stream.synchronize()?;
         let row_elems = max_tap_rows
             .checked_mul(self.cfg.hidden_size)
             .ok_or_else(|| loader_err("tap capacity overflow"))?;
-        let tap_aux_bf16 = if !tap_layer_ids.is_empty() {
+        let tap_aux_bf16 = if total_taps > 0 {
             let bytes = row_elems
-                .checked_mul(tap_layer_ids.len())
+                .checked_mul(total_taps)
                 .and_then(|n| n.checked_mul(2))
                 .ok_or_else(|| loader_err("tap capacity overflow"))?;
             Some(DeviceBuffer::alloc(self.device.device_id, bytes)?)
@@ -437,10 +443,11 @@ impl Qwen3_5ModelRank {
             None
         };
         self.tap_layer_ids = tap_layer_ids.to_vec();
+        self.tap_final_postnorm = tap_final_postnorm;
         self.max_tap_rows = max_tap_rows;
         self.tap_aux_bf16 = tap_aux_bf16;
         self.last_final_hidden_f16 = last_final_hidden_f16;
-        if (export_final_hidden || !tap_layer_ids.is_empty()) && self.rank == 0 {
+        if (export_final_hidden || total_taps > 0) && self.rank == 0 {
             let _ = self
                 .batched_decode_io
                 .ensure_pipeline_hidden_slot_ptr(0, self.cfg.hyper_hidden_size() * 2);

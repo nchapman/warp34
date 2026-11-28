@@ -12,8 +12,7 @@ use crate::loader::{
 };
 use crate::model::{
     DEVICE_SCRATCH_ALIGNMENT_BYTES, MARLIN_CHANNELWISE_GROUP_BLOCKS, MARLIN_GROUP_BLOCK_K,
-    MARLIN_TILE_K_W4, MARLIN_TILE_N, Qwen3_5ModelRank, U4_NIBBLES_PER_U32, loader_err,
-    loader_err_ctx,
+    MARLIN_TILE_K_W4, MARLIN_TILE_N, Qwen3_5ModelRank, loader_err, loader_err_ctx,
 };
 use core::ffi::c_void;
 use serde_json::Value;
@@ -55,6 +54,9 @@ pub struct DFlash2Config {
     pub model: ModelConfig,
     pub block_size: usize,
     pub target_layers: Vec<usize>,
+    /// True when `target_feature_sources` appends `"final_postnorm"` as the final tap slot
+    /// (e.g., `SenseNova-Loop-9B-DFlash2`: `[3, 27, 51, 54, "final_postnorm"]`).
+    pub tap_final_postnorm: bool,
     pub group: usize,
     pub taps: usize,
     pub selector_rank: usize,
@@ -63,6 +65,28 @@ pub struct DFlash2Config {
     pub window: usize,
 }
 impl DFlash2Config {
+    #[inline]
+    pub fn feature_count(&self) -> usize {
+        self.target_layers.len() + usize::from(self.tap_final_postnorm)
+    }
+
+    pub fn validate_target_taps(&self, target: &ModelConfig) -> Result<()> {
+        let exec_plan = target.execution_plan();
+        for &l in &self.target_layers {
+            if l >= exec_plan.len() {
+                return Err(loader_err("DFlash target hidden/vocabulary/tap mismatch"));
+            }
+            if let Some(mhc) = target.mhc {
+                let phys = exec_plan[l];
+                if phys >= mhc.start && phys < mhc.end - 1 {
+                    return Err(loader_err(
+                        "DFlash2 cannot tap interior (non-leave) mHC layers",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn load(dir: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| loader_err_ctx("read DFlash config", e.to_string()))?;
@@ -142,10 +166,33 @@ impl DFlash2Config {
         } else {
             0
         };
+        let mut tap_final_postnorm = false;
+        if let Some(sources) = root.get("target_feature_sources").and_then(Value::as_array)
+            && !sources.is_empty()
+        {
+            let mut numeric = Vec::with_capacity(sources.len());
+            for (idx, item) in sources.iter().enumerate() {
+                if let Some(n) = item.as_u64().and_then(|v| usize::try_from(v).ok()) {
+                    numeric.push(n);
+                } else if item.as_str() == Some("final_postnorm") && idx + 1 == sources.len() {
+                    tap_final_postnorm = true;
+                } else {
+                    return Err(loader_err(
+                        "unsupported DFlash target_feature_sources entry",
+                    ));
+                }
+            }
+            if numeric != target_layers {
+                return Err(loader_err(
+                    "DFlash target_feature_sources mismatch with target_layer_ids",
+                ));
+            }
+        }
         let cfg = Self {
             model,
             block_size: integer("block_size")?,
             target_layers,
+            tap_final_postnorm,
             group: integer("conv_group_size")?,
             taps: integer("conv_kernel_size")?,
             selector_rank: integer("selector_rank")?,
@@ -157,7 +204,7 @@ impl DFlash2Config {
         let m = &cfg.model;
         if !matches!(cfg.block_size, 8 | 16)
             || m.num_hidden_layers != DFLASH2_NUM_LAYERS
-            || cfg.target_layers.len() != DFLASH2_NUM_LAYERS
+            || cfg.feature_count() != DFLASH2_NUM_LAYERS
             || cfg.target_layers.windows(2).any(|v| v[0] >= v[1])
             || cfg.group == 0
             || !m.hidden_size.is_multiple_of(cfg.group)
@@ -169,7 +216,7 @@ impl DFlash2Config {
             || cfg.selector_rank > DFLASH2_MAX_SELECTOR_RANK
             || cfg.mask_token < 0
             || cfg.mask_token as usize >= m.vocab_size
-            || !matches!(m.hidden_size, 2560 | 5120)
+            || !matches!(m.hidden_size, 2560 | 4096 | 5120)
             || !matches!(m.head_dim, 128 | 256)
             || m.num_attention_heads == 0
             || m.num_key_value_heads == 0
@@ -204,11 +251,12 @@ enum Linear {
         n: usize,
         k: usize,
     },
-    MarlinBf16U4B8 {
+    MarlinBf16 {
         weight: u64,
         scales: u64,
         n: usize,
         k: usize,
+        bits: u8,
         group_blocks: i32,
         hadamard_block: usize,
     },
@@ -227,11 +275,12 @@ impl Linear {
                 t.cublas
                     .gemm_bf16(x, weight, y, rows as i32, n as i32, k as i32)
             }
-            Self::MarlinBf16U4B8 {
+            Self::MarlinBf16 {
                 weight,
                 scales,
                 n,
                 k,
+                bits,
                 group_blocks,
                 hadamard_block,
             } => {
@@ -259,25 +308,47 @@ impl Linear {
                 } else {
                     x
                 };
-                check_rc(
-                    // SAFETY: a_ptr, weight, scales, y, and t.marlin_ws are valid device buffers on t.stream.
-                    unsafe {
-                        ffi::warp34_marlin_gemm_bf16u4(
-                            &ex,
-                            a_ptr as *const c_void,
-                            weight as *const c_void,
-                            scales as *const c_void,
-                            y as *mut c_void,
-                            t.marlin_ws.addr() as *mut i32,
-                            rows as i64,
-                            n as i64,
-                            k as i64,
-                            (t.marlin_ws.len_bytes / 4) as i64,
-                            group_blocks,
-                        )
-                    },
-                    "DFlash marlin_gemm_bf16u4",
-                )
+                if bits == 8 {
+                    check_rc(
+                        // SAFETY: a_ptr, weight, scales, y, and t.marlin_ws are valid device buffers on t.stream.
+                        unsafe {
+                            ffi::warp34_marlin_gemm_bf16u8(
+                                &ex,
+                                a_ptr as *const c_void,
+                                weight as *const c_void,
+                                scales as *const c_void,
+                                y as *mut c_void,
+                                t.marlin_ws.addr() as *mut i32,
+                                rows as i64,
+                                n as i64,
+                                k as i64,
+                                (t.marlin_ws.len_bytes / 4) as i64,
+                                group_blocks,
+                            )
+                        },
+                        "DFlash marlin_gemm_bf16u8",
+                    )
+                } else {
+                    check_rc(
+                        // SAFETY: a_ptr, weight, scales, y, and t.marlin_ws are valid device buffers on t.stream.
+                        unsafe {
+                            ffi::warp34_marlin_gemm_bf16u4(
+                                &ex,
+                                a_ptr as *const c_void,
+                                weight as *const c_void,
+                                scales as *const c_void,
+                                y as *mut c_void,
+                                t.marlin_ws.addr() as *mut i32,
+                                rows as i64,
+                                n as i64,
+                                k as i64,
+                                (t.marlin_ws.len_bytes / 4) as i64,
+                                group_blocks,
+                            )
+                        },
+                        "DFlash marlin_gemm_bf16u4",
+                    )
+                }
             }
         }
     }
@@ -396,11 +467,12 @@ fn linear_metadata(
             product(&[rn, cn, 2])
         }
         QuantScheme::CompressedTensors {
-            num_bits: 4,
+            num_bits: bits @ (4 | 8),
             group_size,
             symmetric: true,
             ..
         } => {
+            let pack_factor = 32 / bits;
             let p = a
                 .tensor_info(&format!("{name}.weight_packed"))
                 .map_err(|e| loader_err_ctx("DFlash metadata", format!("{name}: {e}")))?;
@@ -409,8 +481,8 @@ fn linear_metadata(
                 .map_err(|e| loader_err_ctx("DFlash metadata", format!("{name}: {e}")))?;
             if a.resolve_name(&format!("{name}.weight_zero_point"))
                 .is_some()
-                || !k.is_multiple_of(8)
-                || p.shape != [n, k / 8]
+                || !k.is_multiple_of(pack_factor)
+                || p.shape != [n, k / pack_factor]
                 || !matches!(p.dtype.as_str(), "I32" | "U32")
                 || s.shape.len() != 2
                 || s.shape[0] != n
@@ -420,7 +492,7 @@ fn linear_metadata(
             {
                 return Err(loader_err_ctx("DFlash packed/scales metadata", name));
             }
-            if p.len_bytes != product(&[n, k / 8, 4])? as u64
+            if p.len_bytes != product(&[n, k / pack_factor, 4])? as u64
                 || s.len_bytes
                     != product(&[n, s.shape[1], if s.dtype == "F32" { 4 } else { 2 }])? as u64
             {
@@ -452,7 +524,7 @@ fn linear_metadata(
                 return Err(loader_err_ctx("DFlash Hadamard shard alignment", name));
             }
             sum(&[
-                product(&[rn, cn])? / 2,
+                product(&[rn, cn / pack_factor, 4])?,
                 product(&[rn, cn / gs, 2])?,
                 2 * DEVICE_SCRATCH_ALIGNMENT_BYTES,
             ])
@@ -533,7 +605,7 @@ fn weight_arena_bytes(
             bytes.push(sz);
         }
     }
-    let fc_k = product(&[h, cfg.target_layers.len()])?;
+    let fc_k = product(&[h, cfg.feature_count()])?;
     bytes.push(linear_metadata(cfg, a, "fc", h, fc_k, h, fc_k)?);
     bytes.push(linear_metadata(
         cfg,
@@ -719,20 +791,10 @@ pub(crate) fn serving_reserve(
     capacity: usize,
 ) -> Result<ServingReserve> {
     let cfg = DFlash2Config::load(dir)?;
-    if target.loop_settings.is_some() || target.mhc.is_some() {
-        return Err(loader_err(
-            "DFlash2 speculative decoding is not supported on looped/mHC target models",
-        ));
-    }
-    if cfg.model.hidden_size != target.hidden_size
-        || cfg.model.vocab_size != target.vocab_size
-        || cfg
-            .target_layers
-            .iter()
-            .any(|&l| l >= target.num_hidden_layers)
-    {
+    if cfg.model.hidden_size != target.hidden_size || cfg.model.vocab_size != target.vocab_size {
         return Err(loader_err("DFlash target hidden/vocabulary/tap mismatch"));
     }
+    cfg.validate_target_taps(target)?;
     let a = SafetensorsArchive::open(dir)
         .map_err(|e| loader_err_ctx("open DFlash weights", e.to_string()))?;
     let weights = weight_arena_bytes(&cfg, &a, tp, capacity)?;
@@ -814,11 +876,6 @@ impl DFlash2Rank {
         max_rows: usize,
     ) -> Result<Self> {
         let cfg = DFlash2Config::load(dir)?;
-        if t.cfg.loop_settings.is_some() || t.cfg.mhc.is_some() {
-            return Err(loader_err(
-                "DFlash2 speculative decoding is not supported on looped/mHC target models",
-            ));
-        }
         let c = &cfg.model;
         let (h, d, tp, r) = (c.hidden_size, c.head_dim, t.tp_size, t.rank);
         if !matches!(tp, 1 | 2 | 4)
@@ -828,10 +885,6 @@ impl DFlash2Rank {
             || !c.num_attention_heads.is_multiple_of(tp)
             || !c.num_key_value_heads.is_multiple_of(tp)
             || !c.intermediate_size.is_multiple_of(tp)
-            || cfg
-                .target_layers
-                .iter()
-                .any(|&x| x >= t.cfg.num_hidden_layers)
             || capacity == 0
             || capacity > DFLASH2_MAX_KV_CAPACITY
             || max_rows == 0
@@ -842,6 +895,7 @@ impl DFlash2Rank {
                 "DFlash target/rank/capacity mismatch (max capacity 262144 tokens / 16384 pages)",
             ));
         }
+        cfg.validate_target_taps(&t.cfg)?;
         t.device.make_current()?;
         let archive = SafetensorsArchive::open(dir)
             .map_err(|e| loader_err_ctx("open DFlash weights", e.to_string()))?;
@@ -857,7 +911,7 @@ impl DFlash2Rank {
         let mut weights =
             DeviceArena::new_on_stream(t.device.device_id, total_weight_bytes, &t.stream)?;
         let max_repack_bytes = (2 * i.max(q + 2 * kv))
-            .saturating_mul(h.saturating_mul(cfg.target_layers.len().max(1)))
+            .saturating_mul(h.saturating_mul(cfg.feature_count().max(1)))
             .div_ceil(2)
             .max(16 * 1024 * 1024);
         let mut upload_ring =
@@ -880,9 +934,10 @@ impl DFlash2Rank {
         }
         enum HostSlice {
             DenseBf16(Vec<u16>),
-            U4B8 {
+            Marlin {
                 packed: Vec<u32>,
                 scales: Vec<u16>,
+                bits: u8,
                 eff_gs: usize,
                 group_blocks: i32,
                 hadamard_block: usize,
@@ -916,11 +971,12 @@ impl DFlash2Rank {
                     Ok(HostSlice::DenseBf16(values))
                 }
                 QuantScheme::CompressedTensors {
-                    num_bits: 4,
+                    num_bits: bits @ (4 | 8),
                     group_size,
                     symmetric: true,
                     ..
                 } => {
+                    let pack_factor = 32 / bits;
                     if archive
                         .resolve_name(&format!("{name}.weight_zero_point"))
                         .is_some()
@@ -939,7 +995,8 @@ impl DFlash2Rank {
                         loader_err_ctx("missing DFlash weight_scale", e.to_string())
                     })?;
                     if !matches!(p_info.dtype.as_str(), "I32" | "U32")
-                        || p_info.shape.as_slice() != [n, k / U4_NIBBLES_PER_U32]
+                        || !k.is_multiple_of(pack_factor)
+                        || p_info.shape.as_slice() != [n, k / pack_factor]
                         || !matches!(s_info.dtype.as_str(), "BF16" | "F16" | "F32")
                         || s_info.shape.len() != 2
                         || s_info.shape[0] != n
@@ -952,7 +1009,7 @@ impl DFlash2Rank {
                                 p_info.dtype,
                                 s_info.shape,
                                 s_info.dtype,
-                                k / U4_NIBBLES_PER_U32
+                                k / pack_factor
                             ),
                         ));
                     }
@@ -1013,7 +1070,7 @@ impl DFlash2Rank {
                     };
                     if !rn.is_multiple_of(MARLIN_TILE_N)
                         || !cn.is_multiple_of(32)
-                        || !cs.is_multiple_of(U4_NIBBLES_PER_U32)
+                        || !cs.is_multiple_of(pack_factor)
                     {
                         return Err(loader_err_ctx(
                             "DFlash Marlin alignment",
@@ -1027,17 +1084,18 @@ impl DFlash2Rank {
                         .read_bf16_bits(&s_key)
                         .map_err(|e| loader_err_ctx("read DFlash weight_scale", e.to_string()))?;
                     if rs == 0 && rn == n && cs == 0 && cn == k {
-                        return Ok(HostSlice::U4B8 {
+                        return Ok(HostSlice::Marlin {
                             packed: full_p,
                             scales: full_s,
+                            bits: bits as u8,
                             eff_gs,
                             group_blocks,
                             hadamard_block,
                         });
                     }
-                    let words_k = k / U4_NIBBLES_PER_U32;
-                    let ws = cs / U4_NIBBLES_PER_U32;
-                    let wn = cn / U4_NIBBLES_PER_U32;
+                    let words_k = k / pack_factor;
+                    let ws = cs / pack_factor;
+                    let wn = cn / pack_factor;
                     let gs = cs / eff_gs;
                     let gn = cn / eff_gs;
                     let (packed, scales) = if cs == 0 && cn == k {
@@ -1057,9 +1115,10 @@ impl DFlash2Rank {
                                 .collect(),
                         )
                     };
-                    Ok(HostSlice::U4B8 {
+                    Ok(HostSlice::Marlin {
                         packed,
                         scales,
+                        bits: bits as u8,
                         eff_gs,
                         group_blocks,
                         hadamard_block,
@@ -1080,9 +1139,10 @@ impl DFlash2Rank {
                     n: rn,
                     k: cn,
                 }),
-                HostSlice::U4B8 {
+                HostSlice::Marlin {
                     packed,
                     scales,
+                    bits,
                     eff_gs,
                     group_blocks,
                     hadamard_block,
@@ -1090,19 +1150,35 @@ impl DFlash2Rank {
                     let (r_idx, staging_addr) = ring.stage_repack_input(&packed, &t.stream)?;
                     let weight = a.alloc_aligned(packed.len() * 4)?;
                     let ex = t.stream.exec(0, 0);
-                    check_rc(
-                        // SAFETY: staging_addr and weight are valid device allocations of packed.len() u32 words on t.stream.
-                        unsafe {
-                            ffi::warp34_marlin_repack_int4(
-                                &ex,
-                                staging_addr as *const u32,
-                                weight as *mut u32,
-                                cn as i64,
-                                rn as i64,
-                            )
-                        },
-                        "DFlash marlin_repack_int4",
-                    )?;
+                    if bits == 8 {
+                        check_rc(
+                            // SAFETY: staging_addr and weight are valid device allocations of packed.len() u32 words on t.stream.
+                            unsafe {
+                                ffi::warp34_marlin_repack_int8(
+                                    &ex,
+                                    staging_addr as *const u32,
+                                    weight as *mut u32,
+                                    cn as i64,
+                                    rn as i64,
+                                )
+                            },
+                            "DFlash marlin_repack_int8",
+                        )?;
+                    } else {
+                        check_rc(
+                            // SAFETY: staging_addr and weight are valid device allocations of packed.len() u32 words on t.stream.
+                            unsafe {
+                                ffi::warp34_marlin_repack_int4(
+                                    &ex,
+                                    staging_addr as *const u32,
+                                    weight as *mut u32,
+                                    cn as i64,
+                                    rn as i64,
+                                )
+                            },
+                            "DFlash marlin_repack_int4",
+                        )?;
+                    }
                     ring.finish_repack_stage(r_idx, &t.stream)?;
                     let perm_scales = marlin_permute_scales_from_n_major(
                         &scales,
@@ -1111,11 +1187,12 @@ impl DFlash2Rank {
                         if group_blocks == -1 { 0 } else { eff_gs },
                     );
                     let scales_ptr = ring.upload_slice(a, &perm_scales, &t.stream)?;
-                    Ok(Linear::MarlinBf16U4B8 {
+                    Ok(Linear::MarlinBf16 {
                         weight,
                         scales: scales_ptr,
                         n: rn,
                         k: cn,
+                        bits,
                         group_blocks,
                         hadamard_block,
                     })
@@ -1158,21 +1235,23 @@ impl DFlash2Rank {
                         dst.extend_from_slice(&src);
                     }
                     (
-                        Some(HostSlice::U4B8 {
+                        Some(HostSlice::Marlin {
                             packed: dp,
                             scales: ds,
+                            bits: db,
                             eff_gs: dg,
                             group_blocks: dgb,
                             hadamard_block: shb_dst,
                         }),
-                        HostSlice::U4B8 {
+                        HostSlice::Marlin {
                             packed: sp,
                             scales: ss,
+                            bits: sb,
                             eff_gs: sg,
                             group_blocks: sgb,
                             hadamard_block: shb,
                         },
-                    ) if *dg == sg && *dgb == sgb && *shb_dst == shb => {
+                    ) if *db == sb && *dg == sg && *dgb == sgb && *shb_dst == shb => {
                         dp.extend_from_slice(&sp);
                         ds.extend_from_slice(&ss);
                     }
@@ -1190,11 +1269,11 @@ impl DFlash2Rank {
             &mut upload_ring,
             "fc",
             h,
-            h * cfg.target_layers.len(),
+            h * cfg.feature_count(),
             0,
             h,
             0,
-            h * cfg.target_layers.len(),
+            h * cfg.feature_count(),
         )?;
         let hidden_norm = upload(&mut weights, &mut upload_ring, "hidden_norm.weight", &[h])?;
         let final_norm = upload(&mut weights, &mut upload_ring, "norm.weight", &[h])?;
@@ -1222,7 +1301,7 @@ impl DFlash2Rank {
                     n: 2 * kv,
                     k: h,
                 },
-                Linear::MarlinBf16U4B8 { .. } => concat_n_matrix(
+                Linear::MarlinBf16 { .. } => concat_n_matrix(
                     &mut weights,
                     &mut upload_ring,
                     &[(&k_name, kv), (&v_name, kv)],
@@ -1839,7 +1918,7 @@ impl DFlash2Rank {
             || tap_bf16 == 0
             || !tap_bf16.is_multiple_of(2)
             || tap_bf16
-                .checked_add((rows * self.cfg.target_layers.len() * h * 2) as u64)
+                .checked_add((rows * self.cfg.feature_count() * h * 2) as u64)
                 .is_none()
         {
             return Err(loader_err("invalid DFlash tap projection"));
@@ -1849,7 +1928,7 @@ impl DFlash2Rank {
         let ctx = self.scratch.alloc_aligned(rows * h * 2)?;
         let had_scratch = self
             .scratch
-            .alloc_aligned(rows * h * self.cfg.target_layers.len() * 2)?;
+            .alloc_aligned(rows * h * self.cfg.feature_count() * 2)?;
         self.fc.run(t, tap_bf16, projected, rows, had_scratch)?;
         self.norm(t, projected, 0, self.hidden_norm, ctx, rows)?;
         self.last_ctx_ptr = ctx;
@@ -1933,7 +2012,7 @@ impl DFlash2Rank {
             || !tap_bf16.is_multiple_of(2)
             || tap_bf16
                 .checked_add(
-                    (rows * self.cfg.target_layers.len() * self.cfg.model.hidden_size * 2) as u64,
+                    (rows * self.cfg.feature_count() * self.cfg.model.hidden_size * 2) as u64,
                 )
                 .is_none()
         {
@@ -1947,7 +2026,7 @@ impl DFlash2Rank {
         let ctx = self.scratch.alloc_aligned(rows * h * 2)?;
         let had_scratch = self
             .scratch
-            .alloc_aligned(rows * h * self.cfg.target_layers.len() * 2)?;
+            .alloc_aligned(rows * h * self.cfg.feature_count() * 2)?;
         let packed = self.scratch.alloc_aligned(rows * 2 * kv * 2)?;
         let (batch, pos) = self.metadata(t, rows)?;
         self.fc.run(t, tap_bf16, projected, rows, had_scratch)?;
@@ -3396,6 +3475,7 @@ mod memory_tests {
             model,
             block_size: 8,
             target_layers: vec![0, 1, 2, 3, 4],
+            tap_final_postnorm: false,
             group: 8,
             taps: 4,
             selector_rank: 128,
@@ -3684,6 +3764,87 @@ mod memory_tests {
         )
         .unwrap();
         assert!(DFlash2Config::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn dflash2_sensenova_loop_config_and_taps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 4096,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "intermediate_size": 8192,
+            "vocab_size": 248320,
+            "use_sliding_window": true,
+            "sliding_window": 2048,
+            "target_feature_sources": [3, 27, 51, 54, "final_postnorm"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [3, 27, 51, 54],
+                "mask_token_id": 248044
+            }
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&cfg).unwrap(),
+        )
+        .unwrap();
+        let parsed = DFlash2Config::load(dir.path()).unwrap();
+        assert!(parsed.tap_final_postnorm);
+        assert_eq!(parsed.target_layers, vec![3, 27, 51, 54]);
+        assert_eq!(parsed.feature_count(), 5);
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_cfg = serde_json::json!({
+            "architectures": ["SenseNovaLoopForConditionalGeneration"],
+            "text_config": {
+                "hidden_size": 4096,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "intermediate_size": 12288,
+                "vocab_size": 248320,
+                "layer_types": (0..32).map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>(),
+                "loop_settings": {
+                    "start": 4,
+                    "end": 28,
+                    "eval_count": 2
+                },
+                "mhc": {
+                    "start": 4,
+                    "end": 28,
+                    "streams": 2,
+                    "iterations": 20,
+                    "fixed_identity": false
+                }
+            }
+        });
+        std::fs::write(
+            target_dir.path().join("config.json"),
+            serde_json::to_vec(&target_cfg).unwrap(),
+        )
+        .unwrap();
+        let target = ModelConfig::from_dir(target_dir.path()).unwrap();
+        assert_eq!(target.execution_plan().len(), 56);
+        assert!(parsed.validate_target_taps(&target).is_ok());
+
+        // Interior (non-leave) mHC layer (exec_idx=4 -> phys=4, inside [4..28)) must be rejected.
+        let mut interior = parsed.clone();
+        interior.target_layers = vec![3, 4, 51, 54];
+        assert!(interior.validate_target_taps(&target).is_err());
+
+        // Out-of-range virtual exec_idx must be rejected.
+        let mut oob = parsed;
+        oob.target_layers = vec![3, 27, 51, 56];
+        assert!(oob.validate_target_taps(&target).is_err());
     }
 }
 

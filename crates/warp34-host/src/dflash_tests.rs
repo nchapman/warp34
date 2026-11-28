@@ -237,3 +237,141 @@ fn bf16_marlin_u4b8_and_hadamard_match_reference() {
     let rel_l2 = (err / nrm).sqrt();
     assert!(rel_l2 < 2e-3, "marlin_vs_deq={rel_l2}");
 }
+
+#[test]
+fn test_dflash2_bf16u8_and_null_mlp_tap_gpu() {
+    use crate::cuda::{f16_to_f32, f32_to_bf16, f32_to_f16};
+    let dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let cublas = CublasHandle::new(&stream).unwrap();
+    let ex = stream.exec(0, 0);
+
+    // 1. Verify warp34_tap_add_f16_to_bf16 with mlp_f16 == nullptr writes single-stream FP16->BF16.
+    let (rows, h, total_taps, slot) = (3usize, 64usize, 5usize, 4usize);
+    let src_f16: Vec<u16> = (0..rows * h)
+        .map(|i| f32_to_f16(((i as f32 * 0.13).sin()) * 2.0))
+        .collect();
+    let src_dev = DeviceBuffer::alloc(0, src_f16.len() * 2).unwrap();
+    src_dev.copy_from_host(&src_f16, &stream).unwrap();
+    let dst_dev = DeviceBuffer::alloc(0, rows * total_taps * h * 2).unwrap();
+    dst_dev
+        .copy_from_host(&vec![0u16; rows * total_taps * h], &stream)
+        .unwrap();
+    // SAFETY: src_dev and dst_dev are valid device buffers sized for rows * h and rows * total_taps * h.
+    let rc = unsafe {
+        ffi::warp34_tap_add_f16_to_bf16(
+            &ex,
+            src_dev.addr() as *const c_void,
+            core::ptr::null(),
+            dst_dev.addr() as *mut c_void,
+            rows as i32,
+            h as i32,
+            (total_taps * h) as i32,
+            (slot * h) as i32,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut dst_host = vec![0u16; rows * total_taps * h];
+    dst_dev.copy_to_host(&mut dst_host, &stream).unwrap();
+    for r in 0..rows {
+        for c in 0..h {
+            let expected = f32_to_bf16(f16_to_f32(src_f16[r * h + c]));
+            let got = dst_host[r * total_taps * h + slot * h + c];
+            assert_eq!(got, expected, "null-mlp tap mismatch at ({r}, {c})");
+        }
+    }
+
+    // 2. Verify warp34_marlin_repack_int8 + warp34_marlin_gemm_bf16u8 parity against cuBLAS BF16.
+    let (m, n, k, gs) = (8usize, 128usize, 256usize, 64usize);
+    let mut x_bf16 = vec![0u16; m * k];
+    for (i, v) in x_bf16.iter_mut().enumerate() {
+        *v = f32_to_bf16(((i as f32 * 0.17).sin() + (i as f32 * 0.05).cos()) * 0.5);
+    }
+    let groups = k / gs;
+    let mut packed = vec![0u32; n * (k / 4)];
+    let mut scales = vec![0u16; n * groups];
+    let mut w_deq = vec![0u16; n * k];
+    for row in 0..n {
+        for g in 0..groups {
+            let sc_f32 = 0.01 + ((row * 7 + g * 3) % 11) as f32 * 0.002;
+            let sc_bf = f32_to_bf16(sc_f32);
+            let sc = bf16_to_f32(sc_bf);
+            scales[row * groups + g] = sc_bf;
+            for j in 0..gs {
+                let col = g * gs + j;
+                let q = (((row * 13 + col * 5) % 200) as i32) - 100;
+                let u = (q + 128) as u32;
+                let word = row * (k / 4) + col / 4;
+                packed[word] |= (u & 0xff) << ((col % 4) * 8);
+                w_deq[row * k + col] = f32_to_bf16(q as f32 * sc);
+            }
+        }
+    }
+    let x_dev = DeviceBuffer::alloc(0, m * k * 2).unwrap();
+    x_dev.copy_from_host(&x_bf16, &stream).unwrap();
+    let w_deq_dev = DeviceBuffer::alloc(0, n * k * 2).unwrap();
+    w_deq_dev.copy_from_host(&w_deq, &stream).unwrap();
+    let y_ref = DeviceBuffer::alloc(0, m * n * 2).unwrap();
+    cublas
+        .gemm_bf16(
+            x_dev.addr(),
+            w_deq_dev.addr(),
+            y_ref.addr(),
+            m as i32,
+            n as i32,
+            k as i32,
+        )
+        .unwrap();
+
+    let p_dev = DeviceBuffer::alloc(0, packed.len() * 4).unwrap();
+    p_dev.copy_from_host(&packed, &stream).unwrap();
+    let w_marlin = DeviceBuffer::alloc(0, packed.len() * 4).unwrap();
+    // SAFETY: p_dev and w_marlin are valid device allocations of packed.len() u32s.
+    let rc = unsafe {
+        ffi::warp34_marlin_repack_int8(
+            &ex,
+            p_dev.addr() as *const u32,
+            w_marlin.addr() as *mut u32,
+            k as i64,
+            n as i64,
+        )
+    };
+    assert_eq!(rc, 0);
+    let perm_s = marlin_permute_scales_from_n_major(&scales, k, n, gs);
+    let s_marlin = DeviceBuffer::alloc(0, perm_s.len() * 2).unwrap();
+    s_marlin.copy_from_host(&perm_s, &stream).unwrap();
+    let ws_bytes = dev.props().unwrap().marlin_workspace_bytes();
+    let ws = DeviceBuffer::alloc(0, ws_bytes).unwrap();
+    ws.copy_from_host(&vec![0u8; ws_bytes], &stream).unwrap();
+    let y_marlin = DeviceBuffer::alloc(0, m * n * 2).unwrap();
+    // SAFETY: x_dev, w_marlin, s_marlin, y_marlin, and ws are valid device buffers on stream.
+    let rc = unsafe {
+        ffi::warp34_marlin_gemm_bf16u8(
+            &ex,
+            x_dev.addr() as *const c_void,
+            w_marlin.addr() as *const c_void,
+            s_marlin.addr() as *const c_void,
+            y_marlin.addr() as *mut c_void,
+            ws.addr() as *mut i32,
+            m as i64,
+            n as i64,
+            k as i64,
+            (ws_bytes / 4) as i64,
+            (gs / 16) as i32,
+        )
+    };
+    assert_eq!(rc, 0);
+
+    let mut h_marlin = vec![0u16; m * n];
+    let mut h_ref = vec![0u16; m * n];
+    y_marlin.copy_to_host(&mut h_marlin, &stream).unwrap();
+    y_ref.copy_to_host(&mut h_ref, &stream).unwrap();
+    let (mut err, mut nrm) = (0.0f64, 0.0f64);
+    for (&x, &y) in h_marlin.iter().zip(h_ref.iter()) {
+        let (xf, yf) = (bf16_to_f32(x) as f64, bf16_to_f32(y) as f64);
+        err += (xf - yf).powi(2);
+        nrm += yf.powi(2);
+    }
+    let rel_l2 = (err / nrm).sqrt();
+    assert!(rel_l2 < 2e-3, "marlin_bf16u8_vs_ref={rel_l2}");
+}

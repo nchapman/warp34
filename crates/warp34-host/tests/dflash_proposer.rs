@@ -153,7 +153,7 @@ fn run_4b(strict_parity: bool) {
     )
     .unwrap();
     engine.ranks[0]
-        .configure_speculative_taps(&cfg.target_layers, false, 64)
+        .configure_speculative_taps(&cfg.target_layers, cfg.tap_final_postnorm, false, 64)
         .unwrap();
     let tokens = engine.encode("The capital of France is").unwrap();
     let page = engine.alloc_kv_page().unwrap();

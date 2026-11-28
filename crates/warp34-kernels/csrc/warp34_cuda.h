@@ -379,6 +379,10 @@ int warp34_marlin_gemm_bf16u4(const warp34_exec* ex, const void* a, const void* 
                            const void* scales, void* c, int32_t* workspace,
                            int64_t m, int64_t n, int64_t k,
                            int64_t workspace_ints, int group_blocks);
+int warp34_marlin_gemm_bf16u8(const warp34_exec* ex, const void* a, const void* b,
+                           const void* scales, void* c, int32_t* workspace,
+                           int64_t m, int64_t n, int64_t k,
+                           int64_t workspace_ints, int group_blocks);
 int warp34_marlin_gemm_f16u4_zp(const warp34_exec* ex, const void* a, const void* b,
                              const void* scales, const void* zeros, void* c,
                              int32_t* workspace, int64_t m, int64_t n, int64_t k,

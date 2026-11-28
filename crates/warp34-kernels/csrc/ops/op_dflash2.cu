@@ -69,7 +69,8 @@ __global__ void tap_add_f16_to_bf16_kernel(
     if (tok >= num_tokens || col >= hidden_size) return;
     const int64_t src_idx = (int64_t)tok * hidden_size + col;
     const int64_t dst_idx = (int64_t)tok * dst_row_stride + dst_col_offset + col;
-    const float sum = __half2float(res_f16[src_idx]) + __half2float(mlp_f16[src_idx]);
+    const float sum = __half2float(res_f16[src_idx])
+        + (mlp_f16 != nullptr ? __half2float(mlp_f16[src_idx]) : 0.0f);
     dst_bf16[dst_idx] = __float2bfloat16(sum);
 }
 
@@ -1086,7 +1087,7 @@ int warp34_tap_add_f16_to_bf16(
     int hidden_size,
     int dst_row_stride,
     int dst_col_offset) {
-    if (!ex || !res_f16 || !mlp_f16 || !dst_bf16 || num_tokens < 0 || hidden_size <= 0 ||
+    if (!ex || !res_f16 || !dst_bf16 || num_tokens < 0 || hidden_size <= 0 ||
         dst_col_offset < 0 || dst_row_stride < hidden_size ||
         dst_col_offset > dst_row_stride - hidden_size) {
         return (int)cudaErrorInvalidValue;
