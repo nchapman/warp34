@@ -90,7 +90,8 @@ def build_preset_suites(
         ]
     elif preset == "router":
         # ARC-1.0-aligned deterministic router calibration suite (no external LLM judge/simulator):
-        # 50 LiveCodeBench (v5_v6) + 100 BFCL-v4 (5x20) + 50 GPQA Diamond + 20 SWE-bench Verified Mini + 20 Terminal-Bench 2.1.
+        # 50 LiveCodeBench (v5_v6) + 100 BFCL-v4 (5x20) + 50 GPQA Diamond + 50 SWE-bench Verified Mini.
+        # (`terminal_bench_v2_1` is opt-in via `--tasks terminal_bench_v2_1` due to 1.5h+ Harbor timeout noise.)
         specs = [
             {
                 "dataset": "live_code_bench",
@@ -112,19 +113,10 @@ def build_preset_suites(
             },
             {
                 "dataset": "swe_bench_verified_mini_agentic",
-                "limit": 20,
+                "limit": 50,
                 "dataset_args": {},
                 "use_sandbox": False,
                 "omit_max_tokens": True,
-                "max_batch_size": 4,
-            },
-            {
-                "dataset": "terminal_bench_v2_1",
-                "limit": 20,
-                "dataset_args": {},
-                "use_sandbox": False,
-                "omit_max_tokens": True,
-                "ignore_errors": True,
                 "max_batch_size": 4,
             },
         ]
@@ -156,15 +148,6 @@ def build_preset_suites(
                 "omit_max_tokens": True,
                 "max_batch_size": 2,
             },
-            {
-                "dataset": "terminal_bench_v2_1",
-                "limit": 1,
-                "dataset_args": {},
-                "use_sandbox": False,
-                "omit_max_tokens": True,
-                "ignore_errors": True,
-                "max_batch_size": 2,
-            },
         ]
     else:
         raise ValueError(f"unknown preset: {preset}")
@@ -172,6 +155,18 @@ def build_preset_suites(
     if custom_tasks:
         wanted = set(custom_tasks)
         specs = [s for s in specs if s["dataset"] in wanted]
+        if "terminal_bench_v2_1" in wanted and all(s["dataset"] != "terminal_bench_v2_1" for s in specs):
+            specs.append(
+                {
+                    "dataset": "terminal_bench_v2_1",
+                    "limit": 1 if preset == "router-smoke" else 20,
+                    "dataset_args": {},
+                    "use_sandbox": False,
+                    "omit_max_tokens": True,
+                    "ignore_errors": True,
+                    "max_batch_size": 2 if preset == "router-smoke" else 4,
+                }
+            )
     if limit_override is not None:
         for s in specs:
             s["limit"] = limit_override
