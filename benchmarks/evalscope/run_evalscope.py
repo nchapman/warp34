@@ -25,6 +25,14 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WARP34_BIN = REPO_ROOT / "target" / "release" / "warp34"
 
+BFCL_SWE_SUBSETS = [
+    "multi_turn_base",
+    "multi_turn_miss_func",
+    "multi_turn_miss_param",
+    "multi_turn_long_context",
+    "live_parallel_multiple",
+]
+
 MATH_LEVELS = ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5"]
 
 
@@ -54,8 +62,10 @@ def wait_for_server(proc: subprocess.Popen[str], base_url: str, log_path: pathli
     raise TimeoutError(f"warp34 did not become healthy within {timeout_s}s (see {log_path})")
 
 
-def build_preset_suites(preset: str, custom_tasks: list[str] | None) -> list[dict[str, Any]]:
-    """Returns per-benchmark `(dataset, limit, dataset_args)` specs."""
+def build_preset_suites(
+    preset: str, custom_tasks: list[str] | None, limit_override: int | None = None
+) -> list[dict[str, Any]]:
+    """Returns per-benchmark `(dataset, limit, dataset_args, use_sandbox, max_batch_size)` specs."""
     if preset == "smoke":
         specs = [
             {"dataset": "ifeval", "limit": 2, "dataset_args": {}},
@@ -78,12 +88,93 @@ def build_preset_suites(preset: str, custom_tasks: list[str] | None) -> list[dic
             {"dataset": "math_500", "limit": None, "dataset_args": {"math_500": {"few_shot_num": 0, "subset_list": MATH_LEVELS}}},
             {"dataset": "aime25", "limit": None, "dataset_args": {}},
         ]
+    elif preset == "router":
+        # ARC-1.0-aligned deterministic router calibration suite (no external LLM judge/simulator):
+        # 50 LiveCodeBench (v5_v6) + 100 BFCL-v4 (5x20) + 50 GPQA Diamond + 20 SWE-bench Verified Mini + 20 Terminal-Bench 2.1.
+        specs = [
+            {
+                "dataset": "live_code_bench",
+                "limit": 50,
+                "dataset_args": {"live_code_bench": {"subset_list": ["v5_v6"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "bfcl_v4",
+                "limit": 20,
+                "dataset_args": {"bfcl_v4": {"subset_list": BFCL_SWE_SUBSETS}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "gpqa_diamond",
+                "limit": 50,
+                "dataset_args": {},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "swe_bench_verified_mini_agentic",
+                "limit": 20,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "max_batch_size": 4,
+            },
+            {
+                "dataset": "terminal_bench_v2_1",
+                "limit": 20,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "ignore_errors": True,
+                "max_batch_size": 4,
+            },
+        ]
+    elif preset == "router-smoke":
+        specs = [
+            {
+                "dataset": "live_code_bench",
+                "limit": 1,
+                "dataset_args": {"live_code_bench": {"subset_list": ["v5_v6"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "bfcl_v4",
+                "limit": 1,
+                "dataset_args": {"bfcl_v4": {"subset_list": ["multi_turn_base"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "gpqa_diamond",
+                "limit": 1,
+                "dataset_args": {},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "swe_bench_verified_mini_agentic",
+                "limit": 1,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "max_batch_size": 2,
+            },
+            {
+                "dataset": "terminal_bench_v2_1",
+                "limit": 1,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "ignore_errors": True,
+                "max_batch_size": 2,
+            },
+        ]
     else:
         raise ValueError(f"unknown preset: {preset}")
 
     if custom_tasks:
         wanted = set(custom_tasks)
         specs = [s for s in specs if s["dataset"] in wanted]
+    if limit_override is not None:
+        for s in specs:
+            s["limit"] = limit_override
     return specs
 
 
@@ -351,8 +442,13 @@ def main() -> int:
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--reasoning-effort", default="high", help="Server default reasoning effort (high = 80%% cap + 20%% answer reserve)")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (0 = auto free port)")
-    ap.add_argument("--preset", default="screen", choices=["smoke", "screen", "full"])
+    ap.add_argument(
+        "--preset",
+        default="screen",
+        choices=["smoke", "screen", "full", "router", "router-smoke"],
+    )
     ap.add_argument("--tasks", nargs="*", default=None, help="Optional subset of tasks to run")
+    ap.add_argument("--limit", type=int, default=None, help="Optional per-task sample limit override")
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=12288)
     ap.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (default: model generation_config.json)")
@@ -440,7 +536,7 @@ def main() -> int:
             wait_for_server(proc, base_url, server_log_path)
             print(f"[{label}] Server healthy at {base_url}; starting EvalScope `{args.preset}` suite...", flush=True)
 
-            suites = build_preset_suites(args.preset, args.tasks)
+            suites = build_preset_suites(args.preset, args.tasks, args.limit)
             task_results: list[dict[str, Any]] = []
             had_task_error = False
             t_suite_start = time.time()
@@ -456,9 +552,10 @@ def main() -> int:
                 try:
                     m_before = fetch_json(f"{base_url}/api/metrics")
                     gen_cfg: dict[str, Any] = {
-                        "max_tokens": args.max_tokens,
                         "n": 1,
                     }
+                    if not spec.get("omit_max_tokens"):
+                        gen_cfg["max_tokens"] = args.max_tokens
                     if args.temperature is not None:
                         gen_cfg["temperature"] = args.temperature
                     if args.top_p is not None:
@@ -466,6 +563,9 @@ def main() -> int:
                     if args.top_k is not None:
                         gen_cfg["top_k"] = args.top_k
 
+                    task_batch_size = args.eval_batch_size
+                    if spec.get("max_batch_size") is not None:
+                        task_batch_size = min(task_batch_size, int(spec["max_batch_size"]))
                     cfg_kwargs: dict[str, Any] = {
                         "model": api_model,
                         "api_url": f"{base_url}/v1",
@@ -473,13 +573,17 @@ def main() -> int:
                         "eval_type": "openai_api",
                         "datasets": [ds],
                         "dataset_args": spec["dataset_args"],
-                        "eval_batch_size": args.eval_batch_size,
+                        "eval_batch_size": task_batch_size,
                         "seed": args.seed,
                         "timeout": 3600,
                         "work_dir": str(ds_work_dir),
                         "no_timestamp": True,
                         "generation_config": gen_cfg,
                     }
+                    if spec.get("use_sandbox"):
+                        cfg_kwargs["use_sandbox"] = True
+                    if spec.get("ignore_errors"):
+                        cfg_kwargs["ignore_errors"] = True
                     if spec["limit"] is not None:
                         cfg_kwargs["limit"] = spec["limit"]
 
