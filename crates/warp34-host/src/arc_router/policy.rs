@@ -78,6 +78,8 @@ fn has_ascii_token(haystack: &str, needle: &str) -> bool {
 /// Maps a served local `warp34` model ID/path onto its empirically calibrated ARC-1.0 anchor
 /// slot and logit bias:
 /// - `Flash-Next` (`flash-next` / `flash_next`): `[53]` `qwen3.8-flash-next`, `bias = 0.0`
+/// - `SenseNova-Loop-9B`: `[54]` `qwen3.5-9b`, `bias = +0.50` (`63.5%` vs `51.5%` 4-task router
+///   macro avg: `86.0%` SWE-bench N=50, `72.0%` LiveCodeBench, `32.0%` BFCL-v4, `64.0%` GPQA)
 /// - `Ornith-1.5-35B`: `[54]` `qwen3.5-9b`, `bias = +0.45` (`82.5%` vs `75.0%` screen)
 /// - `Apex-35B` (`apex-35b` / `apex_35b`): `[54]` `qwen3.5-9b`, `bias = +0.20` (`78.5%` vs `75.0%` screen)
 /// - `Ornith-1.5-9B`: `[54]` `qwen3.5-9b`, `bias = +0.20` (`78.7%` vs `75.0%` screen)
@@ -96,6 +98,8 @@ pub fn infer_local_profile(model_name: &str, catalog: &ArcRuntimeCatalog) -> Loc
     .any(|sz| has_ascii_token(&lower, sz));
     let (raw_slot, logit_bias) = if lower.contains("flash-next") || lower.contains("flash_next") {
         (LOCAL_FLASH_NEXT_SLOT, 0.0)
+    } else if lower.contains("sensenova") && lower.contains("loop") {
+        (LOCAL_9B_SLOT, 0.50)
     } else if lower.contains("ornith") && has_ascii_token(&lower, "35b") {
         (LOCAL_9B_SLOT, 0.45)
     } else if (lower.contains("ornith") && has_ascii_token(&lower, "9b"))
@@ -956,6 +960,13 @@ mod tests {
             LocalProfile {
                 slot: DEFAULT_LOCAL_SLOT,
                 logit_bias: 0.0,
+            }
+        );
+        assert_eq!(
+            infer_local_profile("nchapman/SenseNova-Loop-9B-W4A16-HGPTQ", &catalog),
+            LocalProfile {
+                slot: LOCAL_9B_SLOT,
+                logit_bias: 0.50,
             }
         );
         assert_eq!(
