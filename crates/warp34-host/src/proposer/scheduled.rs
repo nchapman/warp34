@@ -528,7 +528,7 @@ impl NativeProposer {
     pub(crate) fn batch_slot_capacity_for(&self, slot: usize) -> usize {
         match &self.ranks {
             Ranks::Mtp(rs) => rs.first().map_or(0, |r| r.slot_capacity(slot)),
-            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.batch_slot_capacity()),
+            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.slot_capacity(slot)),
         }
     }
 
@@ -542,18 +542,17 @@ impl NativeProposer {
         active: &[Option<T>],
         current_len: usize,
     ) -> bool {
-        match &self.ranks {
-            Ranks::Mtp(_) => {
-                let slot_count = self
-                    .batch_slot_count()
-                    .min(self.mtp_batch_slots.len())
-                    .min(active.len());
-                (0..slot_count).any(|slot| {
-                    active[slot].is_none() && self.fits_mtp_batch_slot(slot, current_len)
-                })
-            }
-            Ranks::DFlash(_) => self.fits_mtp_batch_slot_capacity(current_len),
+        if let Ranks::DFlash(rs) = &self.ranks
+            && rs.first().is_some_and(|r| r.is_ring_kv())
+        {
+            return self.fits_mtp_batch_slot_capacity(current_len);
         }
+        let slot_count = self
+            .batch_slot_count()
+            .min(self.mtp_batch_slots.len())
+            .min(active.len());
+        (0..slot_count)
+            .any(|slot| active[slot].is_none() && self.fits_mtp_batch_slot(slot, current_len))
     }
 
     pub(crate) fn fits_mtp_batch_slot_capacity(&self, current_len: usize) -> bool {
@@ -561,7 +560,7 @@ impl NativeProposer {
             Ranks::Mtp(rs) => rs
                 .first()
                 .map_or(0, |r| r.max_slot_page_count().saturating_mul(16)),
-            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.batch_slot_capacity()),
+            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.max_batch_slot_capacity()),
         };
         if max_slot_cap < 32 {
             return false;
@@ -858,13 +857,29 @@ impl NativeProposer {
             return Ok(());
         }
         self.select_mtp_batch_slot(0)?;
-        if let Ranks::Mtp(rs) = &mut self.ranks {
-            for (r, t) in rs.iter_mut().zip(&engine.ranks) {
-                let len = r.slot_len(src);
-                let comm = r.slot_committed(src);
-                r.copy_kv_from_slot(t, src, dst, len)?;
-                r.set_slot_state(dst, len, comm);
-                r.set_slot_state(src, 0, 0);
+        let mut dst_kv_invalidated = false;
+        match &mut self.ranks {
+            Ranks::Mtp(rs) => {
+                for (r, t) in rs.iter_mut().zip(&engine.ranks) {
+                    let len = r.slot_len(src);
+                    let comm = r.slot_committed(src);
+                    r.copy_kv_from_slot(t, src, dst, len)?;
+                    r.set_slot_state(dst, len, comm);
+                    r.set_slot_state(src, 0, 0);
+                }
+            }
+            Ranks::DFlash(rs) => {
+                for (r, t) in rs.iter_mut().zip(&engine.ranks) {
+                    let comm = r.slot_committed(src);
+                    if comm <= r.slot_capacity(dst) {
+                        r.copy_kv_from_slot(t, src, dst, comm)?;
+                        r.set_slot_committed(dst, comm);
+                    } else {
+                        r.set_slot_committed(dst, 0);
+                        dst_kv_invalidated = true;
+                    }
+                    r.set_slot_committed(src, 0);
+                }
             }
         }
         if dst == 0 {
@@ -928,6 +943,17 @@ impl NativeProposer {
             self.mtp_batch_slots[src].current = None;
             self.mtp_batch_slots[src].last_used_tick = 0;
         }
+        if dst_kv_invalidated {
+            if dst == 0 {
+                self.resident_tokens.clear();
+                self.resident_valid_from = 0;
+                self.processed = 0;
+            } else {
+                self.mtp_batch_slots[dst].resident_tokens.clear();
+                self.mtp_batch_slots[dst].resident_valid_from = 0;
+                self.mtp_batch_slots[dst].processed = 0;
+            }
+        }
         if src < active.len() && dst < active.len() {
             active[dst] = active[src].take();
         }
@@ -986,6 +1012,8 @@ impl NativeProposer {
         target_slots: usize,
         sim_occupied: &[bool; crate::mtp::MAX_MTP_BATCH_SLOTS],
         hard_pages: &[usize; crate::mtp::MAX_MTP_BATCH_SLOTS],
+        slot_headroom: usize,
+        min_slot_pages: usize,
     ) -> Vec<usize> {
         let uniform_pages = total_pages / target_slots;
         if hard_pages[..target_slots]
@@ -1017,9 +1045,9 @@ impl NativeProposer {
             let warm_need = self
                 .batch_slot_resident_tokens(s)
                 .len()
-                .saturating_add(self.k + 2)
+                .saturating_add(slot_headroom)
                 .div_ceil(16)
-                .max(2);
+                .max(min_slot_pages);
             let add = warm_need.saturating_sub(pages[s]).min(rem);
             pages[s] += add;
             rem -= add;
@@ -1062,7 +1090,7 @@ impl NativeProposer {
         active_slot_lens: &[usize],
         waiting_prompts: &[&[i32]],
     ) -> Result<bool> {
-        let (cur_slots, max_slots, total_pages) = match &mut self.ranks {
+        let (cur_slots, max_slots, total_pages, slot_headroom, min_slot_pages) = match &self.ranks {
             Ranks::Mtp(rs) => {
                 let Some(r0) = rs.first() else {
                     return Ok(false);
@@ -1071,51 +1099,30 @@ impl NativeProposer {
                     r0.batch_slot_count(),
                     r0.max_batch_slot_count(),
                     r0.kv_pool().num_pages,
+                    self.k + 2,
+                    2usize,
                 )
             }
             Ranks::DFlash(rs) => {
-                let max_len = active_slot_lens
-                    .iter()
-                    .copied()
-                    .chain(waiting_prompts.iter().map(|p| p.len()))
-                    .max()
-                    .unwrap_or(0);
-                let max_req_tokens = max_len.saturating_add(self.k + 2);
-                if rs[0].ring_phys_pages_per_slot().is_some() {
+                let Some(r0) = rs.first() else {
+                    return Ok(false);
+                };
+                if r0.is_ring_kv() {
+                    let max_len = active_slot_lens
+                        .iter()
+                        .copied()
+                        .chain(waiting_prompts.iter().map(|p| p.len()))
+                        .max()
+                        .unwrap_or(0);
                     return Ok(self.fits_mtp_batch_slot_capacity(max_len));
                 }
-                let active_count = active.iter().filter(|s| s.is_some()).count();
-                let max_slots = rs[0].max_batch_slot_count().max(2);
-                let cur_slots = rs[0].batch_slot_count();
-                let min_slots = active_count
-                    .max(2)
-                    .clamp(2, max_slots)
-                    .next_power_of_two()
-                    .min(max_slots);
-                // Always prefer the largest slot count (up to `max_slots`) whose per-slot
-                // capacity fits `max_req_tokens`, so shrinking for a single >32K/65K turn never
-                // permanently strands subsequent normal-length traffic at 2 slots.
-                let mut target_slots = max_slots;
-                while target_slots > min_slots
-                    && rs[0].batch_slot_capacity_for_slots(target_slots) < max_req_tokens
-                {
-                    target_slots /= 2;
-                }
-                // Safe to resize when idle, or when shrinking with only slot 0 active (slot 0's
-                // linear page range `[0..slot_pages)` only grows in place with zero KV movement).
-                let can_resize_in_place = active_count == 0
-                    || (active_count == 1
-                        && active.first().is_some_and(Option::is_some)
-                        && target_slots < cur_slots);
-                if target_slots != cur_slots && can_resize_in_place {
-                    for r in rs.iter_mut() {
-                        r.set_active_batch_slots(target_slots)?;
-                    }
-                    if rs[0].is_batch_mode() {
-                        self.capacity = rs[0].batch_slot_capacity();
-                    }
-                }
-                return Ok(self.fits_mtp_batch_slot_capacity(max_len));
+                (
+                    r0.batch_slot_count(),
+                    r0.max_batch_slot_count(),
+                    r0.total_kv_pages(),
+                    self.k + 2 + r0.cfg.block_size,
+                    (r0.cfg.block_size + 16).div_ceil(16).max(2),
+                )
             }
         };
         let mut slot_lens = [0usize; crate::mtp::MAX_PROPOSER_BATCH_SLOTS];
@@ -1137,27 +1144,28 @@ impl NativeProposer {
             .max()
             .unwrap_or(0);
         let max_req_tokens = max_seq_len.saturating_add(self.k + 2);
-        let target_slots = {
-            let Ranks::Mtp(rs) = &self.ranks else {
-                unreachable!()
-            };
-            if cur_slots >= min_slots
-                && rs[0].batch_slot_capacity_for_slots(cur_slots) >= max_req_tokens
-            {
-                cur_slots
-            } else if min_slots > cur_slots
-                && rs[0].batch_slot_capacity_for_slots(min_slots) >= max_req_tokens
-            {
-                min_slots
-            } else {
-                let mut candidate = cur_slots.max(min_slots);
-                while candidate > min_slots
-                    && rs[0].batch_slot_capacity_for_slots(candidate) < max_req_tokens
-                {
-                    candidate /= 2;
-                }
-                candidate
+        let cap_for_slots = |slots: usize| -> usize {
+            match &self.ranks {
+                Ranks::Mtp(rs) => rs[0].batch_slot_capacity_for_slots(slots),
+                Ranks::DFlash(rs) => rs[0].batch_slot_capacity_for_slots(slots),
             }
+        };
+        let target_slots = if active_count == 0 {
+            let mut candidate = max_slots;
+            while candidate > min_slots && cap_for_slots(candidate) < max_req_tokens {
+                candidate /= 2;
+            }
+            candidate
+        } else if cur_slots >= min_slots && cap_for_slots(cur_slots) >= max_req_tokens {
+            cur_slots
+        } else if min_slots > cur_slots && cap_for_slots(min_slots) >= max_req_tokens {
+            min_slots
+        } else {
+            let mut candidate = cur_slots.max(min_slots);
+            while candidate > min_slots && cap_for_slots(candidate) < max_req_tokens {
+                candidate /= 2;
+            }
+            candidate
         };
         let open_for_waiting = target_slots.saturating_sub(active_count);
         let active_pages_need: usize = active
@@ -1169,19 +1177,24 @@ impl NativeProposer {
                         .get(i)
                         .copied()
                         .unwrap_or(0)
-                        .saturating_add(self.k + 2)
+                        .saturating_add(slot_headroom)
                         .div_ceil(16)
-                        .max(2)
+                        .max(min_slot_pages)
                 })
             })
             .sum();
         let waiting_pages_need: usize = waiting_prompts
             .iter()
             .take(open_for_waiting)
-            .map(|p| p.len().saturating_add(self.k + 2).div_ceil(16).max(2))
+            .map(|p| {
+                p.len()
+                    .saturating_add(slot_headroom)
+                    .div_ceil(16)
+                    .max(min_slot_pages)
+            })
             .sum();
         let used_slots = active_count + waiting_prompts.len().min(open_for_waiting);
-        let empty_pages_need = target_slots.saturating_sub(used_slots) * 2;
+        let empty_pages_need = target_slots.saturating_sub(used_slots) * min_slot_pages;
         if active_pages_need + waiting_pages_need + empty_pages_need > total_pages {
             return Ok(false);
         }
@@ -1189,11 +1202,14 @@ impl NativeProposer {
         self.compact_mtp_batch_slots_to(engine, active, &mut slot_lens, cur_slots, target_slots)?;
 
         let mut sim_occupied = [false; crate::mtp::MAX_MTP_BATCH_SLOTS];
-        let mut hard_pages = [2usize; crate::mtp::MAX_MTP_BATCH_SLOTS];
+        let mut hard_pages = [min_slot_pages; crate::mtp::MAX_MTP_BATCH_SLOTS];
         for s in 0..target_slots {
             if active.get(s).is_some_and(|e| e.is_some()) {
                 sim_occupied[s] = true;
-                hard_pages[s] = slot_lens[s].saturating_add(self.k + 2).div_ceil(16).max(2);
+                hard_pages[s] = slot_lens[s]
+                    .saturating_add(slot_headroom)
+                    .div_ceil(16)
+                    .max(min_slot_pages);
             }
         }
         for &w_prompt in waiting_prompts.iter().take(open_for_waiting) {
@@ -1211,9 +1227,9 @@ impl NativeProposer {
                 hard_pages[s] = hard_pages[s].max(
                     w_prompt
                         .len()
-                        .saturating_add(self.k + 2)
+                        .saturating_add(slot_headroom)
                         .div_ceil(16)
-                        .max(2),
+                        .max(min_slot_pages),
                 );
             }
         }
@@ -1223,7 +1239,10 @@ impl NativeProposer {
                 target_slots == cur_slots
                     && (0..target_slots).all(|s| rs[0].slot_page_count(s) >= hard_pages[s])
             }
-            Ranks::DFlash(_) => unreachable!(),
+            Ranks::DFlash(rs) => {
+                target_slots == cur_slots
+                    && (0..target_slots).all(|s| rs[0].slot_page_count(s) >= hard_pages[s])
+            }
         };
         if already_fits {
             return Ok(true);
@@ -1234,11 +1253,18 @@ impl NativeProposer {
             target_slots,
             &sim_occupied,
             &hard_pages,
+            slot_headroom,
+            min_slot_pages,
         );
 
+        let dflash_margin = match &self.ranks {
+            Ranks::Mtp(_) => 0,
+            Ranks::DFlash(rs) => rs[0].cfg.block_size,
+        };
         if self.is_mtp_batch_mode() {
             for s in 0..cur_slots.min(self.mtp_batch_slots.len()) {
-                let new_cap = new_slot_pages.get(s).copied().unwrap_or(0) * 16;
+                let new_cap = (new_slot_pages.get(s).copied().unwrap_or(0) * 16)
+                    .saturating_sub(dflash_margin);
                 if active.get(s).is_none_or(|e| e.is_none())
                     && self.batch_slot_resident_tokens(s).len() > new_cap
                 {
@@ -1255,7 +1281,12 @@ impl NativeProposer {
                 }
                 rs[0].batch_slot_capacity()
             }
-            Ranks::DFlash(_) => unreachable!(),
+            Ranks::DFlash(rs) => {
+                for (r, t) in rs.iter_mut().zip(&engine.ranks) {
+                    r.reconfigure_batch_slot_pages(t, &new_slot_pages)?;
+                }
+                rs[0].batch_slot_capacity()
+            }
         };
         if self.is_mtp_batch_mode() {
             self.capacity = new_cap;

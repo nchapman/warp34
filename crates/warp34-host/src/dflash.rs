@@ -981,6 +981,7 @@ pub struct DFlash2Rank {
     sliding_pages: Vec<i32>,
     sliding_pages_dev: u64,
     active_batch_slots: usize,
+    slot_page_offsets: [usize; MAX_DFLASH_BATCH_SLOTS + 1],
     pages: Vec<i32>,
     pages_dev: u64,
     capacity: usize,
@@ -1724,6 +1725,8 @@ impl DFlash2Rank {
         };
         t.stream.synchronize()?;
         let all_pages = raw_pages;
+        let slot_page_offsets =
+            Self::uniform_slot_page_offsets(all_pages.len(), default_batch_slots);
         Ok(Self {
             cfg,
             use_cuda_graph: true,
@@ -1746,6 +1749,7 @@ impl DFlash2Rank {
             sliding_pages,
             sliding_pages_dev,
             active_batch_slots: default_batch_slots,
+            slot_page_offsets,
             pages,
             pages_dev,
             capacity,
@@ -1810,6 +1814,25 @@ impl DFlash2Rank {
             .map(|l| *self.layer_kv_layout(l))
             .collect()
     }
+    fn uniform_slot_page_offsets(
+        total_pages: usize,
+        slot_count: usize,
+    ) -> [usize; MAX_DFLASH_BATCH_SLOTS + 1] {
+        let slots = slot_count.clamp(1, MAX_DFLASH_BATCH_SLOTS);
+        let per_slot = total_pages / slots;
+        let used = per_slot * slots;
+        let mut offsets = [used; MAX_DFLASH_BATCH_SLOTS + 1];
+        for (s, off) in offsets.iter_mut().enumerate().take(slots) {
+            *off = s * per_slot;
+        }
+        offsets
+    }
+    pub fn is_ring_kv(&self) -> bool {
+        self.ring_pages_dev_buf.is_some()
+    }
+    pub fn total_kv_pages(&self) -> usize {
+        self.all_pages.len()
+    }
     pub fn max_batch_slot_count(&self) -> usize {
         if self.ring_pages_dev_buf.is_some() {
             self.ring_slot_count
@@ -1826,6 +1849,64 @@ impl DFlash2Rank {
             self.active_batch_slots
         }
     }
+    pub fn slot_page_start(&self, slot: usize) -> usize {
+        self.slot_page_offsets[slot.min(self.active_batch_slots)]
+    }
+    pub fn slot_page_end(&self, slot: usize) -> usize {
+        self.slot_page_offsets[(slot + 1).min(self.active_batch_slots)]
+    }
+    pub fn slot_page_count(&self, slot: usize) -> usize {
+        if self.ring_pages_dev_buf.is_some() {
+            self.all_pages.len() / self.ring_slot_count
+        } else {
+            self.slot_page_end(slot)
+                .saturating_sub(self.slot_page_start(slot))
+        }
+    }
+    pub fn max_slot_page_count(&self) -> usize {
+        if self.ring_pages_dev_buf.is_some() {
+            self.all_pages.len() / self.ring_slot_count
+        } else {
+            (0..self.active_batch_slots)
+                .map(|s| self.slot_page_count(s))
+                .max()
+                .unwrap_or(0)
+        }
+    }
+    pub fn slot_capacity(&self, slot: usize) -> usize {
+        if self.ring_pages_dev_buf.is_some() {
+            self.total_capacity
+        } else {
+            self.slot_page_count(slot)
+                .saturating_mul(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+                .saturating_sub(self.cfg.block_size)
+        }
+    }
+    pub fn max_batch_slot_capacity(&self) -> usize {
+        if self.ring_pages_dev_buf.is_some() {
+            self.total_capacity
+        } else {
+            self.max_slot_page_count()
+                .saturating_mul(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+                .saturating_sub(self.cfg.block_size)
+        }
+    }
+    pub fn slot_committed(&self, slot: usize) -> usize {
+        if slot == self.active_slot {
+            self.committed
+        } else {
+            self.slot_committed.get(slot).copied().unwrap_or(0)
+        }
+    }
+    pub fn set_slot_committed(&mut self, slot: usize, committed: usize) {
+        if slot < self.slot_committed.len() {
+            self.slot_committed[slot] = committed;
+        }
+        if slot == self.active_slot {
+            self.committed = committed;
+            self.proposal_anchor = None;
+        }
+    }
     pub fn batch_slot_capacity_for_slots(&self, slots: usize) -> usize {
         if self.ring_pages_dev_buf.is_some() {
             self.total_capacity
@@ -1837,21 +1918,22 @@ impl DFlash2Rank {
         }
     }
     pub fn batch_slot_capacity(&self) -> usize {
-        self.batch_slot_capacity_for_slots(self.batch_slot_count())
+        self.slot_capacity(0)
     }
-    /// Adjusts the linear KV batch slot count (e.g. `8 -> 4 -> 2`) for non-ring full-attention
-    /// or hybrid `DFlash2` drafters so long-context `B=2..4` requests keep batched speculation
-    /// instead of falling back to plain decode past 32K tokens.
+    /// Adjusts the linear KV batch slot count (e.g. `8 -> 4 -> 2`) to a uniform partition
+    /// for non-ring full-attention or hybrid `DFlash2` drafters.
     pub fn set_active_batch_slots(&mut self, slots: usize) -> Result<()> {
         if self.ring_pages_dev_buf.is_some() {
             return Ok(());
         }
         let max_slots = self.max_batch_slot_count().max(2);
         let clamped = slots.clamp(2, max_slots);
-        if clamped == self.active_batch_slots {
+        let new_offsets = Self::uniform_slot_page_offsets(self.all_pages.len(), clamped);
+        if clamped == self.active_batch_slots && new_offsets == self.slot_page_offsets {
             return Ok(());
         }
         self.active_batch_slots = clamped;
+        self.slot_page_offsets = new_offsets;
         self.graph_io.forward_graph = None;
         self.graph_io.select_greedy_graphs = std::array::from_fn(|_| None);
         if let Some(bio) = &mut self.batch_io {
@@ -1862,6 +1944,186 @@ impl DFlash2Rank {
             self.active_slot = active;
             self.bind_slot_pages(active);
         }
+        Ok(())
+    }
+    fn copy_disjoint_page_range_d2d(
+        &self,
+        t: &Qwen3_5ModelRank,
+        src_page_start: usize,
+        dst_page_start: usize,
+        pages_to_copy: usize,
+    ) -> Result<()> {
+        if src_page_start == dst_page_start || pages_to_copy == 0 {
+            return Ok(());
+        }
+        t.device.make_current()?;
+        for layer in &self.kv.layers {
+            let k_stride = layer.layout.k_page_stride_bytes as usize;
+            let v_stride = layer.layout.v_page_stride_bytes as usize;
+            let k_src = layer.k_buf.addr() + (src_page_start * k_stride) as u64;
+            let k_dst = layer.k_buf.addr() + (dst_page_start * k_stride) as u64;
+            let v_src = layer.v_buf.addr() + (src_page_start * v_stride) as u64;
+            let v_dst = layer.v_buf.addr() + (dst_page_start * v_stride) as u64;
+            check_rc(
+                // SAFETY: Caller guarantees `[src, src + pages)` and `[dst, dst + pages)` are
+                // disjoint ranges inside `layer.k_buf` / `layer.v_buf`.
+                unsafe {
+                    ffi::warp34_memcpy_d2d_async(
+                        k_dst as *mut _,
+                        k_src as *const _,
+                        pages_to_copy * k_stride,
+                        t.stream.handle,
+                    )
+                },
+                "DFlash2 slot K relocate",
+            )?;
+            check_rc(
+                // SAFETY: Same disjoint guarantee for `layer.v_buf`.
+                unsafe {
+                    ffi::warp34_memcpy_d2d_async(
+                        v_dst as *mut _,
+                        v_src as *const _,
+                        pages_to_copy * v_stride,
+                        t.stream.handle,
+                    )
+                },
+                "DFlash2 slot V relocate",
+            )?;
+        }
+        Ok(())
+    }
+    fn copy_page_range_d2d(
+        &self,
+        t: &Qwen3_5ModelRank,
+        src_page_start: usize,
+        dst_page_start: usize,
+        pages_to_copy: usize,
+    ) -> Result<()> {
+        if src_page_start == dst_page_start || pages_to_copy == 0 {
+            return Ok(());
+        }
+        if dst_page_start < src_page_start {
+            let step = src_page_start - dst_page_start;
+            let mut off = 0;
+            while off < pages_to_copy {
+                let chunk = step.min(pages_to_copy - off);
+                self.copy_disjoint_page_range_d2d(
+                    t,
+                    src_page_start + off,
+                    dst_page_start + off,
+                    chunk,
+                )?;
+                off += chunk;
+            }
+        } else {
+            let step = dst_page_start - src_page_start;
+            let mut end = pages_to_copy;
+            while end > 0 {
+                let chunk = step.min(end);
+                let off = end - chunk;
+                self.copy_disjoint_page_range_d2d(
+                    t,
+                    src_page_start + off,
+                    dst_page_start + off,
+                    chunk,
+                )?;
+                end = off;
+            }
+        }
+        Ok(())
+    }
+    /// Dynamically reconfigures the linear KV per-slot page partition across
+    /// `new_slot_pages.len()` slots (supporting both uniform power-of-two and demand-sized
+    /// asymmetric partitions) while relocating resident linear KV pages in-place on device
+    /// in 2 conflict-free passes. `sliding_kv` ring slots are fixed-width and untouched.
+    pub fn reconfigure_batch_slot_pages(
+        &mut self,
+        t: &Qwen3_5ModelRank,
+        new_slot_pages: &[usize],
+    ) -> Result<()> {
+        if self.ring_pages_dev_buf.is_some() {
+            return Ok(());
+        }
+        let max_slots = self.max_batch_slot_count().max(2);
+        let new_slot_count = new_slot_pages.len();
+        if !(2..=max_slots).contains(&new_slot_count) || !new_slot_count.is_power_of_two() {
+            return Err(loader_err("invalid DFlash2 batch slot count"));
+        }
+        let total_pages: usize = new_slot_pages.iter().sum();
+        if total_pages > self.all_pages.len()
+            || new_slot_pages
+                .iter()
+                .any(|&p| p * DFLASH2_KV_PAGE_BLOCK_TOKENS < self.cfg.block_size + 16)
+        {
+            return Err(loader_err(
+                "insufficient DFlash2 KV pages for batched slots",
+            ));
+        }
+        let mut new_offsets = [total_pages; MAX_DFLASH_BATCH_SLOTS + 1];
+        let mut acc = 0usize;
+        for (s, &p) in new_slot_pages.iter().enumerate() {
+            new_offsets[s] = acc;
+            acc += p;
+        }
+        let old_slot_count = self.active_batch_slots;
+        if new_slot_count == old_slot_count && new_offsets == self.slot_page_offsets {
+            return Ok(());
+        }
+        if !self.batch_mode {
+            self.active_batch_slots = new_slot_count;
+            self.slot_page_offsets = new_offsets;
+            return Ok(());
+        }
+        self.slot_committed[self.active_slot] = self.committed;
+        let old_offsets = self.slot_page_offsets;
+        let copy_slots = old_slot_count.min(new_slot_count);
+        for (s, &new_pages) in new_slot_pages.iter().enumerate().take(copy_slots) {
+            let max_toks =
+                (new_pages * DFLASH2_KV_PAGE_BLOCK_TOKENS).saturating_sub(self.cfg.block_size);
+            self.slot_committed[s] = self.slot_committed[s].min(max_toks);
+        }
+        for s in copy_slots..MAX_DFLASH_BATCH_SLOTS {
+            self.slot_committed[s] = 0;
+        }
+        // Pass 1: left-movers (`new_start < old_start`) in ascending slot order.
+        for s in 0..copy_slots {
+            let old_start = old_offsets[s];
+            let new_start = new_offsets[s];
+            if new_start < old_start {
+                let old_pages = old_offsets[s + 1] - old_start;
+                let new_pages = new_offsets[s + 1] - new_start;
+                let pages = self.slot_committed[s]
+                    .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+                    .min(old_pages)
+                    .min(new_pages);
+                self.copy_page_range_d2d(t, old_start, new_start, pages)?;
+            }
+        }
+        // Pass 2: right-movers (`new_start > old_start`) in descending slot order.
+        for s in (0..copy_slots).rev() {
+            let old_start = old_offsets[s];
+            let new_start = new_offsets[s];
+            if new_start > old_start {
+                let old_pages = old_offsets[s + 1] - old_start;
+                let new_pages = new_offsets[s + 1] - new_start;
+                let pages = self.slot_committed[s]
+                    .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+                    .min(old_pages)
+                    .min(new_pages);
+                self.copy_page_range_d2d(t, old_start, new_start, pages)?;
+            }
+        }
+        self.graph_io.forward_graph = None;
+        self.graph_io.select_greedy_graphs = std::array::from_fn(|_| None);
+        if let Some(bio) = &mut self.batch_io {
+            bio.graphs = std::array::from_fn(|_| None);
+        }
+        self.active_batch_slots = new_slot_count;
+        self.slot_page_offsets = new_offsets;
+        self.active_slot = self.active_slot.min(new_slot_count - 1);
+        self.committed = self.slot_committed[self.active_slot];
+        self.proposal_anchor = None;
+        self.bind_slot_pages(self.active_slot);
         Ok(())
     }
     pub fn is_batch_mode(&self) -> bool {
@@ -1888,10 +2150,11 @@ impl DFlash2Rank {
             self.pages_dev = ring_buf.addr() + (slot * logical_pages * 4) as u64;
             self.capacity = self.total_capacity;
         } else {
-            let slot_count = self.batch_slot_count();
-            let slot_pages = self.all_pages.len() / slot_count;
-            self.pages = self.all_pages[slot * slot_pages..(slot + 1) * slot_pages].to_vec();
-            self.pages_dev = self.all_pages_dev + (slot * slot_pages * 4) as u64;
+            let start = self.slot_page_start(slot);
+            let end = self.slot_page_end(slot);
+            let slot_pages = end.saturating_sub(start);
+            self.pages = self.all_pages[start..end].to_vec();
+            self.pages_dev = self.all_pages_dev + (start * 4) as u64;
             self.capacity = (slot_pages * 16).saturating_sub(self.cfg.block_size);
         }
         if let Some(ref s_ring_buf) = self.sliding_ring_pages_dev_buf {
@@ -1939,7 +2202,7 @@ impl DFlash2Rank {
         Ok(())
     }
     pub fn promote_single_to_batch_slot0(&mut self) -> Result<()> {
-        let slot_cap = self.batch_slot_capacity();
+        let slot_cap = self.slot_capacity(0);
         if slot_cap < 32 || self.committed > slot_cap {
             return Err(loader_err(
                 "single-slot DFlash state exceeds batch slot 0 capacity",
@@ -2000,49 +2263,24 @@ impl DFlash2Rank {
         dst_slot: usize,
         tokens: usize,
     ) -> Result<()> {
-        let slot_count = if self.ring_pages_dev_buf.is_some() {
-            self.ring_slot_count
+        let (src_start, dst_start, max_pages) = if self.ring_pages_dev_buf.is_some() {
+            let phys_per_slot = self.all_pages.len() / self.ring_slot_count;
+            (
+                src_slot * phys_per_slot,
+                dst_slot * phys_per_slot,
+                phys_per_slot,
+            )
         } else {
-            self.batch_slot_count()
+            (
+                self.slot_page_start(src_slot),
+                self.slot_page_start(dst_slot),
+                self.slot_page_count(src_slot)
+                    .min(self.slot_page_count(dst_slot)),
+            )
         };
-        let phys_per_slot = self.all_pages.len() / slot_count;
-        let pages_to_copy = tokens
-            .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
-            .min(phys_per_slot);
+        let pages_to_copy = tokens.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS).min(max_pages);
         if src_slot != dst_slot && pages_to_copy > 0 {
-            t.device.make_current()?;
-            for layer in &self.kv.layers {
-                let k_stride = layer.layout.k_page_stride_bytes as usize;
-                let v_stride = layer.layout.v_page_stride_bytes as usize;
-                let k_src = layer.k_buf.addr() + (src_slot * phys_per_slot * k_stride) as u64;
-                let k_dst = layer.k_buf.addr() + (dst_slot * phys_per_slot * k_stride) as u64;
-                let v_src = layer.v_buf.addr() + (src_slot * phys_per_slot * v_stride) as u64;
-                let v_dst = layer.v_buf.addr() + (dst_slot * phys_per_slot * v_stride) as u64;
-                check_rc(
-                    // SAFETY: Each slot owns a disjoint `phys_per_slot * stride` region inside `k_buf`.
-                    unsafe {
-                        ffi::warp34_memcpy_d2d_async(
-                            k_dst as *mut _,
-                            k_src as *const _,
-                            pages_to_copy * k_stride,
-                            t.stream.handle,
-                        )
-                    },
-                    "DFlash2 slot K copy",
-                )?;
-                check_rc(
-                    // SAFETY: Each slot owns a disjoint `phys_per_slot * stride` region inside `v_buf`.
-                    unsafe {
-                        ffi::warp34_memcpy_d2d_async(
-                            v_dst as *mut _,
-                            v_src as *const _,
-                            pages_to_copy * v_stride,
-                            t.stream.handle,
-                        )
-                    },
-                    "DFlash2 slot V copy",
-                )?;
-            }
+            self.copy_disjoint_page_range_d2d(t, src_start, dst_start, pages_to_copy)?;
             if let Some(ref skv) = self.sliding_kv {
                 let s_phys_per_slot = self.sliding_all_pages.len() / self.ring_slot_count;
                 let s_pages_to_copy = tokens
@@ -2848,7 +3086,7 @@ impl DFlash2Rank {
         if self.ring_pages_dev_buf.is_some() {
             self.rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
         } else {
-            self.all_pages.len() / self.batch_slot_count().max(1)
+            self.max_slot_page_count()
         }
     }
 
@@ -2860,11 +3098,9 @@ impl DFlash2Rank {
                 logical_pages,
             )
         } else {
-            let slot_pages = self.all_pages.len() / self.batch_slot_count().max(1);
-            (
-                self.all_pages_dev + (slot * slot_pages * 4) as u64,
-                slot_pages,
-            )
+            let start = self.slot_page_start(slot);
+            let slot_pages = self.slot_page_count(slot);
+            (self.all_pages_dev + (start * 4) as u64, slot_pages)
         }
     }
 
@@ -2944,7 +3180,7 @@ impl DFlash2Rank {
             total_tokens: total_m as i32,
             max_blocks_per_req: bio.max_blocks as i32,
             max_q_len: m as i32,
-            max_seq_len: (self.capacity + m) as i32,
+            max_seq_len: (self.max_batch_slot_capacity() + m) as i32,
             sliding_window: 0,
             mask_mode: ffi::WARP34_ATTN_MASK_NONCAUSAL_WINDOW,
             sm_scale: 1.0 / (self.cfg.model.head_dim as f32).sqrt(),
@@ -2967,12 +3203,11 @@ impl DFlash2Rank {
         self.slot_committed[self.active_slot] = self.committed;
         let slot_count = self.batch_slot_count();
         let m = self.cfg.block_size;
-        let cap = self.batch_slot_capacity();
         for (&slot, &anchor) in slots.iter().zip(anchors) {
             if slot >= slot_count
                 || anchor < 0
                 || anchor as usize >= self.cfg.model.vocab_size
-                || self.slot_committed[slot] > cap
+                || self.slot_committed[slot] > self.slot_capacity(slot)
             {
                 return Err(loader_err("invalid DFlash batch slot or anchor"));
             }
@@ -2980,11 +3215,7 @@ impl DFlash2Rank {
         self.proposal_anchor = None;
         self.ensure_batch_io(t)?;
         let is_ring = self.ring_pages_dev_buf.is_some();
-        let phys_per_slot = if is_ring {
-            self.all_pages.len() / self.ring_slot_count
-        } else {
-            self.all_pages.len() / slot_count
-        };
+        let ring_phys_per_slot = self.all_pages.len() / self.ring_slot_count;
         let mut meta = Vec::with_capacity(b * (4 * m + 3) + 1);
         for &anchor in anchors {
             meta.push(anchor);
@@ -2996,10 +3227,14 @@ impl DFlash2Rank {
         }
         for &slot in slots {
             let before = self.slot_committed[slot];
-            let base = slot * phys_per_slot;
+            let base = if is_ring {
+                slot * ring_phys_per_slot
+            } else {
+                self.slot_page_start(slot)
+            };
             for p in before..before + m {
                 let page_idx = if is_ring {
-                    (p / 16) % phys_per_slot
+                    (p / 16) % ring_phys_per_slot
                 } else {
                     p / 16
                 };
