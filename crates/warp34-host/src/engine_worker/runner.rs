@@ -377,8 +377,10 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
     radix.active_lora_id = prev_lora;
 
     let local_can_restore = local_matched < 2048
-        || proposer
-            .can_restore_for_prompt(&w.radix_key_tokens[..local_matched], w.prompt_tokens.len());
+        || proposer.can_restore_for_prompt_in_current_mode(
+            &w.radix_key_tokens[..local_matched],
+            w.prompt_tokens.len(),
+        );
 
     let min_l2 = if local_matched > 0 {
         local_matched.saturating_add(1024)
@@ -396,7 +398,10 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
     let l2_can_restore = l2_probe.is_none_or(|(l2_len, l2_has_features)| {
         l2_len < 2048
             || l2_has_features
-            || proposer.can_restore_for_prompt(&w.radix_key_tokens[..l2_len], w.prompt_tokens.len())
+            || proposer.can_restore_for_prompt_in_current_mode(
+                &w.radix_key_tokens[..l2_len],
+                w.prompt_tokens.len(),
+            )
     });
 
     unwarmed_long_radix_decision(local_matched, local_can_restore, l2_probe, l2_can_restore)
@@ -691,6 +696,40 @@ fn yield_single_speculation(
     }
 }
 
+fn adapt_batch_slots_for_waiting_prefix(
+    proposer: &mut crate::proposer::NativeProposer,
+    engine: &mut Qwen3_5Engine,
+    mtp_batch_slots: &mut MtpBatchSlots,
+    active_slot_lens: &[usize],
+    waiting_prompts: &mut Vec<&[i32]>,
+) {
+    while !waiting_prompts.is_empty() {
+        match proposer.adapt_mtp_batch_slot_layout(
+            engine,
+            mtp_batch_slots,
+            active_slot_lens,
+            waiting_prompts,
+        ) {
+            Ok(true) => return,
+            Ok(false) => {
+                waiting_prompts.pop();
+            }
+            Err(err) => {
+                eprintln!(
+                    "[warp34] proposer batch slot adaptation failed (waiting={}): {err:#}",
+                    waiting_prompts.len()
+                );
+                return;
+            }
+        }
+    }
+    if let Err(err) =
+        proposer.adapt_mtp_batch_slot_layout(engine, mtp_batch_slots, active_slot_lens, &[])
+    {
+        eprintln!("[warp34] proposer batch slot adaptation fallback failed: {err:#}");
+    }
+}
+
 fn extend_or_yield_mtp_batch(
     engine: &mut Qwen3_5Engine,
     sched: &mut SchedulerV1,
@@ -743,22 +782,13 @@ fn extend_or_yield_mtp_batch(
             rem_pages -= need;
             waiting_prompts.push(&w.radix_key_tokens);
         }
-        if !proposer
-            .adapt_mtp_batch_slot_layout(
-                engine,
-                mtp_batch_slots,
-                &active_slot_lens,
-                &waiting_prompts,
-            )
-            .unwrap_or(false)
-        {
-            let _ = proposer.adapt_mtp_batch_slot_layout(
-                engine,
-                mtp_batch_slots,
-                &active_slot_lens,
-                &[],
-            );
-        }
+        adapt_batch_slots_for_waiting_prefix(
+            &mut proposer,
+            engine,
+            mtp_batch_slots,
+            &active_slot_lens,
+            &mut waiting_prompts,
+        );
         engine.speculative = Some(proposer);
     }
     let slot_cap_exhausted = engine.speculative.as_ref().is_some_and(|p| {
@@ -909,6 +939,18 @@ fn try_promote_plain_active_to_mtp_batch(
     let Some(mut proposer) = engine.speculative.take() else {
         return;
     };
+    let active_prompts: Vec<&[i32]> = sched
+        .active
+        .iter()
+        .map(|s| s.radix_state.token_ids.as_slice())
+        .collect();
+    if !proposer
+        .adapt_mtp_batch_slot_layout(engine, mtp_batch_slots, &[], &active_prompts)
+        .unwrap_or(false)
+    {
+        engine.speculative = Some(proposer);
+        return;
+    }
     let slot_limit = effective_spec_batch_limit(sched.cfg.max_num_seqs, &proposer);
     let active_count = sched.active.len();
     if active_count == 0 || active_count > slot_limit {
@@ -928,7 +970,7 @@ fn try_promote_plain_active_to_mtp_batch(
 
     let mut total_need_pages = 0usize;
     let mut active_needs = Vec::with_capacity(active_count);
-    for seq in &sched.active {
+    for (slot_idx, seq) in sched.active.iter().enumerate() {
         let Some(req) = requests.get_mut(&seq.req_id) else {
             engine.speculative = Some(proposer);
             return;
@@ -939,6 +981,7 @@ fn try_promote_plain_active_to_mtp_batch(
             .params
             .max_tokens
             .saturating_sub(seq.generated_tokens.len());
+        let slot_cap = proposer.batch_slot_capacity_for(slot_idx);
         if !seq.is_prefill_complete()
             || seq.custom_prefill
             || seq.prefix_bidir_len.is_some()
@@ -947,8 +990,12 @@ fn try_promote_plain_active_to_mtp_batch(
             || remaining_out < 2
             || !is_batched_mtp_eligible(req)
             || req.sampler.materialize_pending_constraint().is_err()
-            || !proposer.fits_mtp_batch_slot_capacity(committed_len)
-            || !proposer.can_restore_for_prompt(&seq.radix_state.token_ids, committed_len)
+            || !proposer.fits_mtp_batch_slot(slot_idx, committed_len)
+            || !proposer.can_restore_for_prompt_with_cap(
+                &seq.radix_state.token_ids,
+                committed_len,
+                slot_cap,
+            )
         {
             engine.speculative = Some(proposer);
             return;

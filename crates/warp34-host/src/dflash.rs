@@ -978,11 +978,9 @@ pub struct DFlash2Rank {
     ring_slot_count: usize,
     sliding_all_pages: Vec<i32>,
     sliding_ring_pages_dev_buf: Option<DeviceBuffer>,
-    sliding_pages: Vec<i32>,
     sliding_pages_dev: u64,
     active_batch_slots: usize,
     slot_page_offsets: [usize; MAX_DFLASH_BATCH_SLOTS + 1],
-    pages: Vec<i32>,
     pages_dev: u64,
     capacity: usize,
     total_capacity: usize,
@@ -1658,47 +1656,37 @@ impl DFlash2Rank {
         } else {
             None
         };
-        let (
-            sliding_kv,
-            sliding_all_pages,
-            sliding_ring_pages_dev_buf,
-            sliding_pages,
-            sliding_pages_dev,
-        ) = if use_hybrid_sliding_pool {
-            let sliding_phys_pages = slot_count * ring_phys_per_slot;
-            let mut skv = KvPool::new(
-                t.device.device_id,
-                ffi::WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX,
-                &sliding_layer_ids,
-                c.num_key_value_heads / tp,
-                d,
-                DFLASH2_KV_PAGE_BLOCK_TOKENS,
-                sliding_phys_pages,
-                KvFormatPolicy::Bf16,
-            )?;
-            let s_raw: Vec<i32> = (0..skv.num_pages)
-                .map(|_| skv.alloc_page().unwrap())
-                .collect();
-            let s_phys_per_slot = s_raw.len() / slot_count;
-            let mut table = Vec::with_capacity(slot_count * logical_pages);
-            for s in 0..slot_count {
-                let base = s * s_phys_per_slot;
-                for p in 0..logical_pages {
-                    table.push(s_raw[base + (p % s_phys_per_slot)]);
+        let (sliding_kv, sliding_all_pages, sliding_ring_pages_dev_buf, sliding_pages_dev) =
+            if use_hybrid_sliding_pool {
+                let sliding_phys_pages = slot_count * ring_phys_per_slot;
+                let mut skv = KvPool::new(
+                    t.device.device_id,
+                    ffi::WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX,
+                    &sliding_layer_ids,
+                    c.num_key_value_heads / tp,
+                    d,
+                    DFLASH2_KV_PAGE_BLOCK_TOKENS,
+                    sliding_phys_pages,
+                    KvFormatPolicy::Bf16,
+                )?;
+                let s_raw: Vec<i32> = (0..skv.num_pages)
+                    .map(|_| skv.alloc_page().unwrap())
+                    .collect();
+                let s_phys_per_slot = s_raw.len() / slot_count;
+                let mut table = Vec::with_capacity(slot_count * logical_pages);
+                for s in 0..slot_count {
+                    let base = s * s_phys_per_slot;
+                    for p in 0..logical_pages {
+                        table.push(s_raw[base + (p % s_phys_per_slot)]);
+                    }
                 }
-            }
-            let buf = DeviceBuffer::alloc(t.device.device_id, table.len() * 4)?;
-            buf.copy_from_host(&table, &t.stream)?;
-            // Slot 0's modular table is used for single-slot mode too so promote_single_to_batch_slot0
-            // never overflows slot 0's ring span regardless of committed length.
-            let s_pages: Vec<i32> = (0..logical_pages)
-                .map(|p| s_raw[p % s_phys_per_slot])
-                .collect();
-            let s_dev = buf.addr();
-            (Some(skv), s_raw, Some(buf), s_pages, s_dev)
-        } else {
-            (None, Vec::new(), None, Vec::new(), 0u64)
-        };
+                let buf = DeviceBuffer::alloc(t.device.device_id, table.len() * 4)?;
+                buf.copy_from_host(&table, &t.stream)?;
+                let s_dev = buf.addr();
+                (Some(skv), s_raw, Some(buf), s_dev)
+            } else {
+                (None, Vec::new(), None, 0u64)
+            };
         let default_batch_slots = if ring_pages_dev_buf.is_some() {
             slot_count
         } else if raw_pages.len() >= 4096 {
@@ -1746,11 +1734,9 @@ impl DFlash2Rank {
             ring_slot_count: slot_count,
             sliding_all_pages,
             sliding_ring_pages_dev_buf,
-            sliding_pages,
             sliding_pages_dev,
             active_batch_slots: default_batch_slots,
             slot_page_offsets,
-            pages,
             pages_dev,
             capacity,
             total_capacity: capacity,
@@ -1785,6 +1771,20 @@ impl DFlash2Rank {
             self.cfg.window
         } else {
             0
+        }
+    }
+    pub fn sliding_layer_window(&self) -> usize {
+        if self.cfg.layer_windows.iter().any(|&w| w > 0) {
+            self.cfg.window
+        } else {
+            0
+        }
+    }
+    pub fn sliding_ring_phys_pages_per_slot(&self) -> Option<usize> {
+        if self.sliding_ring_pages_dev_buf.is_some() {
+            Some(self.sliding_all_pages.len() / self.ring_slot_count)
+        } else {
+            self.ring_phys_pages_per_slot()
         }
     }
     pub fn set_committed(&mut self, len: usize) -> Result<()> {
@@ -2035,11 +2035,15 @@ impl DFlash2Rank {
     /// Dynamically reconfigures the linear KV per-slot page partition across
     /// `new_slot_pages.len()` slots (supporting both uniform power-of-two and demand-sized
     /// asymmetric partitions) while relocating resident linear KV pages in-place on device
-    /// in 2 conflict-free passes. `sliding_kv` ring slots are fixed-width and untouched.
-    pub fn reconfigure_batch_slot_pages(
+    /// in 2 conflict-free passes. `slot_sources[new_s]` optionally specifies the strictly
+    /// increasing source slot index `old_s` whose KV state moves into `new_s` (defaulting to
+    /// identity `new_s -> new_s` when `None`), allowing order-preserving compaction + resize
+    /// in a single non-truncating pass.
+    pub fn reconfigure_batch_slot_pages_from(
         &mut self,
         t: &Qwen3_5ModelRank,
         new_slot_pages: &[usize],
+        slot_sources: Option<&[Option<usize>]>,
     ) -> Result<()> {
         if self.ring_pages_dev_buf.is_some() {
             return Ok(());
@@ -2048,6 +2052,11 @@ impl DFlash2Rank {
         let new_slot_count = new_slot_pages.len();
         if !(2..=max_slots).contains(&new_slot_count) || !new_slot_count.is_power_of_two() {
             return Err(loader_err("invalid DFlash2 batch slot count"));
+        }
+        if let Some(srcs) = slot_sources
+            && srcs.len() != new_slot_count
+        {
+            return Err(loader_err("invalid DFlash2 slot_sources length"));
         }
         let total_pages: usize = new_slot_pages.iter().sum();
         if total_pages > self.all_pages.len()
@@ -2066,7 +2075,15 @@ impl DFlash2Rank {
             acc += p;
         }
         let old_slot_count = self.active_batch_slots;
-        if new_slot_count == old_slot_count && new_offsets == self.slot_page_offsets {
+        let is_identity_sources = slot_sources.is_none_or(|srcs| {
+            srcs.iter()
+                .enumerate()
+                .all(|(s, src)| *src == (s < old_slot_count).then_some(s))
+        });
+        if new_slot_count == old_slot_count
+            && new_offsets == self.slot_page_offsets
+            && is_identity_sources
+        {
             return Ok(());
         }
         if !self.batch_mode {
@@ -2076,23 +2093,48 @@ impl DFlash2Rank {
         }
         self.slot_committed[self.active_slot] = self.committed;
         let old_offsets = self.slot_page_offsets;
-        let copy_slots = old_slot_count.min(new_slot_count);
-        for (s, &new_pages) in new_slot_pages.iter().enumerate().take(copy_slots) {
-            let max_toks =
-                (new_pages * DFLASH2_KV_PAGE_BLOCK_TOKENS).saturating_sub(self.cfg.block_size);
-            self.slot_committed[s] = self.slot_committed[s].min(max_toks);
+        let old_committed = self.slot_committed;
+
+        let mut sources = [None; MAX_DFLASH_BATCH_SLOTS];
+        let mut prev_old: Option<usize> = None;
+        for s in 0..new_slot_count {
+            let src = match slot_sources {
+                Some(srcs) => srcs[s],
+                None => (s < old_slot_count).then_some(s),
+            };
+            if let Some(old_s) = src {
+                if old_s >= old_slot_count {
+                    return Err(loader_err("DFlash2 slot_sources index out of range"));
+                }
+                if prev_old.is_some_and(|p| old_s <= p) {
+                    return Err(loader_err(
+                        "DFlash2 slot_sources must be strictly increasing",
+                    ));
+                }
+                prev_old = Some(old_s);
+            }
+            sources[s] = src;
         }
-        for s in copy_slots..MAX_DFLASH_BATCH_SLOTS {
-            self.slot_committed[s] = 0;
+
+        let mut new_committed = [0usize; MAX_DFLASH_BATCH_SLOTS];
+        for (s, &new_pages) in new_slot_pages.iter().enumerate() {
+            if let Some(old_s) = sources[s] {
+                let max_toks =
+                    (new_pages * DFLASH2_KV_PAGE_BLOCK_TOKENS).saturating_sub(self.cfg.block_size);
+                new_committed[s] = old_committed[old_s].min(max_toks);
+            }
         }
         // Pass 1: left-movers (`new_start < old_start`) in ascending slot order.
-        for s in 0..copy_slots {
-            let old_start = old_offsets[s];
+        for s in 0..new_slot_count {
+            let Some(old_s) = sources[s] else {
+                continue;
+            };
+            let old_start = old_offsets[old_s];
             let new_start = new_offsets[s];
             if new_start < old_start {
-                let old_pages = old_offsets[s + 1] - old_start;
+                let old_pages = old_offsets[old_s + 1] - old_start;
                 let new_pages = new_offsets[s + 1] - new_start;
-                let pages = self.slot_committed[s]
+                let pages = new_committed[s]
                     .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
                     .min(old_pages)
                     .min(new_pages);
@@ -2100,19 +2142,83 @@ impl DFlash2Rank {
             }
         }
         // Pass 2: right-movers (`new_start > old_start`) in descending slot order.
-        for s in (0..copy_slots).rev() {
-            let old_start = old_offsets[s];
+        for s in (0..new_slot_count).rev() {
+            let Some(old_s) = sources[s] else {
+                continue;
+            };
+            let old_start = old_offsets[old_s];
             let new_start = new_offsets[s];
             if new_start > old_start {
-                let old_pages = old_offsets[s + 1] - old_start;
+                let old_pages = old_offsets[old_s + 1] - old_start;
                 let new_pages = new_offsets[s + 1] - new_start;
-                let pages = self.slot_committed[s]
+                let pages = new_committed[s]
                     .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
                     .min(old_pages)
                     .min(new_pages);
                 self.copy_page_range_d2d(t, old_start, new_start, pages)?;
             }
         }
+        // Pass 3: relocate fixed-width ring `sliding_kv` slots when slot indices shifted.
+        if let Some(ref skv) = self.sliding_kv {
+            let s_phys_per_slot = self.sliding_all_pages.len() / self.ring_slot_count;
+            let copy_sliding = |src_slot: usize, dst_slot: usize, tokens: usize| -> Result<()> {
+                let s_pages = tokens
+                    .div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+                    .min(s_phys_per_slot);
+                if src_slot == dst_slot || s_pages == 0 {
+                    return Ok(());
+                }
+                t.device.make_current()?;
+                for layer in &skv.layers {
+                    let k_stride = layer.layout.k_page_stride_bytes as usize;
+                    let v_stride = layer.layout.v_page_stride_bytes as usize;
+                    let k_src = layer.k_buf.addr() + (src_slot * s_phys_per_slot * k_stride) as u64;
+                    let k_dst = layer.k_buf.addr() + (dst_slot * s_phys_per_slot * k_stride) as u64;
+                    let v_src = layer.v_buf.addr() + (src_slot * s_phys_per_slot * v_stride) as u64;
+                    let v_dst = layer.v_buf.addr() + (dst_slot * s_phys_per_slot * v_stride) as u64;
+                    check_rc(
+                        // SAFETY: Each sliding ring slot owns a disjoint `s_phys_per_slot * stride` span.
+                        unsafe {
+                            ffi::warp34_memcpy_d2d_async(
+                                k_dst as *mut _,
+                                k_src as *const _,
+                                s_pages * k_stride,
+                                t.stream.handle,
+                            )
+                        },
+                        "DFlash2 sliding K relocate",
+                    )?;
+                    check_rc(
+                        // SAFETY: Same disjoint guarantee for `v_buf`.
+                        unsafe {
+                            ffi::warp34_memcpy_d2d_async(
+                                v_dst as *mut _,
+                                v_src as *const _,
+                                s_pages * v_stride,
+                                t.stream.handle,
+                            )
+                        },
+                        "DFlash2 sliding V relocate",
+                    )?;
+                }
+                Ok(())
+            };
+            for s in 0..new_slot_count {
+                if let Some(old_s) = sources[s]
+                    && s < old_s
+                {
+                    copy_sliding(old_s, s, new_committed[s])?;
+                }
+            }
+            for s in (0..new_slot_count).rev() {
+                if let Some(old_s) = sources[s]
+                    && s > old_s
+                {
+                    copy_sliding(old_s, s, new_committed[s])?;
+                }
+            }
+        }
+        self.slot_committed = new_committed;
         self.graph_io.forward_graph = None;
         self.graph_io.select_greedy_graphs = std::array::from_fn(|_| None);
         if let Some(bio) = &mut self.batch_io {
@@ -2126,6 +2232,13 @@ impl DFlash2Rank {
         self.bind_slot_pages(self.active_slot);
         Ok(())
     }
+    pub fn reconfigure_batch_slot_pages(
+        &mut self,
+        t: &Qwen3_5ModelRank,
+        new_slot_pages: &[usize],
+    ) -> Result<()> {
+        self.reconfigure_batch_slot_pages_from(t, new_slot_pages, None)
+    }
     pub fn is_batch_mode(&self) -> bool {
         self.batch_mode
     }
@@ -2138,31 +2251,59 @@ impl DFlash2Rank {
             }
         })
     }
+    #[inline]
+    fn active_max_blocks(&self) -> usize {
+        if self.ring_pages_dev_buf.is_some() || !self.batch_mode {
+            self.rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+        } else {
+            self.slot_page_count(self.active_slot)
+        }
+    }
+    #[inline]
+    fn active_sliding_max_blocks(&self) -> usize {
+        if self.sliding_ring_pages_dev_buf.is_some() {
+            self.rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS)
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn active_phys_page(&self, logical_page: usize) -> i32 {
+        if self.batch_mode {
+            if self.ring_pages_dev_buf.is_some() {
+                let phys_per_slot = self.all_pages.len() / self.ring_slot_count;
+                let base = self.active_slot * phys_per_slot;
+                self.all_pages[base + (logical_page % phys_per_slot)]
+            } else {
+                let start = self.slot_page_start(self.active_slot);
+                self.all_pages[start + logical_page]
+            }
+        } else {
+            self.all_pages[logical_page % self.all_pages.len()]
+        }
+    }
+    #[inline]
+    fn active_sliding_phys_page(&self, logical_page: usize) -> i32 {
+        let s_phys_per_slot = self.sliding_all_pages.len() / self.ring_slot_count;
+        let base = if self.batch_mode {
+            self.active_slot * s_phys_per_slot
+        } else {
+            0
+        };
+        self.sliding_all_pages[base + (logical_page % s_phys_per_slot)]
+    }
     fn bind_slot_pages(&mut self, slot: usize) {
         let logical_pages = self.rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS);
         if let Some(ref ring_buf) = self.ring_pages_dev_buf {
-            let slot_count = self.ring_slot_count;
-            let phys_per_slot = self.all_pages.len() / slot_count;
-            let base = slot * phys_per_slot;
-            self.pages = (0..logical_pages)
-                .map(|p| self.all_pages[base + (p % phys_per_slot)])
-                .collect();
             self.pages_dev = ring_buf.addr() + (slot * logical_pages * 4) as u64;
             self.capacity = self.total_capacity;
         } else {
             let start = self.slot_page_start(slot);
-            let end = self.slot_page_end(slot);
-            let slot_pages = end.saturating_sub(start);
-            self.pages = self.all_pages[start..end].to_vec();
+            let slot_pages = self.slot_page_count(slot);
             self.pages_dev = self.all_pages_dev + (start * 4) as u64;
             self.capacity = (slot_pages * 16).saturating_sub(self.cfg.block_size);
         }
         if let Some(ref s_ring_buf) = self.sliding_ring_pages_dev_buf {
-            let s_phys_per_slot = self.sliding_all_pages.len() / self.ring_slot_count;
-            let base = slot * s_phys_per_slot;
-            self.sliding_pages = (0..logical_pages)
-                .map(|p| self.sliding_all_pages[base + (p % s_phys_per_slot)])
-                .collect();
             self.sliding_pages_dev = s_ring_buf.addr() + (slot * logical_pages * 4) as u64;
         }
     }
@@ -2185,17 +2326,9 @@ impl DFlash2Rank {
         if batch_mode {
             self.bind_slot_pages(0);
         } else {
-            let logical_pages = self.rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS);
-            self.pages = (0..logical_pages)
-                .map(|p| self.all_pages[p % self.all_pages.len()])
-                .collect();
             self.pages_dev = self.all_pages_dev;
             self.capacity = self.total_capacity;
             if let Some(ref s_ring_buf) = self.sliding_ring_pages_dev_buf {
-                let s_phys_per_slot = self.sliding_all_pages.len() / self.ring_slot_count;
-                self.sliding_pages = (0..logical_pages)
-                    .map(|p| self.sliding_all_pages[p % s_phys_per_slot])
-                    .collect();
                 self.sliding_pages_dev = s_ring_buf.addr();
             }
         }
@@ -2263,6 +2396,15 @@ impl DFlash2Rank {
         dst_slot: usize,
         tokens: usize,
     ) -> Result<()> {
+        let slot_count = self.batch_slot_count();
+        if src_slot >= slot_count || dst_slot >= slot_count {
+            return Err(loader_err("DFlash2 copy_kv_from_slot slot out of range"));
+        }
+        if self.ring_pages_dev_buf.is_none() && tokens > self.slot_capacity(dst_slot) {
+            return Err(loader_err(
+                "DFlash2 copy_kv_from_slot exceeds destination slot capacity",
+            ));
+        }
         let (src_start, dst_start, max_pages) = if self.ring_pages_dev_buf.is_some() {
             let phys_per_slot = self.all_pages.len() / self.ring_slot_count;
             (
@@ -2345,9 +2487,12 @@ impl DFlash2Rank {
         let after = before + rows;
         let mut meta = Vec::with_capacity(3 * rows + 4);
         meta.extend((before..after).map(|v| v as i32));
-        meta.extend((before..after).map(|p| self.pages[p / 16] * 16 + (p % 16) as i32));
+        meta.extend((before..after).map(|p| self.active_phys_page(p / 16) * 16 + (p % 16) as i32));
         if self.sliding_kv.is_some() {
-            meta.extend((before..after).map(|p| self.sliding_pages[p / 16] * 16 + (p % 16) as i32));
+            meta.extend(
+                (before..after)
+                    .map(|p| self.active_sliding_phys_page(p / 16) * 16 + (p % 16) as i32),
+            );
         } else {
             meta.resize(meta.len() + rows, 0i32);
         }
@@ -2369,7 +2514,7 @@ impl DFlash2Rank {
             valid_req_mask: core::ptr::null(),
             num_reqs: 1,
             total_tokens: rows as i32,
-            max_blocks_per_req: self.pages.len() as i32,
+            max_blocks_per_req: self.active_max_blocks() as i32,
             max_q_len: rows as i32,
             max_seq_len: (self.capacity + self.cfg.block_size) as i32,
             sliding_window: 0,
@@ -2508,12 +2653,13 @@ impl DFlash2Rank {
     /// (`rms_norm(fc(tap_aux))`). Enqueues KV ingestion on `t.stream` without re-running `fc`/`norm`.
     /// When `skip_sliding_layers` is true, layers with `layer_windows[l] > 0` are skipped (safe
     /// during long-prefix memo replay for chunks strictly older than the sliding window).
-    pub fn ingest_ctx_no_sync_filtered(
+    pub fn ingest_ctx_no_sync_layer_filter(
         &mut self,
         t: &Qwen3_5ModelRank,
         ctx_bf16: u64,
         rows: usize,
         skip_sliding_layers: bool,
+        skip_full_layers: bool,
     ) -> Result<()> {
         self.validate_target(t)?;
         if rows == 0 {
@@ -2521,7 +2667,7 @@ impl DFlash2Rank {
         }
         let h = self.cfg.model.hidden_size;
         if rows > self.max_rows
-            || rows > self.capacity - self.committed
+            || self.committed.saturating_add(rows) > self.capacity
             || ctx_bf16 == 0
             || !ctx_bf16.is_multiple_of(2)
             || ctx_bf16.checked_add((rows * h * 2) as u64).is_none()
@@ -2535,7 +2681,8 @@ impl DFlash2Rank {
         let packed = self.scratch.alloc_aligned(rows * 2 * kv * 2)?;
         let (batch, pos, sliding_slots) = self.metadata(t, rows)?;
         for (l, layer) in self.layers.iter().enumerate() {
-            if skip_sliding_layers && self.cfg.layer_windows[l] > 0 {
+            let is_sliding = self.cfg.layer_windows[l] > 0;
+            if (skip_sliding_layers && is_sliding) || (skip_full_layers && !is_sliding) {
                 continue;
             }
             let write_slots = if self.layer_uses_sliding_pool(l) {
@@ -2560,6 +2707,16 @@ impl DFlash2Rank {
         self.slot_committed[self.active_slot] = self.committed;
         self.last_ctx_ptr = ctx_bf16;
         Ok(())
+    }
+
+    pub fn ingest_ctx_no_sync_filtered(
+        &mut self,
+        t: &Qwen3_5ModelRank,
+        ctx_bf16: u64,
+        rows: usize,
+        skip_sliding_layers: bool,
+    ) -> Result<()> {
+        self.ingest_ctx_no_sync_layer_filter(t, ctx_bf16, rows, skip_sliding_layers, false)
     }
 
     /// `ctx_bf16` is a live device span `[rows, H]` of pre-projected BF16 context
@@ -2598,7 +2755,7 @@ impl DFlash2Rank {
             return Ok(());
         }
         if rows > self.max_rows
-            || rows > self.capacity - self.committed
+            || self.committed.saturating_add(rows) > self.capacity
             || tap_bf16 == 0
             || !tap_bf16.is_multiple_of(2)
             || tap_bf16
@@ -2730,7 +2887,7 @@ impl DFlash2Rank {
             valid_req_mask: core::ptr::null(),
             num_reqs: 1,
             total_tokens: m as i32,
-            max_blocks_per_req: self.pages.len() as i32,
+            max_blocks_per_req: self.active_max_blocks() as i32,
             max_q_len: m as i32,
             max_seq_len: (self.capacity + self.cfg.block_size) as i32,
             sliding_window: 0,
@@ -2752,9 +2909,12 @@ impl DFlash2Rank {
         meta.push(anchor);
         meta.resize(m, self.cfg.mask_token);
         meta.extend((before..after).map(|v| v as i32));
-        meta.extend((before..after).map(|p| self.pages[p / 16] * 16 + (p % 16) as i32));
+        meta.extend((before..after).map(|p| self.active_phys_page(p / 16) * 16 + (p % 16) as i32));
         if self.sliding_kv.is_some() {
-            meta.extend((before..after).map(|p| self.sliding_pages[p / 16] * 16 + (p % 16) as i32));
+            meta.extend(
+                (before..after)
+                    .map(|p| self.active_sliding_phys_page(p / 16) * 16 + (p % 16) as i32),
+            );
         } else {
             meta.resize(meta.len() + m, 0i32);
         }
@@ -2856,7 +3016,7 @@ impl DFlash2Rank {
             layer_batch.sliding_window = self.cfg.layer_windows[l] as i32;
             if use_sliding {
                 layer_batch.block_tables = self.sliding_pages_dev as *const i32;
-                layer_batch.max_blocks_per_req = self.sliding_pages.len() as i32;
+                layer_batch.max_blocks_per_req = self.active_sliding_max_blocks() as i32;
                 layer_batch.write_slot_mapping = write_slots;
             }
             check_rc(
@@ -3111,18 +3271,29 @@ impl DFlash2Rank {
         } else {
             0
         };
-        if self.batch_io.as_ref().is_some_and(|bio| {
-            bio.max_blocks == max_blocks && bio.sliding_max_blocks == sliding_max_blocks
-        }) {
+        let max_b = MAX_DFLASH_DRAFT_BATCH;
+        let needed_bt_bytes = max_b * max_blocks * 4;
+        if let Some(bio) = self.batch_io.as_mut()
+            && bio.sliding_max_blocks == sliding_max_blocks
+            && bio.block_tables_dev.len_bytes >= needed_bt_bytes
+        {
+            if bio.max_blocks != max_blocks {
+                bio.max_blocks = max_blocks;
+                bio.graphs = std::array::from_fn(|_| None);
+            }
             return Ok(());
         }
         let dev = t.device.device_id;
         let m = self.cfg.block_size;
         let k = m - 1;
         let h = self.cfg.model.hidden_size;
-        let max_b = MAX_DFLASH_DRAFT_BATCH;
         let meta_i32s = max_b * (4 * m + 3) + 1;
         let topk_elems = max_b * k * self.cfg.top_k;
+        let alloc_blocks = if self.ring_pages_dev_buf.is_some() {
+            max_blocks
+        } else {
+            self.all_pages.len().max(max_blocks)
+        };
         let sliding_block_tables_dev = if sliding_max_blocks > 0 {
             Some(DeviceBuffer::alloc(dev, max_b * sliding_max_blocks * 4)?)
         } else {
@@ -3133,7 +3304,7 @@ impl DFlash2Rank {
             hidden: DeviceBuffer::alloc(dev, max_b * m * h * 2)?,
             projected: DeviceBuffer::alloc(dev, max_b * k * self.cfg.selector_rank * 2)?,
             meta_dev: DeviceBuffer::alloc(dev, meta_i32s * 4)?,
-            block_tables_dev: DeviceBuffer::alloc(dev, max_b * max_blocks * 4)?,
+            block_tables_dev: DeviceBuffer::alloc(dev, max_b * alloc_blocks * 4)?,
             sliding_block_tables_dev,
             topk_ids_dev: DeviceBuffer::alloc(dev, topk_elems * 4)?,
             topk_scores_dev: DeviceBuffer::alloc(dev, topk_elems * 4)?,
@@ -3270,15 +3441,19 @@ impl DFlash2Rank {
         let dst_base = bio.block_tables_dev.addr();
         for (idx, &slot) in slots.iter().enumerate() {
             let (src_addr, len_blocks) = self.slot_pages_dev_addr(slot);
-            debug_assert_eq!(len_blocks, max_blocks);
+            let copy_blocks = len_blocks.min(max_blocks);
+            if copy_blocks == 0 {
+                continue;
+            }
             let dst_addr = dst_base + (idx * max_blocks * 4) as u64;
             check_rc(
-                // SAFETY: src_addr and dst_addr each span max_blocks i32s on t.stream.
+                // SAFETY: src_addr spans len_blocks >= copy_blocks i32s and dst_addr spans
+                // max_blocks >= copy_blocks i32s on t.stream.
                 unsafe {
                     ffi::warp34_memcpy_d2d_async(
                         dst_addr as *mut c_void,
                         src_addr as *const c_void,
-                        max_blocks * 4,
+                        copy_blocks * 4,
                         t.stream.handle,
                     )
                 },
@@ -3366,7 +3541,8 @@ impl DFlash2Rank {
         let draft_hidden = self.graph_io.forward_arena.alloc_aligned(total_k * h * 2)?;
         let head_input = self.graph_io.forward_arena.alloc_aligned(total_k * h * 2)?;
         let logits_bytes = total_k * t.local_vocab_size * 2;
-        let attn_split_ws_bytes = logits_bytes.max(4 * 1024 * 1024);
+        let split_k_bytes = total_m * (q / d) * 8 * (d * 4 + 8);
+        let attn_split_ws_bytes = logits_bytes.max(split_k_bytes).max(4 * 1024 * 1024);
         let logits = self
             .graph_io
             .forward_arena

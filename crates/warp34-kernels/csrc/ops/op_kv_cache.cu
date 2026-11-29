@@ -1738,14 +1738,17 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                 : batch->max_seq_len;
             const int max_tiles = (max_win > 0) ? ((max_win + tile - 1) / tile) : 1;
             int split_k = 1;
-            if (max_tiles >= 24) {
+            const int base_ctas = tok_blocks * layout->local_kv_heads * q_subgroups;
+            if (max_tiles >= 128 && base_ctas * 8 < 128) {
+                split_k = 16;
+            } else if (max_tiles >= 24) {
                 split_k = 8;
             } else if (max_tiles >= 8) {
                 split_k = 4;
             }
             float* split_partial = nullptr;
             float2* split_stats = nullptr;
-            if (split_k > 1) {
+            while (split_k > 1) {
                 const size_t total_entries =
                     (size_t)batch->total_tokens * (size_t)num_q_heads * (size_t)split_k;
                 const size_t partial_bytes =
@@ -1755,9 +1758,9 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                     ex->scratch_size >= partial_bytes + stats_bytes) {
                     split_partial = reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr);
                     split_stats = reinterpret_cast<float2*>((uintptr_t)(ex->scratch_ptr + partial_bytes));
-                } else {
-                    split_k = 1;
+                    break;
                 }
+                split_k /= 2;
             }
             dim3 pgrid(
                 (unsigned)tok_blocks,
