@@ -57,6 +57,20 @@ class TestLongContextScaling(unittest.TestCase):
         failures = lcs.evaluate_regressions([], batch)
         self.assertTrue(any("[batch-slowdown:tp2" in f for f in failures), failures)
 
+    def test_evaluate_regressions_catches_staggered_slot_starvation(self) -> None:
+        batch = [
+            lcs.BatchPoint(
+                "plain", 4096, 4, 4, 1024, 5.0, 200.0, 50.0, None,
+                topology="single", max_ttft_s=2.5, staggered=True,
+            ),
+            lcs.BatchPoint(
+                "dflash2", 4096, 4, 4, 1024, 5.1, 198.0, 49.0, 0.31,
+                topology="single", max_ttft_s=18.0, staggered=True,
+            ),
+        ]
+        failures = lcs.evaluate_regressions([], batch)
+        self.assertTrue(any("[batch-starvation:single" in f for f in failures), failures)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1087,29 +1087,20 @@ impl NativeProposer {
                 let active_count = active.iter().filter(|s| s.is_some()).count();
                 let max_slots = rs[0].max_batch_slot_count().max(2);
                 let cur_slots = rs[0].batch_slot_count();
-                let desired_slots = (active_count + waiting_prompts.len()).max(2);
-                let min_slots = desired_slots
-                    .max(active_count)
+                let min_slots = active_count
+                    .max(2)
                     .clamp(2, max_slots)
                     .next_power_of_two()
                     .min(max_slots);
-                let target_slots = if cur_slots >= min_slots
-                    && rs[0].batch_slot_capacity_for_slots(cur_slots) >= max_req_tokens
+                // Always prefer the largest slot count (up to `max_slots`) whose per-slot
+                // capacity fits `max_req_tokens`, so shrinking for a single >32K/65K turn never
+                // permanently strands subsequent normal-length traffic at 2 slots.
+                let mut target_slots = max_slots;
+                while target_slots > min_slots
+                    && rs[0].batch_slot_capacity_for_slots(target_slots) < max_req_tokens
                 {
-                    cur_slots
-                } else if min_slots > cur_slots
-                    && rs[0].batch_slot_capacity_for_slots(min_slots) >= max_req_tokens
-                {
-                    min_slots
-                } else {
-                    let mut candidate = cur_slots.max(min_slots);
-                    while candidate > min_slots
-                        && rs[0].batch_slot_capacity_for_slots(candidate) < max_req_tokens
-                    {
-                        candidate /= 2;
-                    }
-                    candidate
-                };
+                    target_slots /= 2;
+                }
                 // Safe to resize when idle, or when shrinking with only slot 0 active (slot 0's
                 // linear page range `[0..slot_pages)` only grows in place with zero KV movement).
                 let can_resize_in_place = active_count == 0

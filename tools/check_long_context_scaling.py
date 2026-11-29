@@ -114,6 +114,8 @@ class BatchPoint:
     min_req_tok_per_s: float
     mtp_accept_rate: float | None
     topology: str = "single"
+    max_ttft_s: float = 0.0
+    staggered: bool = False
     error: str | None = None
 
 
@@ -436,11 +438,19 @@ def run_batched_sweep(
     results: list[BatchPoint] = []
     try:
         wait_for_health(port, proc, timeout_s=240)
-        for target_len in lengths:
+        # Run each target length simultaneously, then a final staggered recovery wave at the
+        # shortest batch length to catch post-long-context slot-shrink starvation (e.g. stuck at B=2).
+        waves: list[tuple[int, bool]] = [(L, False) for L in lengths]
+        if batch_size >= 4 and lengths:
+            waves.append((min(lengths), True))
+
+        for target_len, staggered in waves:
             acc0, tot0 = scrape_spec_counters(port)
             t0 = time.monotonic()
 
             def fire_one(idx: int) -> tuple[bool, int, float, float, str | None]:
+                if staggered and idx > 0:
+                    time.sleep(0.25 * idx)
                 # Keep prompt slightly under target_len chars/4 so it fits comfortably.
                 prompt = build_realistic_prompt(int(target_len * 0.85), variant=idx)
                 body = json.dumps(
@@ -505,6 +515,7 @@ def run_batched_sweep(
             total_out = sum(tok for ok, tok, _, _, _ in outcomes if ok)
             wall_tps = total_out / wall_s
             min_tps = min((tps for ok, _, tps, _, _ in outcomes if ok), default=0.0)
+            max_ttft = max((ttft for ok, _, _, ttft, _ in outcomes if ok), default=0.0)
             errs = [e for ok, _, _, _, e in outcomes if not ok and e]
             results.append(
                 BatchPoint(
@@ -518,6 +529,8 @@ def run_batched_sweep(
                     min_req_tok_per_s=min_tps,
                     mtp_accept_rate=accept_rate,
                     topology=topology,
+                    max_ttft_s=max_ttft,
+                    staggered=staggered,
                     error="; ".join(errs[:2]) if errs else None,
                 )
             )
@@ -591,24 +604,25 @@ def evaluate_regressions(
                             f"baseline {baseline_acc:.2f} ({ratio:.2f}x < {min_accept_ratio:.2f}x)"
                         )
 
-    batch_by_key: dict[tuple[str, str, int], BatchPoint] = {
-        (bp.topology, bp.mode, bp.target_len): bp for bp in batch_points
+    batch_by_key: dict[tuple[str, str, int, bool], BatchPoint] = {
+        (bp.topology, bp.mode, bp.target_len, bp.staggered): bp for bp in batch_points
     }
     for bp in batch_points:
+        wave_tag = "staggered" if bp.staggered else "burst"
         if bp.error or bp.ok_reqs < bp.batch_size:
             failures.append(
-                f"[batch:{bp.topology} B={bp.batch_size}] {bp.mode} @ {bp.target_len}: "
+                f"[batch:{bp.topology} B={bp.batch_size} {wave_tag}] {bp.mode} @ {bp.target_len}: "
                 f"{bp.ok_reqs}/{bp.batch_size} ok ({bp.error})"
             )
             continue
         if bp.mode != "plain":
             if bp.mtp_accept_rate is not None and bp.mtp_accept_rate < min_batch_accept:
                 failures.append(
-                    f"[batch-fallback:{bp.topology} B={bp.batch_size}] {bp.mode} @ {bp.target_len}: "
+                    f"[batch-fallback:{bp.topology} B={bp.batch_size} {wave_tag}] {bp.mode} @ {bp.target_len}: "
                     f"accept_rate={bp.mtp_accept_rate:.3f} < {min_batch_accept:.3f} "
                     f"(possible silent fallback to step_plain or broken multi-slot drafts)"
                 )
-            plain_bp = batch_by_key.get((bp.topology, "plain", bp.target_len))
+            plain_bp = batch_by_key.get((bp.topology, "plain", bp.target_len, bp.staggered))
             if (
                 plain_bp
                 and not plain_bp.error
@@ -616,9 +630,21 @@ def evaluate_regressions(
                 and bp.agg_tok_per_s < plain_bp.agg_tok_per_s * (1.0 - max_batch_wall_regression)
             ):
                 failures.append(
-                    f"[batch-slowdown:{bp.topology} B={bp.batch_size}] {bp.mode} @ {bp.target_len}: "
+                    f"[batch-slowdown:{bp.topology} B={bp.batch_size} {wave_tag}] {bp.mode} @ {bp.target_len}: "
                     f"{bp.agg_tok_per_s:.1f} tok/s < plain {plain_bp.agg_tok_per_s:.1f} tok/s "
                     f"(>{max_batch_wall_regression * 100:.0f}% slower)"
+                )
+            if (
+                bp.staggered
+                and plain_bp
+                and not plain_bp.error
+                and plain_bp.max_ttft_s > 0.0
+                and bp.max_ttft_s > max(plain_bp.max_ttft_s * 2.0, plain_bp.max_ttft_s + 5.0)
+            ):
+                failures.append(
+                    f"[batch-starvation:{bp.topology} B={bp.batch_size} staggered] {bp.mode} @ {bp.target_len}: "
+                    f"max_ttft={bp.max_ttft_s:.1f}s vs plain {plain_bp.max_ttft_s:.1f}s "
+                    f"(possible batch-slot shrink starvation)"
                 )
 
     return failures
@@ -654,17 +680,18 @@ def print_report(single_points: list[BenchPoint], batch_points: list[BatchPoint]
     if batch_points:
         print("\n=== Concurrent Batched Long-Context Scaling ===")
         print(
-            f"{'Topo':<7} {'Mode':<9} {'Target':>7} {'B':>3} {'OK':>5} {'Agg tok/s':>10} "
-            f"{'Min tok/s':>10} {'Accept%':>8} {'Wall(s)':>8}  Status"
+            f"{'Topo':<7} {'Mode':<9} {'Target':>7} {'Wave':<9} {'B':>3} {'OK':>5} {'Wall tok/s':>10} "
+            f"{'MaxTTFT':>8} {'Accept%':>8} {'Wall(s)':>8}  Status"
         )
-        print("-" * 90)
+        print("-" * 102)
         for bp in batch_points:
             acc_str = f"{bp.mtp_accept_rate * 100:.1f}%" if bp.mtp_accept_rate is not None else "—"
+            wave = "staggered" if bp.staggered else "burst"
             status = f"ERR: {bp.error}" if bp.error else "OK"
             print(
-                f"{bp.topology:<7} {bp.mode:<9} {bp.target_len:>7} {bp.batch_size:>3} "
+                f"{bp.topology:<7} {bp.mode:<9} {bp.target_len:>7} {wave:<9} {bp.batch_size:>3} "
                 f"{bp.ok_reqs}/{bp.batch_size:>2} {bp.agg_tok_per_s:>10.1f} "
-                f"{bp.min_req_tok_per_s:>10.1f} {acc_str:>8} {bp.wall_s:>8.1f}  {status}"
+                f"{bp.max_ttft_s:>7.1f}s {acc_str:>8} {bp.wall_s:>8.1f}  {status}"
             )
 
 
