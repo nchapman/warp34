@@ -10,7 +10,7 @@ Current verification status, architectural capabilities, and benchmark records f
 
 - **Model Families & Multi-Format Loader (`crates/warp34-host/src/{hub,loader,model}/`, [`MODELS.md`](MODELS.md)):**
   - Native download-on-first-use via `hf-hub = 1.0.0` (`--revision`, `--draft-revision`, `--offline`, Xet concurrent streaming).
-  - **Qwen 3.5 Dense (`0.8B`, `2B`, `4B`, `9B`)** and **Qwen 3.8 Dense (`27B`)** hybrid `3:1` Gated DeltaNet (`GDN`) + full GQA backbones.
+  - **Qwen 3.5 Dense (`0.8B`, `2B`, `4B`, `9B`)**, **Qwen 3.8 Dense (`27B`)**, and **SenseNova-Loop (`9B`, 4-stream `mHC` looped hybrid GDN + full GQA + `DFlash2` `W4A16-HGPTQ`)** backbones.
   - **Qwen 3.6 Resident MoE (`35B-A3B`)**: 256 routed experts (top-8 softmax) + gated shared expert, fitting on a single 24 GB GPU (`W4A16-HGPTQ`) or a single 16 GB GPU (`W2.6A16-HGPTQ-RCO`).
   - **Qwen 3.8 Flash-Next (`qwen4_exp`, `80B-A3B`, [`QWEN_FLASH_NEXT.md`](QWEN_FLASH_NEXT.md))**: 512 routed experts (top-10 sigmoid) + shared expert + 4-stream **HyperConnection (`HC`)** + **Per-Layer Embeddings (`PLE`)** + **Qwen Sparse Attention (`QSA`)**, served on 8–24 GB GPUs via tiered VRAM hot-expert caches (`HotExpertCache`) + zero-copy pinned-host `HostExpertStore` + SIMD CPU bridge (`AVX-512` / `AVX2` / portable scalar).
   - **Multimodal Vision (`Qwen3_VisionTransformer`)**: Native 2D-RoPE ViT + 2×2 spatial merger + `mRoPE` 3D position IDs + content-hashed image-token radix caching across `2B`, `4B`, `9B`, `27B`, `35B-A3B`, and `Flash-Next`.
@@ -87,6 +87,13 @@ Current verification status, architectural capabilities, and benchmark records f
   - **1× RTX 3090 Ti (`TP=1`, `TQ4`)**: Fits on a single 24 GB GPU with `MTP-3` + Vision where `vLLM` OOMs, reaching **`205.0 tok/s`** Plain / **`429.1 tok/s`** `MTP-3` on `warp34 bench`, and **`196.83 tok/s`** `decode-c1` / **`729.10 tok/s`** `throughput-c8` on `35b-a3b-moe-serving.toml` (outperforming 2-GPU `vLLM TP=2` `191.42 tok/s` on 1 GPU).
   - **2× RTX 3090 Ti (`TP=2`)**: Reaches **`281.3 tok/s`** Plain / **`553.4 tok/s`** `MTP-3` (`7,579 tok/s` prefill) on `warp34 bench`, and **`261.21 tok/s`** Plain / **`389.60 tok/s`** `MTP-2` `decode-c1`, **`654.52 tok/s`** `spec-c4`, and **`1,019.54 tok/s`** `throughput-c8` on `35b-a3b-moe-serving.toml`.
   - **1–2× RTX 4090 (`sm_89`)**: `TP=1` reaches **`225.5 tok/s`** Plain (`11,890 tok/s` prefill) and **`501.9–512.0 tok/s`** `MTP-3`; `TP=2` reaches **`299.3 tok/s`** Plain (`10,291 tok/s` prefill) and **`643.2–672.0 tok/s`** `MTP-3`.
+
+- **`SenseNova-Loop-9B` (`nchapman/SenseNova-Loop-9B-W4A16-HGPTQ` + `nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ`, 4-stream `mHC` looped hybrid GDN + hybrid sliding/full `DFlash2`):**
+  - **Hybrid per-layer `DFlash2` KV + `longctx-gate` (`tools/check_long_context_scaling.py`, `512..32K` across `single`, `tp2`, `dp2` + post-32K staggered `B=4` recovery):** Ring `KvPool` (`276 MiB`) for `sliding_attention` layers `0..3` + linear `KvPool` (`1.00 GiB`) for `full_attention` layer `4` (`-3.73 GiB`/GPU at `16,384` pages), dynamic `{8, 4, 2}` non-ring batch slots with idle restoration, and generalized multi-request packed BF16 GQA + split-K reduce (`op_kv_cache.cu`). Single-stream `B=1` on `RTX 3090 Ti`: `single` **`348.7 tok/s`** (`4.14×` @ 512) → **`314.0`** (`3.84×` @ 4K) → **`248.4`** (`3.55×` @ 32K); `tp2` **`387.4 tok/s`** (`3.21×` @ 512) → **`264.1`** (`2.72×` @ 32K); `B=4` concurrent serve holds **`28.5%–32.9%`** acceptance across `4K..32K` on `single`, `tp2`, and `dp2` (`MaxTTFT = 0.1s` on post-32K staggered recovery).
+  - **3-Model Coding & Agentic EvalScope Suite (`2× RTX 3090 Ti`, `--max-model-len 131072 --kv-pages 16384 --reasoning-effort medium`, official Harbor timeouts, `omit_max_tokens=True`):**
+    - `SenseNova-Loop-9B` (`DFlash2`): `live_code_bench` (N=50) **`72.0%`**, `bfcl_v4` (N=100) **`32.0%`**, `swe_bench_verified_mini_agentic` (N=10) **`90.0%` (9/10)**, `terminal_bench_v2_1` (N=10) **`20.0%` (2/10 honest)** (`53.5%` 4-bench macro avg).
+    - `Qwen3.5-9B` (`MTP-3`): `live_code_bench` **`44.0%`**, `bfcl_v4` **`44.0%`**, `swe_bench_verified_mini_agentic` **`40.0%` (4/10)**, `terminal_bench_v2_1` **`20.0%` (2/10 honest)** (`37.0%` macro avg).
+    - `Qwen3.8-27B` (`TP=2`, `DFlash2`): `live_code_bench` **`76.0%`**, `bfcl_v4` **`46.0%`**, `swe_bench_verified_mini_agentic` **`80.0%` (8/10)**, `terminal_bench_v2_1` **`30.0%` (3/10 honest)** (`58.0%` macro avg).
 
 ### 2.4 Multi-Client Intact `Open-SWE-Traces` Serving & 1-Hour Soak (`open_swe_intact_16k.json`)
 
