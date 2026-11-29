@@ -1179,9 +1179,14 @@ impl NativeProposer {
         }
         let step = max_rows.clamp(1, DFLASH2_MAX_BATCH_ROWS);
         let pool = engine.tp_workers.clone();
+        let sliding_keep_from = rs
+            .first()
+            .filter(|r| r.cfg.is_hybrid_window())
+            .map_or(0, |r| (n.saturating_sub(r.cfg.window) / 16) * 16);
         for c0 in (start_tok..n).step_by(step) {
             let c1 = (c0 + step).min(n);
             let chunk_rows = c1 - c0;
+            let skip_sliding = sliding_keep_from > 0 && c1 <= sliding_keep_from;
             let bytes = &features[c0 * row_bytes..c1 * row_bytes];
             let mut ptrs = Vec::with_capacity(engine.tp_size);
             for t in &engine.ranks {
@@ -1197,10 +1202,15 @@ impl NativeProposer {
                 rs.iter_mut()
                     .zip(&engine.ranks)
                     .zip(&ptrs)
-                    .map(|((r, t), &ptr)| move || r.ingest_ctx(t, ptr, chunk_rows)),
+                    .map(|((r, t), &ptr)| {
+                        move || r.ingest_ctx_no_sync_filtered(t, ptr, chunk_rows, skip_sliding)
+                    }),
             )
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
+        }
+        for t in &engine.ranks {
+            t.stream.synchronize()?;
         }
         Ok(())
     }

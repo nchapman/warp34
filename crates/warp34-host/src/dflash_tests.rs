@@ -475,3 +475,175 @@ fn test_dflash2_rms_norm_bf16_cta4w_gpu() {
         }
     }
 }
+
+#[test]
+fn test_paged_attention_bf16_batched_packed_matches_single_and_respects_sliding_window_gpu() {
+    use crate::cache::{KvFormatPolicy, KvPool};
+
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+
+    let num_q_heads = 16usize;
+    let num_kv_heads = 4usize;
+    let head_dim = 256usize;
+    let block_tokens = 16usize;
+    let m = 8usize;
+    let ctx_lens = [2100usize, 2116usize];
+    let max_seq = 2128usize;
+    let pages_per_req = max_seq.div_ceil(block_tokens);
+
+    let mut kv = KvPool::new(
+        0,
+        ffi::WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX,
+        &[0],
+        num_kv_heads,
+        head_dim,
+        block_tokens,
+        2 * pages_per_req,
+        KvFormatPolicy::Bf16,
+    )
+    .unwrap();
+    let layout = kv.layers[0].layout;
+    let pages0: Vec<i32> = (0..pages_per_req)
+        .map(|_| kv.alloc_page().unwrap())
+        .collect();
+    let pages1: Vec<i32> = (0..pages_per_req)
+        .map(|_| kv.alloc_page().unwrap())
+        .collect();
+
+    // Populate K/V with deterministic non-zero BF16 data.
+    let total_kv_elems = (2 * pages_per_req) * num_kv_heads * block_tokens * head_dim;
+    let mut k_host = vec![0u16; total_kv_elems];
+    let mut v_host = vec![0u16; total_kv_elems];
+    for (idx, slot) in k_host.iter_mut().enumerate() {
+        *slot = f32_to_bf16_rn((((idx * 17 + 3) % 29) as f32 - 14.0) * 0.05);
+    }
+    for (idx, slot) in v_host.iter_mut().enumerate() {
+        *slot = f32_to_bf16_rn((((idx * 31 + 7) % 37) as f32 - 18.0) * 0.05);
+    }
+    kv.layers[0].k_buf.copy_from_host(&k_host, &stream).unwrap();
+    kv.layers[0].v_buf.copy_from_host(&v_host, &stream).unwrap();
+
+    let mut q_host = vec![0u16; 2 * m * num_q_heads * head_dim];
+    for (idx, slot) in q_host.iter_mut().enumerate() {
+        *slot = f32_to_bf16_rn((((idx * 13 + 5) % 23) as f32 - 11.0) * 0.05);
+    }
+    let q_dev = DeviceBuffer::alloc(0, q_host.len() * 2).unwrap();
+    q_dev.copy_from_host(&q_host, &stream).unwrap();
+
+    let scratch_bytes = 8 * 1024 * 1024;
+    let scratch = DeviceBuffer::alloc(0, scratch_bytes).unwrap();
+    let ex = stream.exec(scratch.addr(), scratch_bytes);
+
+    let run_attn = |sliding_window: i32, num_reqs: usize, req_idx: usize| -> Vec<u16> {
+        let q_start: Vec<i32> = (0..=num_reqs).map(|r| (r * m) as i32).collect();
+        let ctx_before: Vec<i32> = if num_reqs == 1 {
+            vec![ctx_lens[req_idx] as i32]
+        } else {
+            ctx_lens.iter().map(|&c| c as i32).collect()
+        };
+        let seq_after: Vec<i32> = ctx_before.iter().map(|&c| c + m as i32).collect();
+        let mut bt = Vec::with_capacity(num_reqs * pages_per_req);
+        if num_reqs == 1 {
+            bt.extend_from_slice(if req_idx == 0 { &pages0 } else { &pages1 });
+        } else {
+            bt.extend_from_slice(&pages0);
+            bt.extend_from_slice(&pages1);
+        }
+        let q_start_dev = DeviceBuffer::alloc(0, q_start.len() * 4).unwrap();
+        let ctx_dev = DeviceBuffer::alloc(0, ctx_before.len() * 4).unwrap();
+        let seq_dev = DeviceBuffer::alloc(0, seq_after.len() * 4).unwrap();
+        let bt_dev = DeviceBuffer::alloc(0, bt.len() * 4).unwrap();
+        q_start_dev.copy_from_host(&q_start, &stream).unwrap();
+        ctx_dev.copy_from_host(&ctx_before, &stream).unwrap();
+        seq_dev.copy_from_host(&seq_after, &stream).unwrap();
+        bt_dev.copy_from_host(&bt, &stream).unwrap();
+
+        let total_tokens = num_reqs * m;
+        let out_dev = DeviceBuffer::alloc(0, total_tokens * num_q_heads * head_dim * 2).unwrap();
+        let q_ptr = q_dev.addr()
+            + if num_reqs == 1 && req_idx == 1 {
+                (m * num_q_heads * head_dim * 2) as u64
+            } else {
+                0
+            };
+        let batch = ffi::Warp34AttentionBatch {
+            query_start_loc: q_start_dev.addr() as *const i32,
+            context_lens_before: ctx_dev.addr() as *const i32,
+            seq_lens_after: seq_dev.addr() as *const i32,
+            block_tables: bt_dev.addr() as *const i32,
+            write_slot_mapping: core::ptr::null(),
+            valid_token_mask: core::ptr::null(),
+            valid_req_mask: core::ptr::null(),
+            num_reqs: num_reqs as i32,
+            total_tokens: total_tokens as i32,
+            max_blocks_per_req: pages_per_req as i32,
+            max_q_len: m as i32,
+            max_seq_len: max_seq as i32,
+            sliding_window,
+            mask_mode: ffi::WARP34_ATTN_MASK_NONCAUSAL_WINDOW,
+            sm_scale: 1.0 / (head_dim as f32).sqrt(),
+            reserved: 0,
+        };
+        // SAFETY: all device buffers match the batch descriptor dimensions on `stream`.
+        let rc = unsafe {
+            ffi::warp34_paged_attention_bf16(
+                &ex,
+                &layout,
+                &batch,
+                q_ptr as *const c_void,
+                out_dev.addr() as *mut c_void,
+                num_q_heads as i32,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut out_host = vec![0u16; total_tokens * num_q_heads * head_dim];
+        out_dev.copy_to_host(&mut out_host, &stream).unwrap();
+        stream.synchronize().unwrap();
+        out_host
+    };
+
+    for &win in &[2048i32, 0i32] {
+        let single0 = run_attn(win, 1, 0);
+        let single1 = run_attn(win, 1, 1);
+        let batched = run_attn(win, 2, 0);
+        let req_elems = m * num_q_heads * head_dim;
+        for (req_i, expected) in [(&single0, 0usize), (&single1, 1usize)] {
+            let mut max_abs = 0.0f32;
+            for j in 0..req_elems {
+                let a = bf16_to_f32(req_i[j]);
+                let b = bf16_to_f32(batched[expected * req_elems + j]);
+                max_abs = max_abs.max((a - b).abs());
+            }
+            assert!(
+                max_abs < 1.5e-2,
+                "batched packed BF16 mismatch win={win} req={expected} max_abs={max_abs}"
+            );
+        }
+    }
+
+    // Mutate KV at logical position 0 of req 0 (outside the 2048-token window at ctx=2100):
+    // sliding_window=2048 must remain bit-identical, while sliding_window=0 (full_attention) must change.
+    let sliding_before = run_attn(2048, 2, 0);
+    let full_before = run_attn(0, 2, 0);
+    let page0 = pages0[0] as usize;
+    for h in 0..num_kv_heads {
+        let base = ((page0 * num_kv_heads + h) * block_tokens) * head_dim;
+        for d in 0..head_dim {
+            v_host[base + d] = f32_to_bf16_rn(4.0);
+            k_host[base + d] = f32_to_bf16_rn(4.0);
+        }
+    }
+    kv.layers[0].k_buf.copy_from_host(&k_host, &stream).unwrap();
+    kv.layers[0].v_buf.copy_from_host(&v_host, &stream).unwrap();
+    let sliding_after = run_attn(2048, 2, 0);
+    let full_after = run_attn(0, 2, 0);
+    assert_eq!(
+        sliding_before, sliding_after,
+        "sliding_window=2048 must ignore position 0 when ctx_len=2100"
+    );
+    assert_ne!(
+        full_before, full_after,
+        "sliding_window=0 (full_attention) must attend to position 0 when ctx_len=2100"
+    );
+}

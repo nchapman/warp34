@@ -1160,13 +1160,9 @@ impl Qwen3_5ModelRank {
             .unwrap_or(262_144)
             .clamp(DEFAULT_TARGET_KV_PAGES * 16, max_cap_tokens);
         let max_target_pages = ((max_model_context_tokens / 16) & !63).max(DEFAULT_TARGET_KV_PAGES);
-        let dflash_max_plan = if let Some(draft) = dflash_draft_dir {
-            let bound_pages = requested_kv_pages.unwrap_or(max_target_pages);
-            let tokens = bound_pages
-                .checked_mul(16)
-                .ok_or_else(|| loader_err("DFlash context capacity overflow"))?;
+        let dflash_budget = if let Some(draft) = dflash_draft_dir {
             Some(
-                crate::dflash::serving_reserve(draft, cfg, tp_size, tokens).map_err(|e| {
+                crate::dflash::DFlashReserveBudget::load(draft, cfg, tp_size).map_err(|e| {
                     loader_err_ctx(
                         "DFlash2 memory preflight",
                         format!("{}: {e}", draft.display()),
@@ -1176,8 +1172,7 @@ impl Qwen3_5ModelRank {
         } else {
             None
         };
-        let dflash_res_upper = dflash_max_plan.as_ref().map_or(0, |p| p.resident_bytes);
-        let dflash_slots_upper = dflash_max_plan.as_ref().map_or(0, |p| p.min_state_slots);
+        let dflash_slots_upper = dflash_budget.as_ref().map_or(0, |b| b.min_state_slots);
 
         let eval_candidate = |policy: KvFormatPolicy, pages: usize, auto_mode: bool| {
             let raw_est = if tp_size == 1
@@ -1187,6 +1182,10 @@ impl Qwen3_5ModelRank {
                 raw_est_extreme
             } else {
                 raw_est_default
+            };
+            let dflash_res = match &dflash_budget {
+                Some(budget) => budget.resident_bytes_for_pages(pages).ok()?,
+                None => 0,
             };
             evaluate_serving_kv_candidate_budget(
                 cfg,
@@ -1202,7 +1201,7 @@ impl Qwen3_5ModelRank {
                 native_mtp,
                 mtp_experts_w4,
                 archive_has_vision,
-                dflash_res_upper,
+                dflash_res,
                 dflash_slots_upper,
                 lora_reserve,
                 auto_mode,
@@ -1293,18 +1292,11 @@ impl Qwen3_5ModelRank {
                 )
             });
 
-        let (final_dflash_reserve, final_dflash_slots) = if let Some(draft) = dflash_draft_dir {
-            let tokens = fitted_pages
-                .checked_mul(16)
-                .ok_or_else(|| loader_err("DFlash context capacity overflow"))?;
-            let plan =
-                crate::dflash::serving_reserve(draft, cfg, tp_size, tokens).map_err(|e| {
-                    loader_err_ctx(
-                        "DFlash2 memory preflight",
-                        format!("{}: {e}", draft.display()),
-                    )
-                })?;
-            (plan.resident_bytes, plan.min_state_slots)
+        let (final_dflash_reserve, final_dflash_slots) = if let Some(budget) = &dflash_budget {
+            let res = budget
+                .resident_bytes_for_pages(fitted_pages)
+                .map_err(|e| loader_err_ctx("DFlash2 memory preflight", e.to_string()))?;
+            (res, budget.min_state_slots)
         } else {
             (0, 0)
         };
