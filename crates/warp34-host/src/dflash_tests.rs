@@ -519,7 +519,7 @@ fn test_paged_attention_bf16_batched_packed_matches_single_and_respects_sliding_
         *slot = f32_to_bf16_rn((((idx * 17 + 3) % 29) as f32 - 14.0) * 0.05);
     }
     for (idx, slot) in v_host.iter_mut().enumerate() {
-        *slot = f32_to_bf16_rn((((idx * 31 + 7) % 37) as f32 - 18.0) * 0.05);
+        *slot = f32_to_bf16_rn(0.5 + (((idx * 31 + 7) % 37) as f32 - 18.0) * 0.05);
     }
     kv.layers[0].k_buf.copy_from_host(&k_host, &stream).unwrap();
     kv.layers[0].v_buf.copy_from_host(&v_host, &stream).unwrap();
@@ -561,6 +561,9 @@ fn test_paged_attention_bf16_batched_packed_matches_single_and_respects_sliding_
 
         let total_tokens = num_reqs * m;
         let out_dev = DeviceBuffer::alloc(0, total_tokens * num_q_heads * head_dim * 2).unwrap();
+        // Pre-fill output with a distinct sentinel so skipped/unwritten requests fail loudly.
+        let sentinel = vec![f32_to_bf16_rn(-7.5); total_tokens * num_q_heads * head_dim];
+        out_dev.copy_from_host(&sentinel, &stream).unwrap();
         let q_ptr = q_dev.addr()
             + if num_reqs == 1 && req_idx == 1 {
                 (m * num_q_heads * head_dim * 2) as u64

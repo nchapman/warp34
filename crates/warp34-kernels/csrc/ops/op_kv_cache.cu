@@ -1588,13 +1588,15 @@ __global__ void paged_attention_gqa_splitk_reduce_bf16_kernel(
     __nv_bfloat16* __restrict__ attn_out,
     int num_q_heads,
     int split_k) {
-    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[0] == 0) return;
     const int tok = (int)blockIdx.x;
     const int q_h = (int)blockIdx.y;
     if (tok >= batch.total_tokens) return;
     const int q_lo = batch.query_start_loc[0];
-    const int q_hi = batch.query_start_loc[1];
+    const int q_hi = batch.query_start_loc[batch.num_reqs];
     if (tok < q_lo || tok >= q_hi) return;
+    if (batch.valid_req_mask != nullptr && batch.num_reqs == 1 && batch.valid_req_mask[0] == 0) {
+        return;
+    }
 
     __shared__ float2 s_st[16];
     const int tid = (int)threadIdx.x;
