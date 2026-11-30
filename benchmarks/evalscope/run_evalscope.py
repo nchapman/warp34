@@ -318,6 +318,70 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
     return out
 
 
+def audit_server_log(log_path: pathlib.Path) -> dict[str, Any]:
+    """Scan warp34-serve.log for HTTP 4xx/5xx, panics/errors, and context-window pressure."""
+    audit: dict[str, Any] = {
+        "turns": 0,
+        "max_prompt_tokens": 0,
+        "context_limit": None,
+        "thinking_budget_exhausted": 0,
+        "http_400": 0,
+        "http_4xx_other": 0,
+        "http_5xx": 0,
+        "server_errors": 0,
+        "samples": [],
+    }
+    if not log_path.exists():
+        return audit
+    samples: list[str] = audit["samples"]
+    with log_path.open("r", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            if '"inference.turn_end"' in line:
+                audit["turns"] += 1
+                try:
+                    ev = json.loads(line)
+                    pt = ev.get("prompt_tokens") or 0
+                    if pt > audit["max_prompt_tokens"]:
+                        audit["max_prompt_tokens"] = pt
+                    if audit["context_limit"] is None and ev.get("context_window"):
+                        audit["context_limit"] = ev["context_window"]
+                    if ev.get("thinking_budget_exhausted"):
+                        audit["thinking_budget_exhausted"] += 1
+                except Exception:
+                    pass
+                continue
+            if '"inference.http_error"' in line:
+                try:
+                    ev = json.loads(line)
+                    st = int(ev.get("http_status") or 0)
+                    if st == 400:
+                        audit["http_400"] += 1
+                    elif 400 <= st < 500:
+                        audit["http_4xx_other"] += 1
+                    elif st >= 500:
+                        audit["http_5xx"] += 1
+                except Exception:
+                    audit["server_errors"] += 1
+                if len(samples) < 5:
+                    samples.append(line[:200])
+                continue
+            lower = line.lower()
+            if (
+                "panicked at" in lower
+                or "cuda error" in lower
+                or '"level":"error"' in lower
+                or "[warp34] proposer" in lower and "failed" in lower
+                or "fatal:" in lower
+            ):
+                audit["server_errors"] += 1
+                if len(samples) < 5:
+                    samples.append(line[:200])
+    return audit
+
+
 def format_markdown_summary(summary: dict[str, Any]) -> str:
     lines = [
         f"# EvalScope Summary — `{summary['label']}`",
@@ -373,6 +437,23 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
             f"| **Macro Average** | **{mean_pct:.2f}%** | {summary['total_output_tokens']:,} | "
             f"{summary['total_wall_seconds']:.1f} | {summary['overall_local_gen_tok_per_s']:.1f} | {ov_mtp_str} | {ov_cloud} | {ov_spend} |"
         )
+    audit = summary.get("server_log_audit")
+    if audit:
+        ctx_str = f"{audit['max_prompt_tokens']:,}/{audit['context_limit']:,}" if audit.get("context_limit") else f"{audit['max_prompt_tokens']:,}"
+        flag = (
+            " **ALERT**"
+            if (audit.get("http_400", 0) or audit.get("http_5xx", 0) or audit.get("server_errors", 0))
+            else " ok"
+        )
+        lines.append(
+            f"- **Server Log Audit (`{flag.strip()}`):** "
+            f"turns={audit['turns']:,}, max_prompt={ctx_str}, "
+            f"http_400={audit['http_400']}, http_5xx={audit['http_5xx']}, "
+            f"server_errors={audit['server_errors']}, "
+            f"thinking_budget_exhausted={audit['thinking_budget_exhausted']}"
+        )
+        for sample in audit.get("samples") or []:
+            lines.append(f"  - `{sample}`")
     lines.append("")
     return "\n".join(lines)
 
@@ -656,6 +737,23 @@ def main() -> int:
             ]
             total_out_toks = sum(c_outs) if c_outs else overall["local_generation_tokens"]
 
+            server_log_audit = audit_server_log(server_log_path)
+            if (
+                server_log_audit["http_400"]
+                or server_log_audit["http_5xx"]
+                or server_log_audit["server_errors"]
+            ):
+                print(
+                    f"[{label}] !!! SERVER LOG AUDIT ALERT: "
+                    f"http_400={server_log_audit['http_400']}, "
+                    f"http_5xx={server_log_audit['http_5xx']}, "
+                    f"server_errors={server_log_audit['server_errors']} "
+                    f"(max_prompt={server_log_audit['max_prompt_tokens']:,}, "
+                    f"context_limit={server_log_audit['context_limit']})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
             summary = {
                 "label": label,
                 "model": args.model,
@@ -676,6 +774,7 @@ def main() -> int:
                 "total_output_tokens": total_out_toks,
                 "overall_local_gen_tok_per_s": overall["effective_local_gen_tok_per_s"],
                 "overall_telemetry": overall,
+                "server_log_audit": server_log_audit,
                 "tasks": task_results,
             }
             (work_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
