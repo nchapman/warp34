@@ -459,22 +459,23 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
 
 
 def run_compare(dirs: list[str]) -> int:
-    rows = []
+    rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
     all_datasets: list[str] = []
     for d in dirs:
         p = pathlib.Path(d)
         sj = p / "summary.json" if p.is_dir() else p
         data = json.loads(sj.read_text())
-        rows.append(data)
+        audit = data.get("server_log_audit") or audit_server_log(sj.parent / "warp34-serve.log")
+        rows.append((data, audit))
         for t in data["tasks"]:
             if t["dataset"] not in all_datasets:
                 all_datasets.append(t["dataset"])
 
-    hdr = "| Candidate | " + " | ".join(f"`{ds}`" for ds in all_datasets) + " | Macro Avg | Total Wall (s) | Eff. tok/s | Cloud Spend |"
-    sep = "| :--- | " + " | ".join("---:" for _ in all_datasets) + " | ---: | ---: | ---: | ---: |"
+    hdr = "| Candidate | " + " | ".join(f"`{ds}`" for ds in all_datasets) + " | Macro Avg | Total Wall (s) | Eff. tok/s | Log Errors | Cloud Spend |"
+    sep = "| :--- | " + " | ".join("---:" for _ in all_datasets) + " | ---: | ---: | ---: | ---: | ---: |"
     print(hdr)
     print(sep)
-    for data in rows:
+    for data, audit in rows:
         by_ds = {t["dataset"]: t for t in data["tasks"]}
         cells = []
         vals = []
@@ -494,10 +495,14 @@ def run_compare(dirs: list[str]) -> int:
                 total_spend += t["telemetry"]["arc_router"]["spend_usd"]
         avg_s = f"**{sum(vals) / len(vals):.2f}%**" if vals else "—"
         spend_s = f"${total_spend:.4f}" if has_router else "—"
+        n400 = audit.get("http_400", 0)
+        n5xx = audit.get("http_5xx", 0)
+        nerr = audit.get("server_errors", 0)
+        err_s = f"**ALERT(400={n400},5xx={n5xx},err={nerr})**" if (n400 or n5xx or nerr) else "0"
         print(
             f"| `{data['label']}` | "
             + " | ".join(cells)
-            + f" | {avg_s} | {data['total_wall_seconds']:.1f}s | {data['overall_local_gen_tok_per_s']:.1f} | {spend_s} |"
+            + f" | {avg_s} | {data['total_wall_seconds']:.1f}s | {data['overall_local_gen_tok_per_s']:.1f} | {err_s} | {spend_s} |"
         )
     return 0
 
@@ -663,9 +668,19 @@ def main() -> int:
                     if spec["limit"] is not None:
                         cfg_kwargs["limit"] = spec["limit"]
 
+                    audit_before = audit_server_log(server_log_path)
                     report_obj = run_task(TaskConfig(**cfg_kwargs))
                     wall_s = time.time() - t0
                     m_after = fetch_json(f"{base_url}/api/metrics")
+                    audit_after = audit_server_log(server_log_path)
+                    log_delta = {
+                        "http_400": audit_after["http_400"] - audit_before["http_400"],
+                        "http_4xx_other": audit_after["http_4xx_other"] - audit_before["http_4xx_other"],
+                        "http_5xx": audit_after["http_5xx"] - audit_before["http_5xx"],
+                        "server_errors": audit_after["server_errors"] - audit_before["server_errors"],
+                        "max_prompt_tokens": audit_after["max_prompt_tokens"],
+                        "context_limit": audit_after["context_limit"],
+                    }
 
                     extracted = extract_evalscope_score(report_obj, ds_work_dir, ds, min_mtime=t0)
                     telem = metrics_delta(m_before, m_after, wall_s)
@@ -675,11 +690,18 @@ def main() -> int:
                         if isinstance(sc, (int, float))
                         else str(sc)
                     )
+                    err_note = ""
+                    if log_delta["http_400"] or log_delta["http_5xx"] or log_delta["server_errors"]:
+                        err_note = (
+                            f", ALERT(http_400={log_delta['http_400']},"
+                            f"http_5xx={log_delta['http_5xx']},"
+                            f"server_errors={log_delta['server_errors']})"
+                        )
                     print(
                         f"[{label}] <<< `{ds}` done in {wall_s:.1f}s: score={sc_disp}, "
                         f"local_gen_toks={telem['local_generation_tokens']:,}, "
                         f"eff_tok_s={telem['effective_local_gen_tok_per_s']:.1f}, "
-                        f"mtp_accept={telem['mtp_accept_rate']}",
+                        f"mtp_accept={telem['mtp_accept_rate']}{err_note}",
                         flush=True,
                     )
                     task_results.append(
@@ -693,6 +715,7 @@ def main() -> int:
                             "execution_summary": extracted.get("execution_summary"),
                             "report_file": extracted.get("report_file"),
                             "telemetry": telem,
+                            "server_log_delta": log_delta,
                         }
                     )
                 except Exception as exc:
