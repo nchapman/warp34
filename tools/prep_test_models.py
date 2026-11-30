@@ -27,8 +27,7 @@ class ModelSpec:
 
 CORE_TEST_MODELS: tuple[ModelSpec, ...] = (
     # Core 4B target checkpoint pinned to the unquantized snapshot (`851bf6e8...`)
-    # required by `dflash_proposer::actual_sglang_full_model_hidden_parity` as well as
-    # `mtp_proposer`, `tq4_vision_and_moe`, `axum_serving`, `decode_graphs`, etc.
+    # required by `mtp_proposer`, `tq4_vision_and_moe`, `axum_serving`, `decode_graphs`, etc.
     ModelSpec(
         repo_id="Qwen/Qwen3.5-4B",
         revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",

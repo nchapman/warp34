@@ -319,7 +319,7 @@ def build_tier_stages(
                     str(run_dir / "bench-gate"),
                 ),
                 "single",
-                description="4B throughput & parity regression gate (Plain, MTP-3, DFlash2)",
+                description="Quick throughput & parity regression gate (4B Plain/MTP-3 + SenseNova-Loop-9B DFlash2)",
             ),
             Stage(
                 "oracle-greedy",
@@ -345,7 +345,7 @@ def build_tier_stages(
                 (build_oracle_dump_shell_cmd(),),
                 "multi",
                 shell=True,
-                description="TP=1 vs TP=2 tensor parity (4B Plain/Vision/MTP/DFlash2 + 35B MoE)",
+                description="TP=1 vs TP=2 tensor parity (4B Plain/Vision/MTP + SenseNova-Loop-9B DFlash2 + 35B MoE)",
             ),
             Stage(
                 "bench-gate-full",
@@ -360,7 +360,7 @@ def build_tier_stages(
                     str(run_dir / "bench-gate-full"),
                 ),
                 "multi",
-                description="Full-fleet throughput & parity regression gate (4B, 9B+LoRA, 27B, 35B MoE, Flash-Next)",
+                description="Full-fleet throughput & parity regression gate (4B, 9B+LoRA, SenseNova-Loop-9B, 27B, 35B MoE, Flash-Next)",
             ),
             Stage(
                 "needle-gates",

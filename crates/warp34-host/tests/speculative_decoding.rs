@@ -680,6 +680,11 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
             "dflash_and_tp2_proposer_cuda_graphs_match_eager",
         )
         .is_none()
+        || common::require_or_skip_cached_model(
+            "Qwen/Qwen3.5-4B",
+            "dflash_and_tp2_proposer_cuda_graphs_match_eager",
+        )
+        .is_none()
     {
         return;
     }
@@ -723,8 +728,11 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
     let mut eager_mtp2 =
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 2, KvFormatPolicy::Tq4, Some(16), false).unwrap();
     eager_mtp2.enable_speculative(&mtp_spec).unwrap();
+    let mtp_prompt = eager_mtp2
+        .encode("Write a compact Rust function computing Fibonacci numbers iteratively.")
+        .unwrap();
     let expected_mtp2 = eager_mtp2
-        .generate_with_radix_cache(&prompt, 20, 64, false)
+        .generate_with_radix_cache(&mtp_prompt, 20, 64, false)
         .unwrap()
         .generated_token_ids;
     drop(eager_mtp2);
@@ -733,7 +741,7 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 2, KvFormatPolicy::Tq4, Some(16), true).unwrap();
     graphed_mtp2.enable_speculative(&mtp_spec).unwrap();
     let got_mtp2 = graphed_mtp2
-        .generate_with_radix_cache(&prompt, 20, 64, false)
+        .generate_with_radix_cache(&mtp_prompt, 20, 64, false)
         .unwrap()
         .generated_token_ids;
     assert_eq!(

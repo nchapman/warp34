@@ -7,7 +7,7 @@ Run ONLY with physical GPU1 isolated by Docker, e.g.:
    --entrypoint python lmsysorg/sglang:v0.5.19 \
    /work/tools/oracle/sglang_dflash_model_dump.py --inputs /work/.pi/dflash-model-inputs \
    --model /hf/hub/models--nchapman--SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ/snapshots/<rev> \
-   --out /work/tools/oracle/goldens/sglang_dflash_model_4b.safetensors
+   --out /work/tools/oracle/goldens/sglang_dflash_model_sensenova_9b.safetensors
 
 Not an end-to-end serving oracle: no scheduler, target model, target head, or
 selector walk. Genuine donor forward/load_weights/context projection, norms,

@@ -184,7 +184,7 @@ run = """
 """
 
 [tasks."bench-all"]
-description = "Run multi-stage warp34 bench (decode + radix + 2-turn multi-client scheduler + vision) across 4B, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next (plain, MTP-3, DFlash2)"
+description = "Run multi-stage warp34 bench (decode + radix + 2-turn multi-client scheduler + vision) across 4B, SenseNova-Loop-9B, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next (plain, MTP-3, DFlash2)"
 depends = ["build"]
 run = """
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --stage all --kv-format tq4 --prompt-len 128 --gen-len 128 --batch-size 8
@@ -213,7 +213,7 @@ python3 tools/check_long_context_scaling.py --preset qwen38-27b --topologies tp2
 """
 
 [tasks."bench-gate"]
-description = "Run 4B benchmark regression gate (Plain vs MTP-3, synthetic vs realistic prompts) and render Markdown comparison table"
+description = "Run quick benchmark regression gate (4B Plain/MTP-3 + SenseNova-Loop-9B DFlash2) and render Markdown comparison table"
 depends = ["build"]
 run = "python3 tools/check_bench_regressions.py --live --suite quick --strict"
 
