@@ -777,11 +777,7 @@ fn weight_arena_bytes(
     sum(&bytes)
 }
 
-fn dflash_ring_params(
-    cfg: &DFlash2Config,
-    tp: usize,
-    target_tiered_moe: bool,
-) -> (usize, usize) {
+fn dflash_ring_params(cfg: &DFlash2Config, tp: usize, target_tiered_moe: bool) -> (usize, usize) {
     if cfg.model.hidden_size == 5120 && tp > 1 {
         (
             MAX_DFLASH_BATCH_SLOTS,
