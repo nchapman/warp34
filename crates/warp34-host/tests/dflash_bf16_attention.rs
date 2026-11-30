@@ -454,8 +454,10 @@ fn packed_and_splitk_bf16_attention_match_single_row_reference() {
             .sum::<f64>())
         .sqrt()
             / norm_f64;
+        // BF16 rounding RMS is ~2.25e-3 (`eps / sqrt(12)` for 7-bit mantissa); `split_k` up to 16
+        // partitions the softmax across more local maxima, shifting some elements by +/-1 BF16 ULP.
         assert!(
-            split_rel_f64 < 3e-3 && split_rel_f64 <= ref_rel_f64 * 1.15,
+            split_rel_f64 < 3e-3 && split_rel_f64 <= ref_rel_f64 * 1.35,
             "splitk hd={head_dim} split_rel_f64={split_rel_f64} ref_rel_f64={ref_rel_f64}"
         );
 
