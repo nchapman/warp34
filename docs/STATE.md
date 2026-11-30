@@ -99,6 +99,7 @@ Current verification status, architectural capabilities, and benchmark records f
     - `Ornith-1.5-35B` (`DP=2`, `MTP-3`, `262K`): `LCB` `68.0%`, `BFCL` `41.0%`, `GPQA` `88.0%`, `SWE` **`78.0%`** (`39/50`, `386.7 tok/s` avg, `max_prompt=261,637`, `0` 400s) → **`68.75%`** macro (`DEFAULT_LOCAL_SLOT`, `-0.15`).
     - `Ternary-Bonsai-2.5-27B` (`DP=2`, `MTP-3`, `262K`): `LCB` `70.0%`, `BFCL` `48.0%`, `GPQA` `84.0%`, `SWE` **`80.0%`** (`40/50`, `191.6 tok/s` avg, `0` 400s) → **`70.50%`** macro (`DEFAULT_LOCAL_SLOT`, `-0.05`).
     - `Qwen3.8-27B` (`TP=2`, `DFlash2`): `LCB` **`76.0%`**, `BFCL` `46.0%`, `GPQA` **`94.0%`**, `SWE` `72.0%` (`36/50`, `148.1 tok/s`, `40.2%` accept, `0` 400s) → **`72.00%`** macro (`DEFAULT_LOCAL_SLOT`, `0.0`).
+    - *Calibration notes:* `Qwen3.5-9B`, `SenseNova-Loop-9B`, and `Qwen3.8-27B` were run at `--max-model-len 131072` (`2`, `3`, and `0` `HTTP 400` context overflows respectively; `<= 1–2%` macro impact, within the `~±2%` `N=50`/`100` binomial sampling noise and `0.05`-logit rounding grid); `Ornith-1.5-9B` had `5` genuine native-`262K` overflows on SWE-bench; all 4 full-suite `262K` runs had `0` `HTTP 400`s and `0` server errors.
 
 ### 2.4 Multi-Client Intact `Open-SWE-Traces` Serving & 1-Hour Soak (`open_swe_intact_16k.json`)
 
