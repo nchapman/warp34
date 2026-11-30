@@ -76,14 +76,17 @@ fn has_ascii_token(haystack: &str, needle: &str) -> bool {
 }
 
 /// Maps a served local `warp34` model ID/path onto its empirically calibrated ARC-1.0 anchor
-/// slot and logit bias:
+/// slot and logit bias (all calibrated on the 4-task `--preset router` coding/agentic suite:
+/// `live_code_bench` N=50, `bfcl_v4` N=100, `gpqa_diamond` N=50, `swe_bench_verified_mini_agentic`
+/// N=50 at native `262K` context, `--reasoning-effort medium`, `omit_max_tokens=True`; anchors:
+/// `[54] qwen3.5-9b` = `51.50%`, `[55] qwen3.8-27b` = `72.00%`):
 /// - `Flash-Next` (`flash-next` / `flash_next`): `[53]` `qwen3.8-flash-next`, `bias = 0.0`
-/// - `SenseNova-Loop-9B`: `[54]` `qwen3.5-9b`, `bias = +0.50` (`63.5%` vs `51.5%` 4-task router
-///   macro avg: `86.0%` SWE-bench N=50, `72.0%` LiveCodeBench, `32.0%` BFCL-v4, `64.0%` GPQA)
-/// - `Ornith-1.5-35B`: `[54]` `qwen3.5-9b`, `bias = +0.45` (`82.5%` vs `75.0%` screen)
-/// - `Apex-35B` (`apex-35b` / `apex_35b`): `[54]` `qwen3.5-9b`, `bias = +0.20` (`78.5%` vs `75.0%` screen)
-/// - `Ornith-1.5-9B`: `[54]` `qwen3.5-9b`, `bias = +0.20` (`78.7%` vs `75.0%` screen)
-/// - `Ternary-Bonsai-2.5-27B`: `[55]` `qwen3.8-27b`, `bias = +0.40` (`93.5%` vs `90.7%` screen)
+/// - `SenseNova-Loop-9B`: `[54]` `qwen3.5-9b`, `bias = +0.50` (`63.50%` macro avg: `86.0%` SWE, `72.0%` LCB, `32.0%` BFCL, `64.0%` GPQA)
+/// - `Qwen3.6-35B-A3B`: `[54]` `qwen3.5-9b`, `bias = +0.45` (`62.00%` macro avg: `54.0%` SWE, `62.0%` LCB, `44.0%` BFCL, `88.0%` GPQA)
+/// - `Ornith-1.5-9B`: `[54]` `qwen3.5-9b`, `bias = +0.35` (`60.25%` macro avg: `68.0%` SWE, `56.0%` LCB, `35.0%` BFCL, `82.0%` GPQA)
+/// - `Apex-35B` (`apex-35b` / `apex_35b`): `[55]` `qwen3.8-27b`, `bias = -0.30` (`66.00%` macro avg: `80.0%` SWE, `52.0%` LCB, `54.0%` BFCL, `78.0%` GPQA)
+/// - `Ornith-1.5-35B`: `[55]` `qwen3.8-27b`, `bias = -0.15` (`68.75%` macro avg: `78.0%` SWE, `68.0%` LCB, `41.0%` BFCL, `88.0%` GPQA)
+/// - `Ternary-Bonsai-2.5-27B`: `[55]` `qwen3.8-27b`, `bias = -0.05` (`70.50%` macro avg: `80.0%` SWE, `70.0%` LCB, `48.0%` BFCL, `84.0%` GPQA)
 /// - Small `<= 14B` models (`0.5b`..`14b`): `[54]` `qwen3.5-9b`, `bias = 0.0`
 /// - Default (including `27B` and arbitrary/third-party local models): `[55]` `qwen3.8-27b`, `bias = 0.0`
 pub fn infer_local_profile(model_name: &str, catalog: &ArcRuntimeCatalog) -> LocalProfile {
@@ -100,15 +103,18 @@ pub fn infer_local_profile(model_name: &str, catalog: &ArcRuntimeCatalog) -> Loc
         (LOCAL_FLASH_NEXT_SLOT, 0.0)
     } else if lower.contains("sensenova") && lower.contains("loop") {
         (LOCAL_9B_SLOT, 0.50)
-    } else if lower.contains("ornith") && has_ascii_token(&lower, "35b") {
-        (LOCAL_9B_SLOT, 0.45)
-    } else if (lower.contains("ornith") && has_ascii_token(&lower, "9b"))
-        || lower.contains("apex-35b")
-        || lower.contains("apex_35b")
+    } else if (lower.contains("qwen3.6") || lower.contains("qwen3_6"))
+        && has_ascii_token(&lower, "35b")
     {
-        (LOCAL_9B_SLOT, 0.20)
+        (LOCAL_9B_SLOT, 0.45)
+    } else if lower.contains("ornith") && has_ascii_token(&lower, "9b") {
+        (LOCAL_9B_SLOT, 0.35)
+    } else if lower.contains("apex-35b") || lower.contains("apex_35b") {
+        (DEFAULT_LOCAL_SLOT, -0.30)
+    } else if lower.contains("ornith") && has_ascii_token(&lower, "35b") {
+        (DEFAULT_LOCAL_SLOT, -0.15)
     } else if lower.contains("bonsai") && has_ascii_token(&lower, "27b") {
-        (DEFAULT_LOCAL_SLOT, 0.40)
+        (DEFAULT_LOCAL_SLOT, -0.05)
     } else if is_small {
         (LOCAL_9B_SLOT, 0.0)
     } else {
@@ -898,29 +904,36 @@ mod tests {
         assert_eq!(
             infer_local_profile("nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ", &catalog),
             LocalProfile {
-                slot: LOCAL_9B_SLOT,
-                logit_bias: 0.45,
+                slot: DEFAULT_LOCAL_SLOT,
+                logit_bias: -0.15,
             }
         );
         assert_eq!(
             infer_local_profile("nchapman/Ornith-1.5-9B-W4A16-HGPTQ", &catalog),
             LocalProfile {
                 slot: LOCAL_9B_SLOT,
-                logit_bias: 0.20,
+                logit_bias: 0.35,
+            }
+        );
+        assert_eq!(
+            infer_local_profile("nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ", &catalog),
+            LocalProfile {
+                slot: LOCAL_9B_SLOT,
+                logit_bias: 0.45,
             }
         );
         assert_eq!(
             infer_local_profile("nchapman/Apex-35B-V1.0-W4A16-HGPTQ", &catalog),
             LocalProfile {
-                slot: LOCAL_9B_SLOT,
-                logit_bias: 0.20,
+                slot: DEFAULT_LOCAL_SLOT,
+                logit_bias: -0.30,
             }
         );
         assert_eq!(
             infer_local_profile("nchapman/Ternary-Bonsai-2.5-27B-warp34", &catalog),
             LocalProfile {
                 slot: DEFAULT_LOCAL_SLOT,
-                logit_bias: 0.40,
+                logit_bias: -0.05,
             }
         );
         assert_eq!(
