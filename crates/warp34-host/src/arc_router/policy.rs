@@ -101,7 +101,8 @@ pub fn infer_local_profile(model_name: &str, catalog: &ArcRuntimeCatalog) -> Loc
     .any(|sz| has_ascii_token(&lower, sz));
     let (raw_slot, logit_bias) = if lower.contains("flash-next") || lower.contains("flash_next") {
         (LOCAL_FLASH_NEXT_SLOT, 0.0)
-    } else if lower.contains("sensenova") && lower.contains("loop") {
+    } else if lower.contains("sensenova") && lower.contains("loop") && has_ascii_token(&lower, "9b")
+    {
         (LOCAL_9B_SLOT, 0.50)
     } else if (lower.contains("qwen3.6") || lower.contains("qwen3_6"))
         && has_ascii_token(&lower, "35b")

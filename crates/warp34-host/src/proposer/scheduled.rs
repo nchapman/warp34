@@ -622,12 +622,14 @@ impl NativeProposer {
         for slot in &mut self.mtp_batch_slots {
             slot.resident_tokens.clear();
             slot.resident_valid_from = 0;
+            slot.resident_sliding_valid_from = 0;
             slot.processed = 0;
             slot.current = None;
             slot.last_used_tick = 0;
         }
         self.resident_tokens.clear();
         self.resident_valid_from = 0;
+        self.resident_sliding_valid_from = 0;
         self.processed = 0;
         self.current = None;
         self.mtp_batch_active_slot = 0;
@@ -671,6 +673,7 @@ impl NativeProposer {
             if idx != 0 {
                 slot.resident_tokens.clear();
                 slot.resident_valid_from = 0;
+                slot.resident_sliding_valid_from = 0;
                 slot.processed = 0;
                 slot.current = None;
                 slot.last_used_tick = 0;
@@ -739,6 +742,10 @@ impl NativeProposer {
             &mut self.resident_valid_from,
             &mut self.mtp_batch_slots[prev].resident_valid_from,
         );
+        std::mem::swap(
+            &mut self.resident_sliding_valid_from,
+            &mut self.mtp_batch_slots[prev].resident_sliding_valid_from,
+        );
         std::mem::swap(&mut self.current, &mut self.mtp_batch_slots[prev].current);
         self.mtp_batch_slots[prev].processed = self.processed;
         self.mtp_batch_slots[prev].last_used_tick = self.active_slot_last_used_tick;
@@ -754,6 +761,10 @@ impl NativeProposer {
         std::mem::swap(
             &mut self.resident_valid_from,
             &mut self.mtp_batch_slots[slot].resident_valid_from,
+        );
+        std::mem::swap(
+            &mut self.resident_sliding_valid_from,
+            &mut self.mtp_batch_slots[slot].resident_sliding_valid_from,
         );
         std::mem::swap(&mut self.current, &mut self.mtp_batch_slots[slot].current);
         self.processed = self.mtp_batch_slots[slot].processed;
@@ -858,6 +869,7 @@ impl NativeProposer {
         }
         self.resident_tokens.clear();
         self.resident_valid_from = 0;
+        self.resident_sliding_valid_from = 0;
         self.processed = 0;
         self.current = None;
         Ok(())
@@ -883,6 +895,10 @@ impl NativeProposer {
                 &mut self.resident_valid_from,
                 &mut self.mtp_batch_slots[src].resident_valid_from,
             );
+            std::mem::swap(
+                &mut self.resident_sliding_valid_from,
+                &mut self.mtp_batch_slots[src].resident_sliding_valid_from,
+            );
             std::mem::swap(&mut self.current, &mut self.mtp_batch_slots[src].current);
             self.processed = self.mtp_batch_slots[src].processed;
             self.active_slot_last_used_tick = self.mtp_batch_slots[src].last_used_tick;
@@ -893,6 +909,7 @@ impl NativeProposer {
             );
             self.mtp_batch_slots[src].resident_tokens.clear();
             self.mtp_batch_slots[src].resident_valid_from = 0;
+            self.mtp_batch_slots[src].resident_sliding_valid_from = 0;
             self.mtp_batch_slots[src].processed = 0;
             self.mtp_batch_slots[src].current = None;
             self.mtp_batch_slots[src].last_used_tick = 0;
@@ -909,6 +926,10 @@ impl NativeProposer {
                 &mut self.resident_valid_from,
                 &mut self.mtp_batch_slots[dst].resident_valid_from,
             );
+            std::mem::swap(
+                &mut self.resident_sliding_valid_from,
+                &mut self.mtp_batch_slots[dst].resident_sliding_valid_from,
+            );
             std::mem::swap(&mut self.current, &mut self.mtp_batch_slots[dst].current);
             self.mtp_batch_slots[dst].processed = self.processed;
             self.mtp_batch_slots[dst].last_used_tick = self.active_slot_last_used_tick;
@@ -919,6 +940,7 @@ impl NativeProposer {
             );
             self.resident_tokens.clear();
             self.resident_valid_from = 0;
+            self.resident_sliding_valid_from = 0;
             self.processed = 0;
             self.current = None;
             self.active_slot_last_used_tick = 0;
@@ -929,6 +951,7 @@ impl NativeProposer {
             self.mtp_batch_slots.swap(src, dst);
             self.mtp_batch_slots[src].resident_tokens.clear();
             self.mtp_batch_slots[src].resident_valid_from = 0;
+            self.mtp_batch_slots[src].resident_sliding_valid_from = 0;
             self.mtp_batch_slots[src].processed = 0;
             self.mtp_batch_slots[src].current = None;
             self.mtp_batch_slots[src].last_used_tick = 0;
@@ -943,6 +966,7 @@ impl NativeProposer {
             self.commit_current_memo();
             self.resident_tokens.clear();
             self.resident_valid_from = 0;
+            self.resident_sliding_valid_from = 0;
             self.processed = 0;
             self.active_slot_last_used_tick = 0;
         } else if let Some(s) = self.mtp_batch_slots.get_mut(slot) {
@@ -951,6 +975,7 @@ impl NativeProposer {
             }
             s.resident_tokens.clear();
             s.resident_valid_from = 0;
+            s.resident_sliding_valid_from = 0;
             s.processed = 0;
             s.last_used_tick = 0;
         }
@@ -1047,6 +1072,9 @@ impl NativeProposer {
         let old_active: Vec<usize> = (0..cur_slots.min(active.len()))
             .filter(|&s| active[s].is_some())
             .collect();
+        if old_active.len() > target_slots {
+            return None;
+        }
         let mut srcs = vec![None; target_slots];
         for (new_s, &old_s) in old_active.iter().enumerate() {
             srcs[new_s] = Some(old_s);
@@ -1065,10 +1093,16 @@ impl NativeProposer {
                 self.move_host_batch_slot_metadata(active, old_s, new_s);
             } else {
                 self.clear_host_batch_slot_metadata(new_s);
+                if new_s < active.len() {
+                    active[new_s] = None;
+                }
             }
         }
         for s in srcs.len()..cur_slots.min(self.mtp_batch_slots.len()) {
             self.clear_host_batch_slot_metadata(s);
+            if s < active.len() {
+                active[s] = None;
+            }
         }
     }
 
@@ -1218,19 +1252,25 @@ impl NativeProposer {
             }
         }
         for &w_prompt in waiting_prompts.iter().take(open_for_waiting) {
-            let best = (0..target_slots)
-                .filter(|&s| !sim_occupied[s])
-                .max_by_key(|&s| {
-                    let (res, tick) = if slot_sources.is_some() {
-                        (&[][..], 0u64)
-                    } else {
-                        (
-                            self.batch_slot_resident_tokens(s),
-                            self.batch_slot_last_used_tick(s),
-                        )
-                    };
-                    rank_batch_slot_candidate(res, w_prompt, tick)
-                });
+            let best = if !self.is_mtp_batch_mode() {
+                // When entering batch mode from plain/single-slot serving, `set_mtp_batch_mode(true)`
+                // resets all slots and callers assign waiting sequences sequentially to `0..N`.
+                (0..target_slots).find(|&s| !sim_occupied[s])
+            } else {
+                (0..target_slots)
+                    .filter(|&s| !sim_occupied[s])
+                    .max_by_key(|&s| {
+                        let (res, tick) = if slot_sources.is_some() {
+                            (&[][..], 0u64)
+                        } else {
+                            (
+                                self.batch_slot_resident_tokens(s),
+                                self.batch_slot_last_used_tick(s),
+                            )
+                        };
+                        rank_batch_slot_candidate(res, w_prompt, tick)
+                    })
+            };
             if let Some(s) = best {
                 sim_occupied[s] = true;
                 hard_pages[s] = hard_pages[s].max(

@@ -373,7 +373,7 @@ def audit_server_log(log_path: pathlib.Path) -> dict[str, Any]:
                 "panicked at" in lower
                 or "cuda error" in lower
                 or '"level":"error"' in lower
-                or "[warp34] proposer" in lower and "failed" in lower
+                or ("[warp34] proposer" in lower and "failed" in lower)
                 or "fatal:" in lower
             ):
                 audit["server_errors"] += 1
@@ -442,7 +442,12 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
         ctx_str = f"{audit['max_prompt_tokens']:,}/{audit['context_limit']:,}" if audit.get("context_limit") else f"{audit['max_prompt_tokens']:,}"
         flag = (
             " **ALERT**"
-            if (audit.get("http_400", 0) or audit.get("http_5xx", 0) or audit.get("server_errors", 0))
+            if (
+                audit.get("http_400", 0)
+                or audit.get("http_4xx_other", 0)
+                or audit.get("http_5xx", 0)
+                or audit.get("server_errors", 0)
+            )
             else " ok"
         )
         lines.append(
@@ -496,9 +501,14 @@ def run_compare(dirs: list[str]) -> int:
         avg_s = f"**{sum(vals) / len(vals):.2f}%**" if vals else "—"
         spend_s = f"${total_spend:.4f}" if has_router else "—"
         n400 = audit.get("http_400", 0)
+        n4xx = audit.get("http_4xx_other", 0)
         n5xx = audit.get("http_5xx", 0)
         nerr = audit.get("server_errors", 0)
-        err_s = f"**ALERT(400={n400},5xx={n5xx},err={nerr})**" if (n400 or n5xx or nerr) else "0"
+        err_s = (
+            f"**ALERT(400={n400},4xx={n4xx},5xx={n5xx},err={nerr})**"
+            if (n400 or n4xx or n5xx or nerr)
+            else "0"
+        )
         print(
             f"| `{data['label']}` | "
             + " | ".join(cells)

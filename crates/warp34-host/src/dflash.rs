@@ -3228,6 +3228,8 @@ impl DFlash2Rank {
         let topk_elems = total_k * self.cfg.top_k;
         let num_splits = (256 / self.cfg.top_k).clamp(1, 16);
         let logits_bytes = (total_k * t.local_vocab_size * 2).max(4 * 1024 * 1024);
+        let split_k_bytes = total_m * (q / d) * 8 * (d * 4 + 8);
+        let attn_split_ws_bytes = logits_bytes.max(split_k_bytes);
         let est_bytes = total_m * h * 2 * 5
             + total_m * 2 * self.cfg.taps * (h / self.cfg.group) * 2
             + total_m * (q + 2 * kv) * 2
@@ -3236,7 +3238,7 @@ impl DFlash2Rank {
             + total_m * i * 2
             + total_m * h.max(q).max(i) * 2
             + total_k * h * 2 * 2
-            + logits_bytes
+            + attn_split_ws_bytes
             + topk_elems * num_splits * 8
             + 64 * 1024;
         est_bytes <= DFLASH2_FORWARD_GRAPH_ARENA_BYTES

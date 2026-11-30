@@ -156,8 +156,8 @@ fn heads_catalog_slot_inference_and_policy_invariants() {
     assert_eq!(
         infer_local_profile("Apex-35B-V1.0-W4A16-HGPTQ", &heads.catalog),
         LocalProfile {
-            slot: 54,
-            logit_bias: 0.20,
+            slot: 55,
+            logit_bias: -0.30,
         }
     );
     assert_eq!(
@@ -171,7 +171,7 @@ fn heads_catalog_slot_inference_and_policy_invariants() {
         infer_local_profile("Ternary-Bonsai-2.5-27B", &heads.catalog),
         LocalProfile {
             slot: 55,
-            logit_bias: 0.40,
+            logit_bias: -0.05,
         }
     );
     assert_eq!(

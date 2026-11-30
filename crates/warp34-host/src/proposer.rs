@@ -54,6 +54,7 @@ struct MtpBatchSlot {
     captured_verify_hidden: Vec<DeviceBuffer>,
     resident_tokens: Vec<i32>,
     resident_valid_from: usize,
+    resident_sliding_valid_from: usize,
     processed: usize,
     current: Option<PrefixMemo>,
     last_used_tick: u64,
@@ -78,6 +79,7 @@ pub struct NativeProposer {
     pending_plain_tap_rows: usize,
     resident_tokens: Vec<i32>,
     resident_valid_from: usize,
+    resident_sliding_valid_from: usize,
     processed: usize,
     mtp_batch_active_slot: usize,
     active_slot_last_used_tick: u64,
@@ -460,6 +462,7 @@ impl NativeProposer {
                     captured_verify_hidden,
                     resident_tokens: vec![],
                     resident_valid_from: 0,
+                    resident_sliding_valid_from: 0,
                     processed: 0,
                     current: None,
                     last_used_tick: 0,
@@ -504,6 +507,7 @@ impl NativeProposer {
             pending_plain_tap_rows: 0,
             resident_tokens: vec![],
             resident_valid_from: 0,
+            resident_sliding_valid_from: 0,
             processed: 0,
             mtp_batch_active_slot: 0,
             active_slot_last_used_tick: 0,
@@ -530,6 +534,7 @@ impl NativeProposer {
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.resident_tokens.clear();
         self.resident_valid_from = 0;
+        self.resident_sliding_valid_from = 0;
         self.processed = 0;
         self.last_accepted.clear();
         self.last_restored_tokens = 0;
@@ -596,34 +601,43 @@ impl NativeProposer {
                             .filter_map(|s| s.current.as_ref()),
                     )
                     .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes);
-                let slot_valid = |res: &[i32], valid_from: usize| -> bool {
-                    if !dflash_slot_has_prefix_for_prompt(
-                        res, valid_from, tokens, prompt_len, ring_pages, window,
-                    ) {
-                        return false;
-                    }
-                    if !is_hybrid {
-                        return true;
-                    }
-                    // In hybrid mode, linear layer 4 is valid whenever `res.starts_with(tokens)`,
-                    // but `sliding_kv` (layers 0..3) wraps every `sliding_ring_pages * 16` tokens.
-                    // If it wrapped past the prompt's sliding window start, we need a memo to
-                    // replay `[win_start..n)` into `sliding_kv` without corrupting layers 0..3.
-                    let sliding_floor =
-                        dflash_effective_valid_from(res.len(), valid_from, sliding_ring_pages);
-                    let win_start = (tokens.len().saturating_sub(sliding_win) / 16) * 16;
-                    sliding_floor <= win_start
-                        || prompt_len.saturating_sub(tokens.len()) >= sliding_win
-                        || (tokens.len() <= cap && has_memo)
-                };
-                (tokens.len() <= cap && slot_valid(&self.resident_tokens, self.resident_valid_from))
+                let slot_valid =
+                    |res: &[i32], valid_from: usize, sliding_valid_from: usize| -> bool {
+                        if !dflash_slot_has_prefix_for_prompt(
+                            res, valid_from, tokens, prompt_len, ring_pages, window,
+                        ) {
+                            return false;
+                        }
+                        if !is_hybrid {
+                            return true;
+                        }
+                        // In hybrid mode, linear layer 4 is valid whenever `res.starts_with(tokens)`,
+                        // but `sliding_kv` (layers 0..3) wraps every `sliding_ring_pages * 16` tokens
+                        // and may only have been populated from `sliding_valid_from`. If its valid
+                        // floor exceeds `win_start`, we need a memo to replay `[win_start..n)`.
+                        let sliding_floor = dflash_effective_valid_from(
+                            res.len(),
+                            sliding_valid_from,
+                            sliding_ring_pages,
+                        );
+                        let win_start = (tokens.len().saturating_sub(sliding_win) / 16) * 16;
+                        sliding_floor <= win_start || (tokens.len() <= cap && has_memo)
+                    };
+                (tokens.len() <= cap
+                    && slot_valid(
+                        &self.resident_tokens,
+                        self.resident_valid_from,
+                        self.resident_sliding_valid_from,
+                    ))
                     || (tokens.len() <= cap
                         && rs.first().is_some_and(|r| r.is_batch_mode())
-                        && self
-                            .mtp_batch_slots
-                            .iter()
-                            .take(slot_count)
-                            .any(|s| slot_valid(&s.resident_tokens, s.resident_valid_from)))
+                        && self.mtp_batch_slots.iter().take(slot_count).any(|s| {
+                            slot_valid(
+                                &s.resident_tokens,
+                                s.resident_valid_from,
+                                s.resident_sliding_valid_from,
+                            )
+                        }))
                     || (tokens.len() <= cap && has_memo)
             }
             Ranks::Mtp(_) => {
@@ -1364,7 +1378,7 @@ impl NativeProposer {
             .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_dflash_bytes);
         let self_sliding_floor = dflash_effective_valid_from(
             self.resident_tokens.len(),
-            self.resident_valid_from,
+            self.resident_sliding_valid_from,
             sliding_ring_pages,
         );
         let self_eff = self
@@ -1395,7 +1409,7 @@ impl NativeProposer {
                         let s_res = &self.mtp_batch_slots[s];
                         let s_sliding_floor = dflash_effective_valid_from(
                             s_res.resident_tokens.len(),
-                            s_res.resident_valid_from,
+                            s_res.resident_sliding_valid_from,
                             sliding_ring_pages,
                         );
                         if is_hybrid && s_sliding_floor > hybrid_win_start && !has_full_memo {
@@ -1407,13 +1421,13 @@ impl NativeProposer {
                             ring_pages,
                         );
                         let needs_sliding_repair = is_hybrid && s_sliding_floor > hybrid_win_start;
-                        Some((s, eff, needs_sliding_repair))
+                        Some((s, eff, s_sliding_floor, needs_sliding_repair))
                     })
-                    .min_by_key(|&(_, eff, needs_repair)| (needs_repair, eff))
+                    .min_by_key(|&(_, eff, _, needs_repair)| (needs_repair, eff))
             })
             .flatten();
         let self_needs_sliding_repair = is_hybrid && self_sliding_floor > hybrid_win_start;
-        if let Some((donor, donor_eff, donor_needs_repair)) = best_donor
+        if let Some((donor, donor_eff, donor_sliding_floor, donor_needs_repair)) = best_donor
             && donor_eff < n
             && self_eff
                 .is_none_or(|se| (donor_needs_repair, donor_eff) < (self_needs_sliding_repair, se))
@@ -1444,6 +1458,11 @@ impl NativeProposer {
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = donor_eff;
+            self.resident_sliding_valid_from = if donor_needs_repair {
+                hybrid_win_start
+            } else {
+                donor_sliding_floor
+            };
             self.current = Some(cloned_memo);
         } else if let Some(se) = self_eff
             && se < n
@@ -1471,6 +1490,11 @@ impl NativeProposer {
             }
             self.resident_tokens.truncate(n);
             self.resident_valid_from = se;
+            self.resident_sliding_valid_from = if self_needs_sliding_repair {
+                hybrid_win_start
+            } else {
+                self_sliding_floor
+            };
             self.current = Some(cloned_memo);
         } else if let Some(idx) = self
             .memos
@@ -1499,6 +1523,11 @@ impl NativeProposer {
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = start_tok;
+            self.resident_sliding_valid_from = if is_hybrid {
+                hybrid_win_start
+            } else {
+                start_tok
+            };
             if n > 4096 && memo.tokens.len().saturating_sub(n) < 64 {
                 memo.tokens.truncate(n);
                 memo.features.truncate(need_dflash_bytes);
@@ -1520,6 +1549,7 @@ impl NativeProposer {
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = n;
+            self.resident_sliding_valid_from = n;
             self.current = Some(PrefixMemo {
                 tokens: tokens.to_vec(),
                 features: vec![],
@@ -1918,6 +1948,7 @@ impl NativeProposer {
                 }
                 let prev_processed = self.processed;
                 let prev_valid_from = self.resident_valid_from;
+                let prev_sliding_valid_from = self.resident_sliding_valid_from;
                 let prev_res_len = self.resident_tokens.len();
                 if let Ranks::DFlash(rs) = &mut self.ranks
                     && let Err(e) = rs.iter_mut().try_for_each(|r| r.set_committed(skip_end))
@@ -1931,6 +1962,7 @@ impl NativeProposer {
                 self.resident_tokens.extend_from_slice(&tokens[..skip_rows]);
                 self.processed = skip_end;
                 self.resident_valid_from = self.resident_valid_from.max(skip_end);
+                self.resident_sliding_valid_from = self.resident_sliding_valid_from.max(skip_end);
                 if skip_rows == tokens.len() {
                     return Ok(());
                 }
@@ -1947,6 +1979,7 @@ impl NativeProposer {
                     self.resident_tokens.truncate(prev_res_len);
                     self.processed = prev_processed;
                     self.resident_valid_from = prev_valid_from;
+                    self.resident_sliding_valid_from = prev_sliding_valid_from;
                     self.current = None;
                     return Err(e);
                 }
@@ -4244,5 +4277,39 @@ mod tests {
             memos.is_empty(),
             "single-session Mamba chunk tail (<64 past >4K) should move in O(1)"
         );
+    }
+
+    #[test]
+    fn hybrid_sliding_valid_from_catches_partial_replay_and_wrapped_ring_gaps() {
+        // SenseNova-Loop-9B-DFlash2: sliding layers 0..3 have window = 2048 in a 138-page
+        // (2208-token) ring, while linear layer 4 is valid from 0. Tracking `sliding_valid_from`
+        // separately from linear `valid_from` prevents attending over stale sliding KV when the
+        // ring is wider than `sliding_win` (`2208 > 2048`).
+        let sliding_ring_pages = Some(138usize);
+        let sliding_win = 2048usize;
+
+        // Case A: after memo replay or sliding repair at n = 4096, sliding_kv is only valid for
+        // `[2048..4096)` (sliding_valid_from = 2048), whereas linear layer 4 has valid_from = 0.
+        // A follow-up restore at m = 4000 needs win_start = 1952 < 2048 -> MUST trigger repair.
+        let win_start_a = (4000usize.saturating_sub(sliding_win) / 16) * 16;
+        assert_eq!(win_start_a, 1952);
+        // Using linear valid_from = 0 would falsely compute 4096 - 2208 = 1888 <= 1952!
+        assert_eq!(
+            dflash_effective_valid_from(4096, 0, sliding_ring_pages),
+            1888
+        );
+        // Using sliding_valid_from = 2048 correctly computes 2048 > 1952.
+        let floor_a = dflash_effective_valid_from(4096, 2048, sliding_ring_pages);
+        assert_eq!(floor_a, 2048);
+        assert!(floor_a > win_start_a);
+
+        // Case B: after wrapping at 8000 and repairing n = 2100 from win_start = 48,
+        // sliding_valid_from = 48 while linear valid_from = 0. A follow-up restore at m = 1000
+        // needs win_start = 0 < 48 -> MUST trigger repair.
+        let repair_start_b = (2100usize.saturating_sub(sliding_win) / 16) * 16;
+        assert_eq!(repair_start_b, 48);
+        let floor_b = dflash_effective_valid_from(2100, repair_start_b, sliding_ring_pages);
+        assert_eq!(floor_b, 48);
+        assert!(floor_b > 0);
     }
 }
