@@ -777,14 +777,20 @@ fn weight_arena_bytes(
     sum(&bytes)
 }
 
-fn dflash_ring_params(cfg: &DFlash2Config, tp: usize) -> (usize, usize) {
+fn dflash_ring_params(
+    cfg: &DFlash2Config,
+    tp: usize,
+    target_tiered_moe: bool,
+) -> (usize, usize) {
     if cfg.model.hidden_size == 5120 && tp > 1 {
         (
             MAX_DFLASH_BATCH_SLOTS,
             ((cfg.window + cfg.block_size).div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS) + 16).max(144),
         )
     } else {
-        let slots = if tp == 1 && cfg.model.hidden_size == 2560 {
+        // Tiered MoE (e.g. Flash-Next 80B-A3B) runs at <= 4 concurrent sequences on 24 GiB cards;
+        // capping ring KV at 4 slots preserves GDN state-pool headroom (`>= 13` slots on TP=2).
+        let slots = if target_tiered_moe || (tp == 1 && cfg.model.hidden_size == 2560) {
             4
         } else {
             8
@@ -805,7 +811,7 @@ fn mandatory_bytes(
 ) -> Result<usize> {
     let rows = sum(&[capacity, cfg.block_size])?;
     let logical_pages = rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS);
-    let (slot_count, ring_phys_per_slot) = dflash_ring_params(cfg, tp);
+    let (slot_count, ring_phys_per_slot) = dflash_ring_params(cfg, tp, target.uses_tiered_moe());
     let kv_layer_pages = if cfg.all_layers_sliding() && logical_pages >= ring_phys_per_slot {
         DFLASH2_NUM_LAYERS * slot_count * ring_phys_per_slot
     } else if cfg.is_hybrid_window() && logical_pages >= ring_phys_per_slot {
@@ -1599,7 +1605,8 @@ impl DFlash2Rank {
             weights.upload_slice(&table, &t.stream)?
         };
         let logical_pages = rope_rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS);
-        let (slot_count, ring_phys_per_slot) = dflash_ring_params(&cfg, tp);
+        let (slot_count, ring_phys_per_slot) =
+            dflash_ring_params(&cfg, tp, t.cfg.uses_tiered_moe());
         let use_hybrid_sliding_pool = cfg.is_hybrid_window() && logical_pages >= ring_phys_per_slot;
         let mut primary_layer_ids = Vec::with_capacity(c.num_hidden_layers);
         let mut sliding_layer_ids = Vec::new();
