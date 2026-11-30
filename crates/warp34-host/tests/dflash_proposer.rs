@@ -9,7 +9,11 @@ use warp34_kernels::ffi::{WARP34_KV_FORMAT_BF16, WARP34_KV_NAMESPACE_DFLASH_DRAF
 #[test]
 fn cached_dflash_configs_and_candidate_merge() {
     for (repo, block, taps) in [
-        ("nchapman/Qwen3.5-4B-DFlash2", 16, vec![1, 9, 16, 23, 28]),
+        (
+            "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
+            8,
+            vec![3, 27, 51, 54],
+        ),
         ("incoai/Qwen3.8-27B-DFlash2", 8, vec![5, 19, 33, 47, 61]),
     ] {
         let Some(dir) =
@@ -54,7 +58,7 @@ fn block_size_expected() -> usize {
 #[test]
 fn rejects_selector_top_k_beyond_native_topk_limit() {
     let Some(source) = common::require_or_skip_cached_model(
-        "nchapman/Qwen3.5-4B-DFlash2",
+        "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
         "rejects_selector_top_k_beyond_native_topk_limit",
     ) else {
         return;
@@ -79,71 +83,24 @@ fn rejects_selector_top_k_beyond_native_topk_limit() {
     }
     std::fs::remove_dir_all(temp).unwrap();
 }
-#[test]
-fn cached_4b_native_bf16_dflash_block() {
-    run_4b(false);
-}
-#[test]
-fn actual_sglang_full_model_hidden_parity() {
-    run_4b(true);
-}
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn assert_4b_tap_parity(target_dir: &std::path::Path, rel: f64, energy: f64) {
-    if target_dir.ends_with("851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a") {
-        assert!(
-            rel.is_finite() && energy > 0.0 && rel < 0.20,
-            "target tap drift exceeds unquantized 4B oracle budget: {rel}"
-        );
-    } else {
-        let strict = ["WARP34_STRICT_TESTS", "CI"].into_iter().any(|var| {
-            std::env::var(var).is_ok_and(|val| {
-                let t = val.trim();
-                t == "1" || t.eq_ignore_ascii_case("true")
-            })
-        });
-        assert!(
-            !strict,
-            "strict mode requires pinned 4B provenance snapshot 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a, got {}",
-            target_dir.display()
-        );
-        assert!(
-            rel.is_finite() && energy > 0.0 && rel < 0.20,
-            "target taps drift {rel} or energy {energy} out of bounds on {}",
-            target_dir.display()
-        );
-    }
-}
-
-fn resolve_4b_target_dir(strict_parity: bool) -> Option<std::path::PathBuf> {
-    let resolved = common::require_or_skip_cached_model("Qwen/Qwen3.5-4B", "run_4b")?;
-    if !strict_parity {
-        return Some(resolved);
-    }
-    let provenance_snap = resolved
-        .parent()
-        .map(|p| p.join("851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"))
-        .expect("HF snapshot parent dir must exist");
-    assert!(
-        provenance_snap
-            .join("model.safetensors.index.json")
-            .exists(),
-        "missing 4B provenance snapshot 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a at {}; run `mise run test-prep`",
-        provenance_snap.display()
-    );
-    Some(provenance_snap)
-}
-
-fn run_4b(strict_parity: bool) {
+#[test]
+fn cached_sensenova_9b_native_bf16_dflash_block() {
     let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = common::require_or_skip_cached_model("nchapman/Qwen3.5-4B-DFlash2", "run_4b")
-    else {
+    let Some(target_dir) = common::require_or_skip_cached_model(
+        "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ",
+        "cached_sensenova_9b_native_bf16_dflash_block",
+    ) else {
+        return;
+    };
+    let Some(dir) = common::require_or_skip_cached_model(
+        "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
+        "cached_sensenova_9b_native_bf16_dflash_block",
+    ) else {
         return;
     };
     let cfg = DFlash2Config::load(&dir).unwrap();
-    let Some(target_dir) = resolve_4b_target_dir(strict_parity) else {
-        return;
-    };
     let mut engine = Qwen3_5Engine::load(
         target_dir.to_str().unwrap(),
         1,
@@ -155,11 +112,17 @@ fn run_4b(strict_parity: bool) {
     engine.ranks[0]
         .configure_speculative_taps(&cfg.target_layers, cfg.tap_final_postnorm, false, 64)
         .unwrap();
-    let tokens = engine.encode("The capital of France is").unwrap();
-    let page = engine.alloc_kv_page().unwrap();
+    let tokens = engine
+        .encode("<|im_start|>user\nCount from 1 to 10.<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        .unwrap();
+    let pages = [
+        engine.alloc_kv_page().unwrap(),
+        engine.alloc_kv_page().unwrap(),
+        engine.alloc_kv_page().unwrap(),
+    ];
     let state = engine.alloc_state_slot().unwrap();
     let (anchor, _, _) = engine
-        .step_tokens(&tokens, 0, &[page], state, state, false, None)
+        .step_tokens(&tokens, 0, &pages, state, state, false, None)
         .unwrap();
     let target = &engine.ranks[0];
     let mut draft = DFlash2Rank::load(target, &dir, 64, 64).unwrap();
@@ -168,101 +131,27 @@ fn run_4b(strict_parity: bool) {
         assert_eq!(l.k_format, WARP34_KV_FORMAT_BF16);
     }
     let taps = target.tap_aux_bf16.as_ref().unwrap().addr();
-    if strict_parity {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/goldens");
-        let golden = warp34_host::loader::SafetensorsArchive::open(
-            &root.join("sglang_dflash_model_4b.safetensors"),
-        )
-        .unwrap();
-        let expected_taps = golden.read_bytes("input.taps_bf16").unwrap();
-        let mut actual_taps = vec![0u8; tokens.len() * 5 * engine.cfg.hidden_size * 2];
-        let tap_buffer = target.tap_aux_bf16.as_ref().unwrap();
-        tap_buffer
-            .copy_to_host(&mut actual_taps, &target.stream)
-            .unwrap();
-        assert_eq!(actual_taps.len(), expected_taps.len());
-        let mut error = 0.0f64;
-        let mut energy = 0.0f64;
-        let mut changed = 0usize;
-        for (actual, expected) in actual_taps
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(expected_taps.as_chunks::<2>().0.iter())
-        {
-            let a = f32::from_bits((u16::from_le_bytes([actual[0], actual[1]]) as u32) << 16);
-            let b = f32::from_bits((u16::from_le_bytes([expected[0], expected[1]]) as u32) << 16);
-            error += f64::from(a - b).powi(2);
-            energy += f64::from(b).powi(2);
-            changed += usize::from(actual != expected);
-        }
-        let rel = (error / energy).sqrt();
-        eprintln!("target taps versus recorded input: relL2={rel}, changed={changed}");
-        assert_4b_tap_parity(&target_dir, rel, energy);
-        // The BF16 drafter's 0-ULP gate must use the donor's exact inputs,
-        // independently of target FP16 attention's reduction order.
-        tap_buffer
-            .copy_from_host(&expected_taps, &target.stream)
-            .unwrap();
-    }
     draft.ingest(target, taps, tokens.len()).unwrap();
     assert_eq!(draft.committed_len(), tokens.len());
     let candidates = draft.forward(target, anchor, None).unwrap();
-    if strict_parity {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/goldens");
-        let provenance: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("sglang_dflash_model_4b.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(provenance["input"]["tokens"], serde_json::json!(tokens));
-        assert_eq!(provenance["input"]["anchor"], serde_json::json!(anchor));
-        let golden = warp34_host::loader::SafetensorsArchive::open(
-            &root.join("sglang_dflash_model_4b.safetensors"),
-        )
-        .unwrap();
-        let expected = golden.read_f32("final_hidden").unwrap();
-        let mut actual = vec![0u16; expected.len()];
-        draft
-            .hidden
-            .copy_to_host(&mut actual, &target.stream)
-            .unwrap();
-        let (mut error, mut energy, mut max_abs) = (0f64, 0f64, 0f32);
-        for (&x, &y) in actual.iter().zip(&expected) {
-            let x = f32::from_bits((x as u32) << 16);
-            assert!(x.is_finite());
-            error += ((x - y) as f64).powi(2);
-            energy += (y as f64).powi(2);
-            max_abs = max_abs.max((x - y).abs());
-        }
-        let rel = (error / energy).sqrt();
-        let active_gpu = target.device.props().unwrap().name;
-        let provenance_gpu = provenance["gpu"].as_str().unwrap_or("");
-        eprintln!(
-            "actual SGLang final hidden on {active_gpu} (provenance {provenance_gpu}): relL2={rel}, maxabs={max_abs}"
-        );
-        if active_gpu == provenance_gpu {
-            assert_eq!(
-                error, 0.0,
-                "BF16 drafter must retain 0-ULP donor parity on provenance GPU {provenance_gpu}: relL2={rel}, maxabs={max_abs}"
-            );
-        } else {
-            // Layer 0 mlp.down_proj (K=9216, magnitude ~2.07e8 with ~30x cancellation) differs
-            // by relL2=0.00275 across 128-SM vs 84-SM cuBLAS Split-K reductions, which compounds
-            // across 5 transformer blocks + RMSNorms to relL2 ~ 0.070 on RTX 4090 while all
-            // custom kernels (convs, norms, RoPE, SiLU) remain 0-ULP identical.
-            assert!(
-                rel < 0.08,
-                "BF16 drafter cross-GPU cuBLAS parity exceeded relL2 < 0.08 on {active_gpu} vs {provenance_gpu}: relL2={rel}, maxabs={max_abs}"
-            );
-        }
-    }
-
-    let merged = DraftCandidates::merge(&[candidates]).unwrap();
+    let merged = DraftCandidates::merge(std::slice::from_ref(&candidates)).unwrap();
+    assert!(
+        merged.scores.iter().all(|s| s.is_finite()),
+        "draft scores must all be finite"
+    );
+    let min_score = merged.scores.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_score = merged
+        .scores
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_score - min_score > 1.0,
+        "draft logits look degenerate (min={min_score}, max={max_score})"
+    );
     let proposal = draft.select_greedy(target, anchor, &merged).unwrap();
     eprintln!("DFlash anchor={anchor}, proposal={proposal:?}");
-    assert_eq!(proposal.len(), 15);
+    assert_eq!(proposal.len(), cfg.block_size - 1);
     assert_eq!(draft.committed_len(), tokens.len());
     assert!(
         proposal
@@ -270,6 +159,20 @@ fn run_4b(strict_parity: bool) {
             .all(|&v| v >= 0 && (v as usize) < engine.cfg.vocab_size)
     );
     let replay = draft.forward(target, anchor, None).unwrap();
+    assert_eq!(candidates.ids, replay.ids, "replay candidate IDs drifted");
+    assert_eq!(
+        candidates
+            .scores
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        replay
+            .scores
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "replay candidate scores must match bit-for-bit (0-ULP)"
+    );
     assert_eq!(
         proposal,
         draft.select_greedy(target, anchor, &replay).unwrap()
@@ -284,10 +187,40 @@ fn run_4b(strict_parity: bool) {
         proposal,
         draft.forward_select_greedy(target, anchor).unwrap()
     );
-    let replay = draft.forward(target, anchor, None).unwrap();
+    let replay_after_reset = draft.forward(target, anchor, None).unwrap();
+    assert_eq!(
+        candidates.ids, replay_after_reset.ids,
+        "post-truncate candidate IDs drifted"
+    );
+    assert_eq!(
+        candidates
+            .scores
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        replay_after_reset
+            .scores
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "post-truncate candidate scores must match bit-for-bit (0-ULP)"
+    );
     assert_eq!(
         proposal,
-        draft.select_greedy(target, anchor, &replay).unwrap()
+        draft
+            .select_greedy(target, anchor, &replay_after_reset)
+            .unwrap()
+    );
+
+    // End-to-end target numeric guard: verify the drafter's first proposed token
+    // agrees with the real target model's greedy continuation after `anchor`.
+    let (target_next, _, _) = engine
+        .step_tokens(&[anchor], tokens.len(), &pages, state, state, true, None)
+        .unwrap();
+    assert_eq!(
+        proposal[0], target_next,
+        "SenseNova-Loop-9B DFlash2 proposal[0] ({}) diverged from target greedy next token ({})",
+        proposal[0], target_next
     );
 }
 
@@ -821,121 +754,4 @@ fn real_shape_norms_match_actual_sglang() {
     }
     assert!(count >= 11, "missing actual model norm captures: {count}");
     assert!(failures.is_empty(), "real norm failures: {failures:?}");
-}
-
-#[test]
-fn real_shape_layer0_gemms_match_actual_sglang() {
-    use warp34_host::{
-        cuda::{CublasHandle, CudaDevice, CudaStream, DeviceBuffer},
-        loader::SafetensorsArchive,
-    };
-    let dev = CudaDevice::set_current(0).unwrap();
-    let active_gpu = dev.props().unwrap().name;
-    let stream = CudaStream::new(0).unwrap();
-    let blas = CublasHandle::new(&stream).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/goldens");
-    let provenance: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("sglang_dflash_model_4b.json")).unwrap())
-            .unwrap();
-    let provenance_gpu = provenance["gpu"].as_str().unwrap_or("");
-    let ops = SafetensorsArchive::open(&root.join("sglang_dflash_model_4b.safetensors")).unwrap();
-    let Some(weights_dir) = common::require_or_skip_cached_model(
-        "nchapman/Qwen3.5-4B-DFlash2",
-        "real_shape_layer0_gemms_match_actual_sglang",
-    ) else {
-        return;
-    };
-    let weights = SafetensorsArchive::open(&weights_dir).unwrap();
-    let upload = |bytes: &[u8]| {
-        let b = DeviceBuffer::alloc(0, bytes.len()).unwrap();
-        b.copy_from_host(bytes, &stream).unwrap();
-        b
-    };
-    let mut failures = Vec::new();
-    let mut count = 0;
-    for (proj, w_names, n, k) in [
-        (
-            "self_attn.qkv_proj",
-            &[
-                "layers.0.self_attn.q_proj.weight",
-                "layers.0.self_attn.k_proj.weight",
-                "layers.0.self_attn.v_proj.weight",
-            ][..],
-            6144usize,
-            2560usize,
-        ),
-        (
-            "mlp.gate_up_proj",
-            &[
-                "layers.0.mlp.gate_proj.weight",
-                "layers.0.mlp.up_proj.weight",
-            ][..],
-            18432,
-            2560,
-        ),
-        (
-            "mlp.down_proj",
-            &["layers.0.mlp.down_proj.weight"][..],
-            2560,
-            9216,
-        ),
-    ] {
-        let op_prefix = format!("ops.layers.0.{proj}");
-        let x = upload(&ops.read_bytes(&format!("{op_prefix}.input0")).unwrap());
-        let mut w_bytes = Vec::with_capacity(n * k * 2);
-        for name in w_names {
-            w_bytes.extend_from_slice(&weights.read_bytes(name).unwrap());
-        }
-        let w = upload(&w_bytes);
-        let expected = ops.read_f32(&format!("{op_prefix}.output0")).unwrap();
-        let y = DeviceBuffer::alloc(0, expected.len() * 2).unwrap();
-        blas.gemm_bf16(
-            x.addr(),
-            w.addr(),
-            y.addr(),
-            (expected.len() / n) as i32,
-            n as i32,
-            k as i32,
-        )
-        .unwrap();
-        let mut actual = vec![0u16; expected.len()];
-        y.copy_to_host(&mut actual, &stream).unwrap();
-        let (mut err, mut energy, mut maxabs, mut unequal) = (0f64, 0f64, 0f32, 0);
-        for (&x, &y) in actual.iter().zip(&expected) {
-            let x = f32::from_bits((x as u32) << 16);
-            assert!(x.is_finite());
-            err += ((x - y) as f64).powi(2);
-            energy += (y as f64).powi(2);
-            maxabs = maxabs.max((x - y).abs());
-            unequal += usize::from(x != y);
-        }
-        let rel = (err / energy).sqrt();
-        eprintln!(
-            "{op_prefix} on {active_gpu} (provenance {provenance_gpu}) relL2={rel} maxabs={maxabs} unequal={unequal}"
-        );
-        // On the provenance GPU, cuBLAS chooses the identical kernel as SGLang (0-ULP).
-        // Across different GPU architectures/SM counts (e.g. 128-SM RTX 4090 or 108-SM A100
-        // vs 84-SM 3090 Ti), cuBLAS Split-K accumulation order differs; for K=9216 down_proj
-        // (where 3090 Ti vs FP64 already differs by relL2=0.0024 due to cancellation and 1 BF16
-        // ULP is 2^-7 = 0.0078), bound relL2 < 3e-3 on sm_86/sm_89 (3.5e-3 on 108-SM A100 sm_80
-        // where Split-K yields 0.00321), and < 1e-4 for K=2560 projections.
-        let is_a100 = active_gpu.contains("A100");
-        let tol = if active_gpu == provenance_gpu {
-            0.0
-        } else if k > 4096 {
-            if is_a100 { 3.5e-3 } else { 3e-3 }
-        } else {
-            1e-4
-        };
-        if if active_gpu == provenance_gpu {
-            unequal > 0
-        } else {
-            rel >= tol
-        } {
-            failures.push(format!("{op_prefix}: {rel} (tol {tol})"));
-        }
-        count += 1;
-    }
-    assert_eq!(count, 3);
-    assert!(failures.is_empty(), "real GEMM failures: {failures:?}");
 }

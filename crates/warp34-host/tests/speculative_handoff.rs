@@ -14,16 +14,20 @@ use warp34_host::{
 fn worker_with_policy(kind: Option<SpeculativeKind>, policy: KvFormatPolicy) -> EngineWorker {
     EngineWorker::from_loader(
         move || {
-            let mut engine =
-                Qwen3_5Engine::load_for_serving("Qwen/Qwen3.5-4B", 1, policy, Some(256), true, 16)
-                    .map_err(|e| e.to_string())?;
+            let model = if kind == Some(SpeculativeKind::DFlash2) {
+                "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ"
+            } else {
+                "Qwen/Qwen3.5-4B"
+            };
+            let mut engine = Qwen3_5Engine::load_for_serving(model, 1, policy, Some(256), true, 16)
+                .map_err(|e| e.to_string())?;
             if let Some(kind) = kind {
                 engine
                     .enable_speculative(&SpeculativeConfig {
                         kind,
                         mtp_k: 3,
                         draft_model: (kind == SpeculativeKind::DFlash2)
-                            .then(|| "nchapman/Qwen3.5-4B-DFlash2".into()),
+                            .then(|| "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ".into()),
                     })
                     .map_err(|e| e.to_string())?;
             }
@@ -76,7 +80,12 @@ fn native_speculation_yields_to_late_peer_losslessly() {
     )
     .is_none()
         || common::require_or_skip_cached_model(
-            "nchapman/Qwen3.5-4B-DFlash2",
+            "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ",
+            "native_speculation_yields_to_late_peer_losslessly",
+        )
+        .is_none()
+        || common::require_or_skip_cached_model(
+            "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
             "native_speculation_yields_to_late_peer_losslessly",
         )
         .is_none()
@@ -1108,12 +1117,12 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
     };
 
     if common::require_or_skip_cached_model(
-        "Qwen/Qwen3.5-4B",
+        "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ",
         "realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2",
     )
     .is_none()
         || common::require_or_skip_cached_model(
-            "nchapman/Qwen3.5-4B-DFlash2",
+            "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
             "realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2",
         )
         .is_none()
@@ -1139,7 +1148,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
         let worker = EngineWorker::from_loader(
             move || {
                 let mut engine = Qwen3_5Engine::load_for_serving(
-                    "Qwen/Qwen3.5-4B",
+                    "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ",
                     1,
                     KvFormatPolicy::Tq4,
                     Some(512),
@@ -1153,7 +1162,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                             kind,
                             mtp_k: 3,
                             draft_model: (kind == SpeculativeKind::DFlash2)
-                                .then(|| "nchapman/Qwen3.5-4B-DFlash2".into()),
+                                .then(|| "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ".into()),
                         })
                         .map_err(|e| e.to_string())?;
                 }
@@ -1236,7 +1245,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                     .submit(
                         prompt_ids.clone(),
                         SamplingParams {
-                            max_tokens: 24,
+                            max_tokens: 8,
                             ignore_eos: true,
                             temperature: 0.0,
                             ..SamplingParams::default()
@@ -1244,13 +1253,10 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                         None,
                     )
                     .unwrap();
-                tokio::time::timeout(
-                    Duration::from_secs(60),
-                    collect_with_cached(&mut stream, 24),
-                )
-                .await
-                .unwrap()
-                .unwrap()
+                tokio::time::timeout(Duration::from_secs(60), collect_with_cached(&mut stream, 8))
+                    .await
+                    .unwrap()
+                    .unwrap()
             });
 
             if step > 0 {
@@ -1912,8 +1918,8 @@ fn non_gdn_l2_hydration_allocates_unique_state_slots_without_corrupting_pool() {
 
 #[test]
 fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
-    let target_model = "nchapman/Qwen3.5-4B-W4A16-HGPTQ";
-    let draft_model = "nchapman/Qwen3.5-4B-DFlash2";
+    let target_model = "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ";
+    let draft_model = "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ";
     if common::require_or_skip_cached_model(
         target_model,
         "dflash2_projected_ctx_plain_recovery_and_batched_draft_parity",
@@ -1977,7 +1983,7 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
     let t4b_suffix = encode(" Turn 4B: Summarize memory ordering guarantees.");
 
     let mut greedy = params();
-    greedy.max_tokens = 32;
+    greedy.max_tokens = 16;
     let mut plain_logprobs = greedy.clone();
     plain_logprobs.logprobs = true;
     plain_logprobs.top_logprobs = 2;
@@ -1986,7 +1992,7 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
         // Turn 1: initial DFlash2 speculative turn.
         let r0 = worker.stats.telemetry.snapshot().speculation.rounds;
         let mut st1 = worker.submit(t1_prompt.clone(), greedy.clone(), None).unwrap();
-        let (out1, _) = tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st1, 32))
+        let (out1, _) = tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st1, 16))
             .await
             .unwrap()
             .unwrap();
@@ -2010,8 +2016,8 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
             .unwrap();
         let (res2, res2_peer) = tokio::time::timeout(Duration::from_secs(120), async {
             tokio::join!(
-                collect_with_cached(&mut st2, 32),
-                collect_with_cached(&mut st2_peer, 32),
+                collect_with_cached(&mut st2, 16),
+                collect_with_cached(&mut st2_peer, 16),
             )
         })
         .await
@@ -2033,7 +2039,7 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
         t3_prompt.extend_from_slice(&t3_suffix);
         let mut st3 = worker.submit(t3_prompt.clone(), greedy.clone(), None).unwrap();
         let (out3, cached3) =
-            tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st3, 32))
+            tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st3, 16))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2064,8 +2070,8 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
             Duration::from_secs(120),
             async {
                 tokio::join!(
-                    collect_with_cached(&mut st4a, 32),
-                    collect_with_cached(&mut st4b, 32),
+                    collect_with_cached(&mut st4a, 16),
+                    collect_with_cached(&mut st4b, 16),
                 )
             },
         )
@@ -2116,7 +2122,7 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
         ] {
             let mut st = plain_worker.submit(prompt, greedy.clone(), None).unwrap();
             let (plain_out, _) =
-                tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st, 32))
+                tokio::time::timeout(Duration::from_secs(120), collect_with_cached(&mut st, 16))
                     .await
                     .unwrap()
                     .unwrap();

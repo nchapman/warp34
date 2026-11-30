@@ -138,7 +138,6 @@ fn profile_diff_presets_and_spec_classification() {
     for preset in [
         "vllm_4b_tp1_decode",
         "vllm_4b_tp1_mtp_k3",
-        "sglang_4b_tp1_dflash2_m16",
         "vllm_27b_tp2_decode",
         "sglang_27b_tp2_dflash2_m8",
         "vllm_27b_tp1_tq4_decode",

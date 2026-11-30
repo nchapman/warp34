@@ -97,20 +97,28 @@ fn verify_speculative_telemetry(state: &OpenAiServerState, kind: SpeculativeKind
 }
 
 fn exercise(kind: SpeculativeKind) {
-    if common::require_or_skip_cached_model("Qwen/Qwen3.5-4B", "exercise").is_none()
+    let target_model = if kind == SpeculativeKind::DFlash2 {
+        "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ"
+    } else {
+        "Qwen/Qwen3.5-4B"
+    };
+    if common::require_or_skip_cached_model(target_model, "exercise").is_none()
         || (kind == SpeculativeKind::DFlash2
-            && common::require_or_skip_cached_model("nchapman/Qwen3.5-4B-DFlash2", "exercise")
-                .is_none())
+            && common::require_or_skip_cached_model(
+                "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
+                "exercise",
+            )
+            .is_none())
     {
         return;
     }
     let mut engine =
-        Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 1, KvFormatPolicy::Tq4, Some(64), true).unwrap();
+        Qwen3_5Engine::load(target_model, 1, KvFormatPolicy::Tq4, Some(64), true).unwrap();
     engine
         .enable_speculative(&SpeculativeConfig {
             kind,
             draft_model: if kind == SpeculativeKind::DFlash2 {
-                Some("nchapman/Qwen3.5-4B-DFlash2".into())
+                Some("nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ".into())
             } else {
                 None
             },

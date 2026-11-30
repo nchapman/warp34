@@ -21,8 +21,8 @@ import sys
 
 IMAGE = 'sha256:d6e7288627be8b02be88e4bba38e73f6d50e2826869f753c13a4c4385ab3eda9'
 PHRASE = 'The quick brown fox jumps over the lazy dog. '
-TARGET = 'Qwen/Qwen3.5-4B'
-DRAFT = 'nchapman/Qwen3.5-4B-DFlash2'
+TARGET = 'nchapman/SenseNova-Loop-9B-W4A16-HGPTQ'
+DRAFT = 'nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ'
 
 
 def sha(path):

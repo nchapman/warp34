@@ -69,9 +69,9 @@ remains the public API model name and the model identifier in benchmark reports.
 Target and draft repositories have **independent revisions**:
 
 ```sh
-warp34 serve --model nchapman/Qwen3.5-4B-W4A16-HGPTQ \
+warp34 serve --model nchapman/SenseNova-Loop-9B-W4A16-HGPTQ \
   --revision <target-commit> \
-  --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 \
+  --speculative dflash2 --draft-model nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ \
   --draft-revision <draft-commit>
 ```
 

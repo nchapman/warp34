@@ -10,22 +10,27 @@ static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn lossless_cold_and_warm(kind: SpeculativeKind, tp: usize, large: bool) {
     let model = if large {
         "nchapman/Qwen3.8-27B-W4A16-HGPTQ"
+    } else if kind == SpeculativeKind::DFlash2 {
+        "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ"
     } else {
         "Qwen/Qwen3.5-4B"
     };
     if common::require_or_skip_cached_model(model, "lossless_cold_and_warm").is_none() {
         return;
     }
-    if kind == SpeculativeKind::DFlash2 {
-        let draft = if large {
+    let draft = if kind == SpeculativeKind::DFlash2 {
+        let d = if large {
             "incoai/Qwen3.8-27B-DFlash2"
         } else {
-            "nchapman/Qwen3.5-4B-DFlash2"
+            "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ"
         };
-        if common::require_or_skip_cached_model(draft, "lossless_cold_and_warm").is_none() {
+        if common::require_or_skip_cached_model(d, "lossless_cold_and_warm").is_none() {
             return;
         }
-    }
+        Some(d.to_string())
+    } else {
+        None
+    };
     let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut engine = Qwen3_5Engine::load(model, tp, KvFormatPolicy::Fp16, Some(16), false).unwrap();
     let seed = engine.encode("The capital of France is").unwrap();
@@ -42,18 +47,7 @@ fn lossless_cold_and_warm(kind: SpeculativeKind, tp: usize, large: bool) {
         .enable_speculative(&SpeculativeConfig {
             kind,
             mtp_k: 3,
-            draft_model: if kind == SpeculativeKind::DFlash2 {
-                Some(
-                    if large {
-                        "incoai/Qwen3.8-27B-DFlash2"
-                    } else {
-                        "nchapman/Qwen3.5-4B-DFlash2"
-                    }
-                    .into(),
-                )
-            } else {
-                None
-            },
+            draft_model: draft,
         })
         .unwrap();
     // Existing target-only cache entries cannot be mistaken for a complete
@@ -674,13 +668,20 @@ fn speculative_verify_cuda_graph_matches_eager_and_sampled() {
 
 #[test]
 fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
+    let target_model = "nchapman/SenseNova-Loop-9B-W4A16-HGPTQ";
+    let draft_model = "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ";
     if common::require_or_skip_cached_model(
-        "Qwen/Qwen3.5-4B",
+        target_model,
         "dflash_and_tp2_proposer_cuda_graphs_match_eager",
     )
     .is_none()
         || common::require_or_skip_cached_model(
-            "nchapman/Qwen3.5-4B-DFlash2",
+            draft_model,
+            "dflash_and_tp2_proposer_cuda_graphs_match_eager",
+        )
+        .is_none()
+        || common::require_or_skip_cached_model(
+            "Qwen/Qwen3.5-4B",
             "dflash_and_tp2_proposer_cuda_graphs_match_eager",
         )
         .is_none()
@@ -690,11 +691,11 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
     let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dflash_spec = SpeculativeConfig {
         kind: SpeculativeKind::DFlash2,
-        draft_model: Some("nchapman/Qwen3.5-4B-DFlash2".to_string()),
+        draft_model: Some(draft_model.to_string()),
         mtp_k: 3,
     };
     let mut eager_df =
-        Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 1, KvFormatPolicy::Tq4, Some(16), false).unwrap();
+        Qwen3_5Engine::load(target_model, 1, KvFormatPolicy::Tq4, Some(16), false).unwrap();
     eager_df.enable_speculative(&dflash_spec).unwrap();
     let prompt = eager_df
         .encode("Write a compact Rust function computing Fibonacci numbers iteratively.")
@@ -707,8 +708,7 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
 
     for tp in [1usize, 2usize] {
         let mut graphed_df =
-            Qwen3_5Engine::load("Qwen/Qwen3.5-4B", tp, KvFormatPolicy::Tq4, Some(16), true)
-                .unwrap();
+            Qwen3_5Engine::load(target_model, tp, KvFormatPolicy::Tq4, Some(16), true).unwrap();
         graphed_df.enable_speculative(&dflash_spec).unwrap();
         let got_df = graphed_df
             .generate_with_radix_cache(&prompt, 32, 64, false)
@@ -728,8 +728,11 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
     let mut eager_mtp2 =
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 2, KvFormatPolicy::Tq4, Some(16), false).unwrap();
     eager_mtp2.enable_speculative(&mtp_spec).unwrap();
+    let mtp_prompt = eager_mtp2
+        .encode("Write a compact Rust function computing Fibonacci numbers iteratively.")
+        .unwrap();
     let expected_mtp2 = eager_mtp2
-        .generate_with_radix_cache(&prompt, 20, 64, false)
+        .generate_with_radix_cache(&mtp_prompt, 20, 64, false)
         .unwrap()
         .generated_token_ids;
     drop(eager_mtp2);
@@ -738,7 +741,7 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 2, KvFormatPolicy::Tq4, Some(16), true).unwrap();
     graphed_mtp2.enable_speculative(&mtp_spec).unwrap();
     let got_mtp2 = graphed_mtp2
-        .generate_with_radix_cache(&prompt, 20, 64, false)
+        .generate_with_radix_cache(&mtp_prompt, 20, 64, false)
         .unwrap()
         .generated_token_ids;
     assert_eq!(

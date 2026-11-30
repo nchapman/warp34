@@ -27,23 +27,27 @@ class ModelSpec:
 
 CORE_TEST_MODELS: tuple[ModelSpec, ...] = (
     # Core 4B target checkpoint pinned to the unquantized snapshot (`851bf6e8...`)
-    # required by `dflash_proposer::actual_sglang_full_model_hidden_parity` as well as
-    # `mtp_proposer`, `tq4_vision_and_moe`, `axum_serving`, `decode_graphs`, etc.
+    # required by `mtp_proposer`, `tq4_vision_and_moe`, `axum_serving`, `decode_graphs`, etc.
     ModelSpec(
         repo_id="Qwen/Qwen3.5-4B",
         revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
         required_files=("config.json", "model.safetensors.index.json", "tokenizer.json"),
     ),
-    # Core 4B quantized checkpoint required by `bench-gate` (Plain/MTP-3/DFlash2).
+    # Core 4B quantized checkpoint required by `bench-gate` (Plain/MTP-3).
     ModelSpec(
         repo_id="nchapman/Qwen3.5-4B-W4A16-HGPTQ",
         revision="493bf19cf3b9947d55320c93cb0f8d4c187a9083",
         required_files=("config.json", "model.safetensors.index.json", "tokenizer.json"),
     ),
-    # Core 4B DFlash2 drafter checkpoint.
+    # Core 1-GPU DFlash2 target + drafter pair (`SenseNova-Loop-9B`).
     ModelSpec(
-        repo_id="nchapman/Qwen3.5-4B-DFlash2",
-        revision="8d8bb62873a4fe6165e644163e9ff76e06ab78ba",
+        repo_id="nchapman/SenseNova-Loop-9B-W4A16-HGPTQ",
+        revision="db6e72ee882c7843bf9971a0d6659ac1b013247b",
+        required_files=("config.json", "model.safetensors.index.json", "tokenizer.json"),
+    ),
+    ModelSpec(
+        repo_id="nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ",
+        revision="f1425ee7a52a68e8f3cff283ef1a48534a36e0ba",
         required_files=("config.json", "model.safetensors"),
     ),
     # 27B DFlash2 config metadata checked by `dflash_proposer::cached_dflash_configs_and_candidate_merge`.

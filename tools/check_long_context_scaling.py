@@ -77,8 +77,8 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "qwen35-4b": {
         "model": "Qwen/Qwen3.5-4B",
-        "draft_model": "nchapman/Qwen3.5-4B-DFlash2",
-        "modes": ["plain", "mtp", "dflash2"],
+        "draft_model": None,
+        "modes": ["plain", "mtp"],
         "tp": 1,
         "kv_format": "tq4",
         "kv_pages": 4096,

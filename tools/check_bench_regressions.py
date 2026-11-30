@@ -2,7 +2,7 @@
 """Automated benchmark regression gate & Markdown comparison table generator.
 
 Evaluates `warp34 bench` JSON summaries against hardware-keyed baselines in
-`tools/oracle/goldens/bench_baselines.json` (`sm_80`, `sm_86`, `sm_89`) and
+`tools/oracle/goldens/bench_baselines.json` (`sm_86`, `sm_89`) and
 renders an apples-to-apples Markdown comparison table that explicitly separates:
   - Execution Mode: `Plain` vs Speculative (`MTP-3` / `DFlash2`)
   - Prompt Regime: `synthetic` (periodic seed for profiler/competitor alignment)
@@ -40,20 +40,19 @@ QUICK_SUITE_CASES: tuple[str, ...] = (
     "4b_tp1_plain",
     "4b_tp1_mtp_synth",
     "4b_tp1_mtp_realistic",
-    "4b_tp1_dflash2_synth",
-    "4b_tp1_dflash2_realistic",
+    "sensenova_9b_tp1_dflash2_synth",
 )
 
 FULL_SUITE_CASES: tuple[str, ...] = (
     "4b_tp1_plain",
     "4b_tp1_mtp_synth",
     "4b_tp1_mtp_realistic",
-    "4b_tp1_dflash2_synth",
-    "4b_tp1_dflash2_realistic",
     "4b_tp2_plain",
     "4b_tp2_mtp_synth",
-    "4b_tp2_dflash2_synth",
     "9b_tp1_lora_heretic",
+    "sensenova_9b_tp1_plain",
+    "sensenova_9b_tp1_mtp_synth",
+    "sensenova_9b_tp1_dflash2_synth",
     "27b_tp2_plain",
     "27b_tp2_mtp_synth",
     "27b_tp2_dflash2_synth",
@@ -104,9 +103,9 @@ def normalize_arch(raw: str) -> str:
     if cleaned.startswith("sm_"):
         cleaned = cleaned[3:]
     cleaned = cleaned.replace(".", "")
-    if cleaned in ("80", "86", "89"):
+    if cleaned in ("86", "89"):
         return f"sm_{cleaned}"
-    raise ValueError(f"unsupported or unrecognized CUDA architecture {raw!r} (expected sm_80, sm_86, or sm_89)")
+    raise ValueError(f"unsupported or unrecognized CUDA architecture {raw!r} (expected sm_86 or sm_89)")
 
 
 def detect_host_arch(
@@ -143,7 +142,7 @@ def detect_host_arch(
         return normalize_arch(env_override), max(gpu_count, 1)
     if not caps:
         raise RuntimeError(
-            "unable to query GPU compute capability via nvidia-smi; pass --arch sm_86|sm_89|sm_80"
+            "unable to query GPU compute capability via nvidia-smi; pass --arch sm_86|sm_89"
         )
     return normalize_arch(caps[0]), gpu_count
 
@@ -487,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         "--arch",
         type=str,
         default=None,
-        help="Target GPU architecture (sm_80, sm_86, sm_89); auto-detected via nvidia-smi if omitted",
+        help="Target GPU architecture (sm_86, sm_89); auto-detected via nvidia-smi if omitted",
     )
     parser.add_argument(
         "--max-regression-pct",

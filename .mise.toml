@@ -101,7 +101,7 @@ depends = ["dashboard-build"]
 run = "cargo llvm-cov --features cuda --lib --html"
 
 [tasks."test-prep"]
-description = "Verify and download pinned core test checkpoints (4B FP16, 4B DFlash2)"
+description = "Verify and download pinned core test checkpoints (4B FP16/HGPTQ, SenseNova-Loop-9B DFlash2)"
 run = "python3 tools/prep_test_models.py"
 
 [tasks."test-prep-all"]
@@ -171,7 +171,7 @@ run = """
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --compare-tp2
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --image rgb://https://warp34.test/sample.ppm --compare-tp2
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative mtp --mtp-k 3 --compare-tp2
-./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 --prompt "$(printf '<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n')" --compare-tp2
+./target/release/warp34 dump-diff --offline --model nchapman/SenseNova-Loop-9B-W4A16-HGPTQ --kv-format tq4 --speculative dflash2 --draft-model nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ --prompt "$(printf '<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n')" --compare-tp2
 ./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2
 ./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2
 """
@@ -181,16 +181,15 @@ description = "Run warp34 greedy-diff with boundary-anchored TQ4, lossless specu
 depends = ["build"]
 run = """
 ./target/release/warp34 greedy-diff --offline --model Qwen/Qwen3.5-4B --golden tools/oracle/goldens/4B --max-prompts 4 --max-tokens 32 --kv-format tq4 --speculative mtp --mtp-k 3 --verify-lossless --verify-radix-warm
-./target/release/warp34 greedy-diff --offline --model Qwen/Qwen3.5-4B --golden tools/oracle/goldens/4B --max-prompts 4 --max-tokens 32 --kv-format tq4 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 --verify-lossless --verify-radix-warm
 """
 
 [tasks."bench-all"]
-description = "Run multi-stage warp34 bench (decode + radix + 2-turn multi-client scheduler + vision) across 4B, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next (plain, MTP-3, DFlash2)"
+description = "Run multi-stage warp34 bench (decode + radix + 2-turn multi-client scheduler + vision) across 4B, SenseNova-Loop-9B, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next (plain, MTP-3, DFlash2)"
 depends = ["build"]
 run = """
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --stage all --kv-format tq4 --prompt-len 128 --gen-len 128 --batch-size 8
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --stage all --kv-format tq4 --prompt-len 128 --gen-len 128 --batch-size 8 --speculative mtp --mtp-k 3
-./target/release/warp34 bench --offline --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --stage all --kv-format tq4 --prompt-len 128 --gen-len 128 --batch-size 8 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2
+./target/release/warp34 bench --offline --model nchapman/SenseNova-Loop-9B-W4A16-HGPTQ --stage all --kv-format tq4 --prompt-len 128 --gen-len 128 --batch-size 8 --speculative dflash2 --draft-model nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 2 --stage all --kv-format tq4 --kv-pages 512 --prompt-len 64 --gen-len 64 --batch-size 8
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 2 --stage all --kv-format tq4 --kv-pages 512 --prompt-len 64 --gen-len 64 --batch-size 8 --speculative mtp --mtp-k 3
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 2 --stage all --kv-format tq4 --kv-pages 512 --prompt-len 64 --gen-len 64 --batch-size 8 --speculative dflash2 --draft-model nchapman/Qwen3.8-27B-DFlash2-W4A16-HGPTQ
@@ -214,12 +213,12 @@ python3 tools/check_long_context_scaling.py --preset qwen38-27b --topologies tp2
 """
 
 [tasks."bench-gate"]
-description = "Run 4B benchmark regression gate (Plain vs MTP-3 vs DFlash2, synthetic vs realistic prompts) and render Markdown comparison table"
+description = "Run quick benchmark regression gate (4B Plain/MTP-3 + SenseNova-Loop-9B DFlash2) and render Markdown comparison table"
 depends = ["build"]
 run = "python3 tools/check_bench_regressions.py --live --suite quick --strict"
 
 [tasks."bench-gate-full"]
-description = "Run full benchmark regression gate across 4B, 9B+LoRA, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next"
+description = "Run full benchmark regression gate across 4B, 9B+LoRA, SenseNova-Loop-9B, 27B, 35B-A3B MoE, and Qwen3.8-Flash-Next"
 depends = ["build"]
 run = "python3 tools/check_bench_regressions.py --live --suite full --strict"
 
@@ -229,6 +228,5 @@ depends = ["build"]
 run = """
 ./target/release/warp34 profile-diff --live --preset vllm_4b_tp1_decode --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --tp 1 --kv-format tq4
 ./target/release/warp34 profile-diff --live --preset vllm_4b_tp1_mtp_k3 --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --tp 1 --kv-format tq4 --speculative mtp --mtp-k 3
-./target/release/warp34 profile-diff --live --preset sglang_4b_tp1_dflash2_m16 --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --tp 1 --kv-format tq4 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2
 ./target/release/warp34 profile-diff --live --preset vllm_35b_moe_tp2_decode --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --tp 2 --kv-format tq4 --kv-pages 128
 """
