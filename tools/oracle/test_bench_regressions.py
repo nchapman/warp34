@@ -32,14 +32,18 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertEqual(cases["4b_tp1_mtp_realistic"]["speculative"], "mtp")
         self.assertEqual(cases["4b_tp1_mtp_realistic"]["prompt_source"], "realistic")
         self.assertIn("--realistic-prompt", cases["4b_tp1_mtp_realistic"]["extra_args"])
-        self.assertEqual(cases["4b_tp1_dflash2_realistic"]["speculative"], "dflash2")
-        self.assertEqual(cases["4b_tp1_dflash2_realistic"]["prompt_source"], "realistic")
+        self.assertEqual(cases["sensenova_9b_tp1_dflash2_synth"]["speculative"], "dflash2")
+        self.assertEqual(cases["27b_tp2_dflash2_synth"]["speculative"], "dflash2")
+        self.assertNotIn("4b_tp1_dflash2_synth", cases)
+        self.assertNotIn("4b_tp1_dflash2_realistic", cases)
+        self.assertNotIn("4b_tp2_dflash2_synth", cases)
 
     def test_normalize_arch_accepts_common_formats(self) -> None:
         self.assertEqual(bench_reg.normalize_arch("8.6"), "sm_86")
         self.assertEqual(bench_reg.normalize_arch("sm_86"), "sm_86")
         self.assertEqual(bench_reg.normalize_arch("89"), "sm_89")
-        self.assertEqual(bench_reg.normalize_arch("8.0"), "sm_80")
+        with self.assertRaises(ValueError):
+            bench_reg.normalize_arch("8.0")
         with self.assertRaises(ValueError):
             bench_reg.normalize_arch("sm_75")
 
@@ -55,19 +59,19 @@ class BenchRegressionsTests(unittest.TestCase):
                 "speculative": "mtp",
                 "prompt_source": "synthetic",
                 "mean_accepted_drafts": 2.97,
-                "prefill_tok_per_s": 6610.0,
-                "decode_tok_per_s": 589.4,
+                "prefill_tok_per_s": 9352.5,
+                "decode_tok_per_s": 588.6,
             },
             "radix": {
-                "ttft_speedup_x": 4.81,
+                "ttft_speedup_x": 4.71,
                 "lossless_parity": True,
             },
             "scheduler": {
-                "aggregate_decode_tok_per_s": 1350.4,
-                "total_tok_per_s": 5739.2,
+                "aggregate_decode_tok_per_s": 1334.4,
+                "total_tok_per_s": 5671.3,
             },
             "vision": {
-                "ttft_speedup_x": 2.40,
+                "ttft_speedup_x": 2.35,
                 "lossless_parity": True,
                 "content_hash_isolated": True,
             },
@@ -164,15 +168,17 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertIn("--active-lora", cmd_lora)
         self.assertIn("cai", cmd_lora)
 
-    def test_multi_arch_baselines_cover_sm80_sm86_sm89(self) -> None:
+    def test_multi_arch_baselines_cover_sm86_sm89(self) -> None:
         cases = self.baselines["cases"]
         multi_arch_cases = (
             "4b_tp1_plain",
             "4b_tp1_mtp_synth",
-            "4b_tp1_dflash2_synth",
             "4b_tp2_plain",
             "4b_tp2_mtp_synth",
-            "4b_tp2_dflash2_synth",
+            "9b_tp1_lora_heretic",
+            "sensenova_9b_tp1_plain",
+            "sensenova_9b_tp1_mtp_synth",
+            "sensenova_9b_tp1_dflash2_synth",
             "27b_tp2_plain",
             "27b_tp2_mtp_synth",
             "27b_tp2_dflash2_synth",
@@ -182,9 +188,10 @@ class BenchRegressionsTests(unittest.TestCase):
         )
         for cid in multi_arch_cases:
             hw = cases[cid]["hardware"]
-            for arch in ("sm_80", "sm_86", "sm_89"):
+            for arch in ("sm_86", "sm_89"):
                 self.assertIn(arch, hw, f"{cid} missing {arch} baseline")
                 self.assertGreater(hw[arch]["decode_tok_per_s"], 0.0)
+            self.assertNotIn("sm_80", hw, f"{cid} should not carry dropped sm_80 baseline")
 
 
 if __name__ == "__main__":

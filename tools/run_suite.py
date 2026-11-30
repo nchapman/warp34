@@ -134,11 +134,7 @@ def build_oracle_greedy_shell_cmd() -> str:
     return (
         "./target/release/warp34 greedy-diff --offline --model Qwen/Qwen3.5-4B "
         "--golden tools/oracle/goldens/4B --max-prompts 4 --max-tokens 32 "
-        "--kv-format tq4 --speculative mtp --mtp-k 3 --verify-lossless --verify-radix-warm && "
-        "./target/release/warp34 greedy-diff --offline --model Qwen/Qwen3.5-4B "
-        "--golden tools/oracle/goldens/4B --max-prompts 4 --max-tokens 32 "
-        "--kv-format tq4 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 "
-        "--verify-lossless --verify-radix-warm"
+        "--kv-format tq4 --speculative mtp --mtp-k 3 --verify-lossless --verify-radix-warm"
     )
 
 
@@ -147,7 +143,7 @@ def build_oracle_dump_shell_cmd() -> str:
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --image rgb://https://warp34.test/sample.ppm --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative mtp --mtp-k 3 --compare-tp2 && "
-        "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 --prompt \"$(printf '<|im_start|>user\\nWhat is the capital of France?<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n')\" --compare-tp2 && "
+        "./target/release/warp34 dump-diff --offline --model nchapman/SenseNova-Loop-9B-W4A16-HGPTQ --kv-format tq4 --speculative dflash2 --draft-model nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ --prompt \"$(printf '<|im_start|>user\\nWhat is the capital of France?<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n')\" --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2"
     )

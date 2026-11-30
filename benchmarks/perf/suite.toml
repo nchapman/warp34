@@ -61,18 +61,6 @@ launch_command = "CUDA_VISIBLE_DEVICES=0 ./target/release/warp34 serve --model n
 request_overrides = {chat_template_kwargs = {enable_thinking = false}}
 
 [[engines]]
-id = "warp34-4b-tp1-dflash2"
-engine = "warp34"
-version = "unknown"
-model = "nchapman/Qwen3.5-4B-W4A16-HGPTQ"
-base_url = "http://127.0.0.1:8000/v1"
-weight_format = "HGPTQ-W4A16"
-kv_format = "tq4"
-speculation = "dflash2"
-launch_command = "CUDA_VISIBLE_DEVICES=0 ./target/release/warp34 serve --model nchapman/Qwen3.5-4B-W4A16-HGPTQ --speculative dflash2 --draft-model nchapman/Qwen3.5-4B-DFlash2 --kv-format tq4 --kv-pages 4096 --max-num-seqs 8 --port 8000"
-request_overrides = {chat_template_kwargs = {enable_thinking = false}}
-
-[[engines]]
 id = "warp34-27b-tp1-mtp3"
 engine = "warp34"
 version = "unknown"
