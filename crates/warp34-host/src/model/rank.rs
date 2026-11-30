@@ -55,6 +55,12 @@ pub struct Qwen3_5ModelRank {
     pub local_vocab_size: usize,
     pub vocab_offset: usize,
     pub layers: Vec<DecoderLayerWeights>,
+    /// Ordered physical layer indices executed per forward pass (`0..num_hidden_layers` for
+    /// non-looped models; repeated `[start..end)` for `SenseNova-Loop`).
+    pub execution_plan: Vec<usize>,
+    /// Per-execution-step ordinal into `kv_pool.layers` (for full attention) or
+    /// `state_pool.layers` (for linear attention), giving each loop visit an independent cache slot.
+    pub exec_cache_ordinals: Vec<usize>,
     pub kv_pool: KvPool,
     pub state_pool: StateBundlePool,
     pub checkpoint_pool: Option<crate::cache::GdnCheckpointPool>,
@@ -74,6 +80,7 @@ pub struct Qwen3_5ModelRank {
     pub aux_join_event: crate::cuda::CudaEvent,
     pub capacity_plan: CapacityPlan,
     pub tap_layer_ids: Vec<usize>,
+    pub tap_final_postnorm: bool,
     pub tap_aux_bf16: Option<DeviceBuffer>,
     /// Selected-row local-vocabulary logits for native processed verification.
     pub speculative_logits: Option<DeviceBuffer>,
@@ -377,6 +384,8 @@ pub(super) struct PrePoolModelRank {
     vocab_offset: usize,
     full_attn_layer_ids: Vec<usize>,
     gdn_layer_ids: Vec<usize>,
+    execution_plan: Vec<usize>,
+    exec_cache_ordinals: Vec<usize>,
     weight_arena: DeviceArena,
     scratch_arena: DeviceArena,
     batch_meta_arena: DeviceArena,
@@ -659,6 +668,8 @@ impl Qwen3_5ModelRank {
             }
             let is_replicated = name.contains("norm.")
                 || name.contains("hyper_connection")
+                || name.contains(".mhc_attn.")
+                || name.contains(".mhc_ffn.")
                 || name.contains(".ple.")
                 || name.contains(".indexer.")
                 || name.ends_with(".mlp.gate.weight")
@@ -695,7 +706,10 @@ impl Qwen3_5ModelRank {
                     }
                 }
                 "F32" => {
-                    if name.ends_with(".A_log") {
+                    if name.ends_with(".A_log")
+                        || name.contains(".mhc_attn.")
+                        || name.contains(".mhc_ffn.")
+                    {
                         info.num_elems().saturating_mul(4)
                     } else {
                         info.num_elems().saturating_mul(2)
@@ -1146,13 +1160,9 @@ impl Qwen3_5ModelRank {
             .unwrap_or(262_144)
             .clamp(DEFAULT_TARGET_KV_PAGES * 16, max_cap_tokens);
         let max_target_pages = ((max_model_context_tokens / 16) & !63).max(DEFAULT_TARGET_KV_PAGES);
-        let dflash_max_plan = if let Some(draft) = dflash_draft_dir {
-            let bound_pages = requested_kv_pages.unwrap_or(max_target_pages);
-            let tokens = bound_pages
-                .checked_mul(16)
-                .ok_or_else(|| loader_err("DFlash context capacity overflow"))?;
+        let dflash_budget = if let Some(draft) = dflash_draft_dir {
             Some(
-                crate::dflash::serving_reserve(draft, cfg, tp_size, tokens).map_err(|e| {
+                crate::dflash::DFlashReserveBudget::load(draft, cfg, tp_size).map_err(|e| {
                     loader_err_ctx(
                         "DFlash2 memory preflight",
                         format!("{}: {e}", draft.display()),
@@ -1162,8 +1172,7 @@ impl Qwen3_5ModelRank {
         } else {
             None
         };
-        let dflash_res_upper = dflash_max_plan.as_ref().map_or(0, |p| p.resident_bytes);
-        let dflash_slots_upper = dflash_max_plan.as_ref().map_or(0, |p| p.min_state_slots);
+        let dflash_slots_upper = dflash_budget.as_ref().map_or(0, |b| b.min_state_slots);
 
         let eval_candidate = |policy: KvFormatPolicy, pages: usize, auto_mode: bool| {
             let raw_est = if tp_size == 1
@@ -1173,6 +1182,10 @@ impl Qwen3_5ModelRank {
                 raw_est_extreme
             } else {
                 raw_est_default
+            };
+            let dflash_res = match &dflash_budget {
+                Some(budget) => budget.resident_bytes_for_pages(pages).ok()?,
+                None => 0,
             };
             evaluate_serving_kv_candidate_budget(
                 cfg,
@@ -1188,7 +1201,7 @@ impl Qwen3_5ModelRank {
                 native_mtp,
                 mtp_experts_w4,
                 archive_has_vision,
-                dflash_res_upper,
+                dflash_res,
                 dflash_slots_upper,
                 lora_reserve,
                 auto_mode,
@@ -1279,18 +1292,11 @@ impl Qwen3_5ModelRank {
                 )
             });
 
-        let (final_dflash_reserve, final_dflash_slots) = if let Some(draft) = dflash_draft_dir {
-            let tokens = fitted_pages
-                .checked_mul(16)
-                .ok_or_else(|| loader_err("DFlash context capacity overflow"))?;
-            let plan =
-                crate::dflash::serving_reserve(draft, cfg, tp_size, tokens).map_err(|e| {
-                    loader_err_ctx(
-                        "DFlash2 memory preflight",
-                        format!("{}: {e}", draft.display()),
-                    )
-                })?;
-            (plan.resident_bytes, plan.min_state_slots)
+        let (final_dflash_reserve, final_dflash_slots) = if let Some(budget) = &dflash_budget {
+            let res = budget
+                .resident_bytes_for_pages(fitted_pages)
+                .map_err(|e| loader_err_ctx("DFlash2 memory preflight", e.to_string()))?;
+            (res, budget.min_state_slots)
         } else {
             (0, 0)
         };
@@ -1718,6 +1724,53 @@ impl Qwen3_5ModelRank {
                     } else {
                         None
                     };
+                    let mhc = if let Some(mhc_cfg) = cfg.mhc
+                        && layer_id >= mhc_cfg.start
+                        && layer_id < mhc_cfg.end
+                    {
+                        let load_mhc_router = |suffix: &str,
+                                               arena: &mut DeviceArena,
+                                               ring: &mut crate::cuda::PinnedUploadRing|
+                         -> Result<(u64, u64)> {
+                            let w_key = archive
+                                .resolve_name(&format!("{pfx}.{suffix}.weight"))
+                                .ok_or_else(|| loader_err("missing mhc router weight"))?;
+                            let b_key = archive
+                                .resolve_name(&format!("{pfx}.{suffix}.bias"))
+                                .ok_or_else(|| loader_err("missing mhc router bias"))?;
+                            let w = archive
+                                .read_f32(&w_key)
+                                .map_err(|_| loader_err("read mhc router weight"))?;
+                            let b = archive
+                                .read_f32(&b_key)
+                                .map_err(|_| loader_err("read mhc router bias"))?;
+                            let out_dim = 2 * mhc_cfg.streams
+                                + if mhc_cfg.fixed_identity {
+                                    0
+                                } else {
+                                    mhc_cfg.streams * mhc_cfg.streams
+                                };
+                            let expected_w = out_dim * mhc_cfg.streams * cfg.hidden_size;
+                            if w.len() != expected_w || b.len() != out_dim {
+                                return Err(loader_err("unexpected mhc router tensor shape"));
+                            }
+                            let w_ptr = ring.upload_slice(arena, &w, &stream)?;
+                            let b_ptr = ring.upload_slice(arena, &b, &stream)?;
+                            Ok((w_ptr, b_ptr))
+                        };
+                        let (attn_weight_ptr, attn_bias_ptr) =
+                            load_mhc_router("mhc_attn", &mut weight_arena, &mut upload_ring)?;
+                        let (ffn_weight_ptr, ffn_bias_ptr) =
+                            load_mhc_router("mhc_ffn", &mut weight_arena, &mut upload_ring)?;
+                        Some(MhcLayerWeights {
+                            attn_weight_ptr,
+                            attn_bias_ptr,
+                            ffn_weight_ptr,
+                            ffn_bias_ptr,
+                        })
+                    } else {
+                        None
+                    };
 
                     let block = match preloaded.attn {
                         PreloadedAttnShards::FullAttention { qkv_shard, o_shard } => {
@@ -1911,6 +1964,7 @@ impl Qwen3_5ModelRank {
                     layers.push(DecoderLayerWeights {
                         layer_id,
                         residual,
+                        mhc,
                         ple,
                         block,
                         ffn,
@@ -1931,6 +1985,27 @@ impl Qwen3_5ModelRank {
         stream.synchronize()?;
         aux_stream.synchronize()?;
 
+        // Build virtual execution plan & independent per-visit KV/GDN cache ordinals.
+        // For non-looped models `execution_plan == 0..num_hidden_layers`, preserving exact 1:1 ordinals.
+        let execution_plan = cfg.execution_plan();
+        let mut exec_cache_ordinals = Vec::with_capacity(execution_plan.len());
+        let mut exec_full_attn_layer_ids = Vec::new();
+        let mut exec_gdn_layer_ids = Vec::new();
+        for (exec_idx, &phys_idx) in execution_plan.iter().enumerate() {
+            match cfg.layer_types[phys_idx] {
+                LayerKind::FullAttention => {
+                    exec_cache_ordinals.push(exec_full_attn_layer_ids.len());
+                    exec_full_attn_layer_ids.push(exec_idx);
+                }
+                LayerKind::LinearAttention => {
+                    exec_cache_ordinals.push(exec_gdn_layer_ids.len());
+                    exec_gdn_layer_ids.push(exec_idx);
+                }
+            }
+        }
+        full_attn_layer_ids = exec_full_attn_layer_ids;
+        gdn_layer_ids = exec_gdn_layer_ids;
+
         Ok(PrePoolModelRank {
             rank,
             tp_size,
@@ -1950,6 +2025,8 @@ impl Qwen3_5ModelRank {
             vocab_offset,
             full_attn_layer_ids,
             gdn_layer_ids,
+            execution_plan,
+            exec_cache_ordinals,
             weight_arena,
             scratch_arena,
             batch_meta_arena,
@@ -2001,6 +2078,8 @@ impl PrePoolModelRank {
             vocab_offset,
             full_attn_layer_ids,
             gdn_layer_ids,
+            execution_plan,
+            exec_cache_ordinals,
             weight_arena,
             scratch_arena,
             batch_meta_arena,
@@ -2383,6 +2462,8 @@ impl PrePoolModelRank {
             local_vocab_size,
             vocab_offset,
             layers,
+            execution_plan,
+            exec_cache_ordinals,
             kv_pool,
             state_pool,
             checkpoint_pool,
@@ -2402,6 +2483,7 @@ impl PrePoolModelRank {
             aux_join_event,
             capacity_plan,
             tap_layer_ids: Vec::new(),
+            tap_final_postnorm: false,
             tap_aux_bf16: None,
             speculative_logits: None,
             speculative_logits_rows: 0,

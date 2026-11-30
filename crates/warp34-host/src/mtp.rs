@@ -1126,6 +1126,7 @@ impl Qwen3_5MtpRank {
         Self::default_batch_slot_count(self.all_pages.len())
     }
     pub fn reset_batch_slot_count(&mut self) {
+        self.clear_all_propose_graphs();
         self.active_batch_slots = self.max_batch_slot_count();
         self.slot_page_offsets =
             Self::uniform_slot_page_offsets(self.all_pages.len(), self.active_batch_slots);
@@ -1288,15 +1289,24 @@ impl Qwen3_5MtpRank {
     /// Dynamically reconfigures the per-slot page partition across `new_slot_pages.len()` slots
     /// (supporting both uniform power-of-two partitions and demand-sized asymmetric partitions)
     /// while relocating resident KV pages in-place on device in 2 conflict-free passes.
-    pub fn reconfigure_batch_slot_pages(
+    /// `slot_sources[new_s]` optionally specifies the strictly increasing source slot index
+    /// `old_s` whose KV state moves into `new_s` (identity when `None`), allowing order-preserving
+    /// compaction + resize in a single non-truncating pass.
+    pub fn reconfigure_batch_slot_pages_from(
         &mut self,
         target: &Qwen3_5ModelRank,
         new_slot_pages: &[usize],
+        slot_sources: Option<&[Option<usize>]>,
     ) -> Result<()> {
         let max_slots = self.max_batch_slot_count();
         let new_slot_count = new_slot_pages.len();
         if !(2..=max_slots).contains(&new_slot_count) || !new_slot_count.is_power_of_two() {
             return Err(loader_err("invalid MTP batch slot count"));
+        }
+        if let Some(srcs) = slot_sources
+            && srcs.len() != new_slot_count
+        {
+            return Err(loader_err("invalid MTP slot_sources length"));
         }
         let total_pages: usize = new_slot_pages.iter().sum();
         if total_pages > self.all_pages.len() || new_slot_pages.iter().any(|&p| p * 16 < 32) {
@@ -1309,7 +1319,15 @@ impl Qwen3_5MtpRank {
             acc += p;
         }
         let old_slot_count = self.active_batch_slots;
-        if new_slot_count == old_slot_count && new_offsets == self.slot_page_offsets {
+        let is_identity_sources = slot_sources.is_none_or(|srcs| {
+            srcs.iter()
+                .enumerate()
+                .all(|(s, src)| *src == (s < old_slot_count).then_some(s))
+        });
+        if new_slot_count == old_slot_count
+            && new_offsets == self.slot_page_offsets
+            && is_identity_sources
+        {
             return Ok(());
         }
         if !self.batch_mode {
@@ -1319,46 +1337,65 @@ impl Qwen3_5MtpRank {
         }
         self.slot_state[self.active_slot] = (self.len, self.committed);
         let old_offsets = self.slot_page_offsets;
-        let copy_slots = old_slot_count.min(new_slot_count);
-        for (s, &new_pages) in new_slot_pages.iter().enumerate().take(copy_slots) {
-            let max_toks = new_pages * 16;
-            let (len, comm) = self.slot_state[s];
-            let clamped = len.min(max_toks);
-            self.slot_state[s] = (clamped, comm.min(clamped));
+        let old_state = self.slot_state;
+
+        let mut sources = [None; MAX_MTP_BATCH_SLOTS];
+        let mut prev_old: Option<usize> = None;
+        for s in 0..new_slot_count {
+            let src = match slot_sources {
+                Some(srcs) => srcs[s],
+                None => (s < old_slot_count).then_some(s),
+            };
+            if let Some(old_s) = src {
+                if old_s >= old_slot_count {
+                    return Err(loader_err("MTP slot_sources index out of range"));
+                }
+                if prev_old.is_some_and(|p| old_s <= p) {
+                    return Err(loader_err("MTP slot_sources must be strictly increasing"));
+                }
+                prev_old = Some(old_s);
+            }
+            sources[s] = src;
         }
-        for s in copy_slots..MAX_MTP_BATCH_SLOTS {
-            self.slot_state[s] = (0, 0);
+
+        let mut new_state = [(0usize, 0usize); MAX_MTP_BATCH_SLOTS];
+        for (s, &new_pages) in new_slot_pages.iter().enumerate() {
+            if let Some(old_s) = sources[s] {
+                let max_toks = new_pages * 16;
+                let (len, comm) = old_state[old_s];
+                let clamped = len.min(max_toks);
+                new_state[s] = (clamped, comm.min(clamped));
+            }
         }
         // Pass 1: left-movers (`new_start < old_start`) in ascending slot order.
-        for s in 0..copy_slots {
-            let old_start = old_offsets[s];
+        for s in 0..new_slot_count {
+            let Some(old_s) = sources[s] else {
+                continue;
+            };
+            let old_start = old_offsets[old_s];
             let new_start = new_offsets[s];
             if new_start < old_start {
-                let old_pages = old_offsets[s + 1] - old_start;
+                let old_pages = old_offsets[old_s + 1] - old_start;
                 let new_pages = new_offsets[s + 1] - new_start;
-                let pages = self.slot_state[s]
-                    .0
-                    .div_ceil(16)
-                    .min(old_pages)
-                    .min(new_pages);
+                let pages = new_state[s].0.div_ceil(16).min(old_pages).min(new_pages);
                 self.copy_page_range_d2d(target, old_start, new_start, pages)?;
             }
         }
         // Pass 2: right-movers (`new_start > old_start`) in descending slot order.
-        for s in (0..copy_slots).rev() {
-            let old_start = old_offsets[s];
+        for s in (0..new_slot_count).rev() {
+            let Some(old_s) = sources[s] else {
+                continue;
+            };
+            let old_start = old_offsets[old_s];
             let new_start = new_offsets[s];
             if new_start > old_start {
-                let old_pages = old_offsets[s + 1] - old_start;
+                let old_pages = old_offsets[old_s + 1] - old_start;
                 let new_pages = new_offsets[s + 1] - new_start;
-                let pages = self.slot_state[s]
-                    .0
-                    .div_ceil(16)
-                    .min(old_pages)
-                    .min(new_pages);
+                let pages = new_state[s].0.div_ceil(16).min(old_pages).min(new_pages);
                 self.copy_page_range_d2d(target, old_start, new_start, pages)?;
             }
         }
+        self.slot_state = new_state;
         self.clear_all_propose_graphs();
         self.active_batch_slots = new_slot_count;
         self.slot_page_offsets = new_offsets;
@@ -1370,6 +1407,13 @@ impl Qwen3_5MtpRank {
         self.pages_dev = self.all_pages_dev + (start * 4) as u64;
         self.capacity = (end - start) * 16;
         Ok(())
+    }
+    pub fn reconfigure_batch_slot_pages(
+        &mut self,
+        target: &Qwen3_5ModelRank,
+        new_slot_pages: &[usize],
+    ) -> Result<()> {
+        self.reconfigure_batch_slot_pages_from(target, new_slot_pages, None)
     }
     /// Dynamically adjusts `active_batch_slots` (`16 <-> 8 <-> 4 <-> 2`) to a uniform
     /// per-slot partition `total_capacity / new_slot_count`.
@@ -1509,6 +1553,14 @@ impl Qwen3_5MtpRank {
         dst_slot: usize,
         tokens: usize,
     ) -> Result<()> {
+        if src_slot >= self.active_batch_slots || dst_slot >= self.active_batch_slots {
+            return Err(loader_err("MTP copy_kv_from_slot slot out of range"));
+        }
+        if tokens > self.slot_capacity(dst_slot) {
+            return Err(loader_err(
+                "MTP copy_kv_from_slot exceeds destination slot capacity",
+            ));
+        }
         let src_pages = self.slot_page_count(src_slot);
         let dst_pages = self.slot_page_count(dst_slot);
         let pages_to_copy = tokens.div_ceil(16).min(src_pages).min(dst_pages);
@@ -1578,7 +1630,7 @@ impl Qwen3_5MtpRank {
         if self.len != self.committed {
             return Err(loader_err("truncate provisional MTP rows before ingest"));
         }
-        if next_tokens.len() > self.capacity - self.len
+        if self.len.saturating_add(next_tokens.len()) > self.capacity
             || next_tokens
                 .iter()
                 .any(|&id| id < 0 || id as usize >= target.cfg.vocab_size)

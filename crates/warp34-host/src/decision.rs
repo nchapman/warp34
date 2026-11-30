@@ -587,6 +587,9 @@ impl DecisionModelProfile {
             cfg.midloop.clone()
         };
         let has_midloop = midloop.iter().any(|&(_, _, passes)| passes > 1);
+        if has_midloop && (cfg.loop_settings.is_some() || cfg.mhc.is_some()) {
+            return Err("code_readout: midloop is not supported on looped/mHC models".to_string());
+        }
         let prefix_bidir = dc
             .get("prefix_bidir")
             .and_then(Value::as_bool)

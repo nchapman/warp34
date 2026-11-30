@@ -1975,3 +1975,222 @@ fn fused_hc_combine_tap_rmsnorm_matches_unfused_zero_ulp() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::cognitive_complexity)]
+fn test_mhc_route_and_merge_gpu_parity() {
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let scratch = DeviceBuffer::alloc(0, 1024 * 1024).unwrap();
+    let ex = stream.exec(scratch.addr(), 1024 * 1024);
+    let iterations = 20usize;
+
+    for &(num_tokens, hidden, streams, fixed_identity, use_mask, with_leave, pre_scale) in &[
+        (1usize, 4096usize, 2usize, false, false, false, 1.0f32),
+        (1, 4096, 2, false, false, true, 1.0),
+        (3, 128, 2, false, false, false, 1.0),
+        (3, 128, 2, true, false, true, 0.5),
+        (3, 300, 2, false, true, true, 1.0),
+        (3, 128, 2, false, true, false, 1.0),
+        (3, 128, 4, false, false, true, 1.0),
+        (2, 256, 4, true, false, true, 0.75),
+        (12, 256, 2, false, false, true, 1.0),
+    ] {
+        let flat = streams * hidden;
+        let out_dim = 2 * streams + if fixed_identity { 0 } else { streams * streams };
+        let res_f16: Vec<u16> = (0..num_tokens * flat)
+            .map(|i| f32_to_f16((((i * 17 + 3) % 61) as f32 - 30.0) * 0.05))
+            .collect();
+        let branch_in_f16: Vec<u16> = (0..num_tokens * hidden)
+            .map(|i| f32_to_f16((((i * 13 + 7) % 53) as f32 - 26.0) * 0.04))
+            .collect();
+        let weight: Vec<f32> = (0..out_dim * flat)
+            .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let bias: Vec<f32> = (0..out_dim)
+            .map(|i| ((i as f32) - (out_dim as f32) * 0.5) * 0.15)
+            .collect();
+        let mask: Vec<u8> = (0..num_tokens).map(|t| u8::from(t % 2 == 0)).collect();
+
+        let d_res = dev_from_slice(&res_f16, &stream);
+        let d_branch_in = dev_from_slice(&branch_in_f16, &stream);
+        let d_w = dev_from_slice(&weight, &stream);
+        let d_b = dev_from_slice(&bias, &stream);
+        let d_mask = dev_from_slice(&mask, &stream);
+        let d_branch_out = DeviceBuffer::alloc(0, num_tokens * hidden * 2).unwrap();
+        let d_post = DeviceBuffer::alloc(0, num_tokens * streams * 4).unwrap();
+        let d_mix = DeviceBuffer::alloc(0, num_tokens * streams * streams * 4).unwrap();
+        let d_leave = DeviceBuffer::alloc(0, num_tokens * hidden * 2).unwrap();
+
+        let mask_ptr = if use_mask { d_mask.addr() } else { 0 };
+        gpu_ops::mhc_route_and_pre_f16(
+            &ex,
+            d_res.addr(),
+            d_w.addr(),
+            d_b.addr(),
+            d_branch_out.addr(),
+            d_post.addr(),
+            d_mix.addr(),
+            mask_ptr,
+            num_tokens,
+            streams,
+            hidden,
+            iterations,
+            fixed_identity,
+            pre_scale,
+        )
+        .unwrap();
+        gpu_ops::mhc_merge_f16(
+            &ex,
+            d_res.addr(),
+            d_branch_in.addr(),
+            d_post.addr(),
+            d_mix.addr(),
+            if with_leave { d_leave.addr() } else { 0 },
+            mask_ptr,
+            num_tokens,
+            streams,
+            hidden,
+        )
+        .unwrap();
+
+        let h_branch_out: Vec<u16> = dev_to_vec(&d_branch_out, num_tokens * hidden, &stream);
+        let h_post: Vec<f32> = dev_to_vec(&d_post, num_tokens * streams, &stream);
+        let h_mix: Vec<f32> = dev_to_vec(&d_mix, num_tokens * streams * streams, &stream);
+        let h_res_out: Vec<u16> = dev_to_vec(&d_res, num_tokens * flat, &stream);
+        let h_leave: Vec<u16> = dev_to_vec(&d_leave, num_tokens * hidden, &stream);
+
+        // CPU FP32 reference matching SenseNova-Loop `ManifoldHyperConnection`.
+        for tok in 0..num_tokens {
+            if use_mask && mask[tok] == 0 {
+                for d in 0..hidden {
+                    assert_eq!(h_branch_out[tok * hidden + d], f32_to_f16(0.0));
+                    if with_leave {
+                        assert_eq!(h_leave[tok * hidden + d], f32_to_f16(0.0));
+                    }
+                }
+                if !with_leave {
+                    for k in 0..flat {
+                        assert_eq!(h_res_out[tok * flat + k], f32_to_f16(0.0));
+                    }
+                }
+                continue;
+            }
+            let src = &res_f16[tok * flat..(tok + 1) * flat];
+            let sum_sq: f32 = src
+                .iter()
+                .map(|&v| {
+                    let x = f16_to_f32(v);
+                    x * x
+                })
+                .sum();
+            let inv_rms = 1.0f32 / (sum_sq / (flat as f32) + 1e-6f32).sqrt();
+            let mut logits = vec![0.0f32; out_dim];
+            for o in 0..out_dim {
+                let mut acc = 0.0f32;
+                for k in 0..flat {
+                    acc += f16_to_f32(src[k]) * inv_rms * weight[o * flat + k];
+                }
+                logits[o] = acc + bias[o];
+            }
+            let pre: Vec<f32> = (0..streams)
+                .map(|s| f16_to_f32(f32_to_f16(1.0 / (1.0 + (-logits[s]).exp()))))
+                .collect();
+            let post: Vec<f32> = (0..streams)
+                .map(|s| 2.0 / (1.0 + (-logits[streams + s]).exp()))
+                .collect();
+            let mix: Vec<f32> = if fixed_identity {
+                (0..streams * streams)
+                    .map(|idx| {
+                        if idx / streams == idx % streams {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            } else {
+                let mut m = logits[2 * streams..].to_vec();
+                for _ in 0..iterations {
+                    for i in 0..streams {
+                        let mx = (0..streams)
+                            .map(|j| m[i * streams + j])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let lse = mx
+                            + (0..streams)
+                                .map(|j| (m[i * streams + j] - mx).exp())
+                                .sum::<f32>()
+                                .ln();
+                        for j in 0..streams {
+                            m[i * streams + j] -= lse;
+                        }
+                    }
+                    for j in 0..streams {
+                        let mx = (0..streams)
+                            .map(|i| m[i * streams + j])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let lse = mx
+                            + (0..streams)
+                                .map(|i| (m[i * streams + j] - mx).exp())
+                                .sum::<f32>()
+                                .ln();
+                        for i in 0..streams {
+                            m[i * streams + j] -= lse;
+                        }
+                    }
+                }
+                m.into_iter().map(f32::exp).collect()
+            };
+
+            for s in 0..streams {
+                assert!(
+                    (h_post[tok * streams + s] - post[s]).abs() < 1e-4,
+                    "post mismatch S={streams} fixed={fixed_identity}"
+                );
+            }
+            for idx in 0..streams * streams {
+                assert!(
+                    (h_mix[tok * streams * streams + idx] - mix[idx]).abs() < 1e-4,
+                    "mix mismatch S={streams} fixed={fixed_identity}"
+                );
+            }
+            for d in 0..hidden {
+                let mut b_ref = 0.0f32;
+                for s in 0..streams {
+                    b_ref += pre[s] * f16_to_f32(src[s * hidden + d]);
+                }
+                let got = f16_to_f32(h_branch_out[tok * hidden + d]);
+                assert!(
+                    (got - b_ref * pre_scale).abs() < 2e-3,
+                    "branch_out mismatch: got={got} ref={b_ref}"
+                );
+
+                let br = f16_to_f32(branch_in_f16[tok * hidden + d]);
+                let mut leave_sum = 0.0f32;
+                for i in 0..streams {
+                    let mut mixed = 0.0f32;
+                    for j in 0..streams {
+                        mixed += mix[i * streams + j] * f16_to_f32(src[j * hidden + d]);
+                    }
+                    let upd = mixed + post[i] * br;
+                    if !with_leave {
+                        let got_r = f16_to_f32(h_res_out[(tok * streams + i) * hidden + d]);
+                        assert!(
+                            (got_r - upd).abs() < 2e-3,
+                            "res_out mismatch: got={got_r} ref={upd}"
+                        );
+                    }
+                    leave_sum += upd;
+                }
+                if with_leave {
+                    let got_l = f16_to_f32(h_leave[tok * hidden + d]);
+                    assert!(
+                        (got_l - leave_sum / (streams as f32)).abs() < 2e-3,
+                        "leave mismatch: got={got_l} ref={}",
+                        leave_sum / (streams as f32)
+                    );
+                }
+            }
+        }
+    }
+}

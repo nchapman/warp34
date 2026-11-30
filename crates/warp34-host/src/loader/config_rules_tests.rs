@@ -128,6 +128,13 @@ fn matching_conflicts_fail_closed_and_ignore_wins() {
     let mut q = fixture();
     q["config_groups"]["group_0"]["targets"] = serde_json::json!(["different"]);
     assert!(parse(&q).unwrap().input_hadamard(name).is_err());
+
+    // Input-only HGPTQ transform metadata (offline weight transform pre-folded) with bfloat16 precision.
+    let mut q = fixture();
+    q["transform_config"]["config_groups"]["v"]["precision"] = serde_json::json!("bfloat16");
+    let input_rule = q["transform_config"]["config_groups"]["v"]["apply"][1].clone();
+    q["transform_config"]["config_groups"]["v"]["apply"] = serde_json::json!([input_rule]);
+    assert_eq!(parse(&q).unwrap().input_hadamard(name).unwrap(), Some(64));
 }
 
 #[test]

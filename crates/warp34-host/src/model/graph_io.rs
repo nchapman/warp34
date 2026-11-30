@@ -421,14 +421,14 @@ impl SpecVerifyGraphIo {
 }
 
 pub const MAX_BATCHED_SPEC_REQS: usize = 8;
-pub const MAX_BATCHED_SPEC_TOKENS: usize = 48;
+pub const MAX_BATCHED_SPEC_TOKENS: usize = 64;
 const BATCHED_SPEC_META_I32_LEN: usize = 4 * MAX_BATCHED_SPEC_TOKENS
     + MAX_BATCHED_SPEC_REQS * MAX_SPEC_VERIFY_TOKENS
     + 2 * MAX_BATCHED_SPEC_REQS * MAX_SPEC_VERIFY_CHECKPOINTS
     + (MAX_BATCHED_SPEC_REQS + 1)
     + 4 * MAX_BATCHED_SPEC_REQS;
 
-/// Multi-request (`B in 2..=8`, `total_tokens <= 48`) speculative verification CUDA Graph I/O.
+/// Multi-request (`B in 2..=8`, `total_tokens <= 64`) speculative verification CUDA Graph I/O.
 /// Reuses `BatchedDecodeGraphIo::block_tables` so zero extra KV block-table VRAM is needed.
 #[cfg(feature = "cuda")]
 pub struct BatchedSpecVerifyGraphIo {
@@ -1382,6 +1382,33 @@ mod tests {
         assert_eq!(
             Io::PINNED_PIPELINE_OUT_OFFSET % core::mem::align_of::<ffi::Warp34SamplerRowOut>(),
             0
+        );
+    }
+
+    #[test]
+    fn batched_spec_verify_pack_meta_supports_64_tokens_and_rejects_65() {
+        let tokens8 = [10i32; 8];
+        let spec8 = [8i32, 9, 10, 11, 12, 13, 14, 15];
+        let items_64: Vec<EngineBatchSlice<'_>> = (0..8)
+            .map(|_| {
+                let mut s = slice(&tokens8);
+                s.spec_slots = &spec8;
+                s
+            })
+            .collect();
+        let meta = BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_64, 8, None, -1)
+            .expect("8 reqs x 8 tokens = 64 should fit MAX_BATCHED_SPEC_TOKENS");
+        assert_eq!(meta.len(), BATCHED_SPEC_META_I32_LEN);
+        assert_eq!(meta[0..MAX_BATCHED_SPEC_TOKENS], [10i32; 64]);
+
+        let tokens9 = [10i32; 9];
+        let spec9 = [8i32, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut items_65 = items_64;
+        items_65[0].tokens = &tokens9;
+        items_65[0].spec_slots = &spec9;
+        assert!(
+            BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_65, 9, None, -1).is_err(),
+            "65 tokens must be rejected"
         );
     }
 }

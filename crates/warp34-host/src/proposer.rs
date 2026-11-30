@@ -54,6 +54,7 @@ struct MtpBatchSlot {
     captured_verify_hidden: Vec<DeviceBuffer>,
     resident_tokens: Vec<i32>,
     resident_valid_from: usize,
+    resident_sliding_valid_from: usize,
     processed: usize,
     current: Option<PrefixMemo>,
     last_used_tick: u64,
@@ -78,6 +79,7 @@ pub struct NativeProposer {
     pending_plain_tap_rows: usize,
     resident_tokens: Vec<i32>,
     resident_valid_from: usize,
+    resident_sliding_valid_from: usize,
     processed: usize,
     mtp_batch_active_slot: usize,
     active_slot_last_used_tick: u64,
@@ -286,7 +288,7 @@ impl NativeProposer {
         let h = engine.cfg.hidden_size;
         let mtp_row_bytes = engine.cfg.hyper_hidden_size() * 2;
         let use_graph = engine.use_cuda_graph;
-        let (ranks, taps, k, row_bytes, tap_row_bytes) = match config.kind {
+        let (ranks, taps, tap_final_postnorm, k, row_bytes, tap_row_bytes) = match config.kind {
             SpeculativeKind::Mtp => {
                 let model_dir = &engine.model_dir;
                 let ranks = if engine.ranks.len() <= 1 {
@@ -325,6 +327,7 @@ impl NativeProposer {
                 (
                     Ranks::Mtp(ranks),
                     vec![],
+                    false,
                     config.mtp_k,
                     mtp_row_bytes,
                     mtp_row_bytes,
@@ -373,12 +376,20 @@ impl NativeProposer {
                     })?
                 };
                 let taps = ranks[0].cfg.target_layers.clone();
+                let tap_final_postnorm = ranks[0].cfg.tap_final_postnorm;
                 let k = ranks[0].cfg.block_size - 1;
                 // Host memos store projected `ctx = rms_norm(fc(tap_aux))` (`1 × H × 2B`, 5× smaller
                 // than raw `tap_aux_bf16` and 0-ULP exact); `tap_row_bytes` tracks raw GPU tap stride.
                 let row_bytes = h * 2;
-                let tap_row_bytes = h * taps.len() * 2;
-                (Ranks::DFlash(ranks), taps, k, row_bytes, tap_row_bytes)
+                let tap_row_bytes = h * ranks[0].cfg.feature_count() * 2;
+                (
+                    Ranks::DFlash(ranks),
+                    taps,
+                    tap_final_postnorm,
+                    k,
+                    row_bytes,
+                    tap_row_bytes,
+                )
             }
         };
         let tail = engine
@@ -402,11 +413,12 @@ impl NativeProposer {
             for rank in 0..engine.ranks.len() {
                 if let Err(e) = engine.ranks[rank].configure_speculative_taps(
                     &taps,
+                    tap_final_postnorm,
                     config.kind == SpeculativeKind::Mtp,
                     rows,
                 ) {
                     for t in &mut engine.ranks {
-                        let _ = t.configure_speculative_taps(&[], false, 0);
+                        let _ = t.configure_speculative_taps(&[], false, false, 0);
                     }
                     return Err(e);
                 }
@@ -450,6 +462,7 @@ impl NativeProposer {
                     captured_verify_hidden,
                     resident_tokens: vec![],
                     resident_valid_from: 0,
+                    resident_sliding_valid_from: 0,
                     processed: 0,
                     current: None,
                     last_used_tick: 0,
@@ -494,6 +507,7 @@ impl NativeProposer {
             pending_plain_tap_rows: 0,
             resident_tokens: vec![],
             resident_valid_from: 0,
+            resident_sliding_valid_from: 0,
             processed: 0,
             mtp_batch_active_slot: 0,
             active_slot_last_used_tick: 0,
@@ -520,6 +534,7 @@ impl NativeProposer {
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.resident_tokens.clear();
         self.resident_valid_from = 0;
+        self.resident_sliding_valid_from = 0;
         self.processed = 0;
         self.last_accepted.clear();
         self.last_restored_tokens = 0;
@@ -547,6 +562,14 @@ impl NativeProposer {
         push_mtp_memo_with_budget(&mut self.memos, memo, self.memo_budget);
     }
     pub(crate) fn can_restore_for_prompt(&self, tokens: &[i32], prompt_len: usize) -> bool {
+        self.can_restore_for_prompt_with_cap(tokens, prompt_len, self.capacity)
+    }
+    pub(crate) fn can_restore_for_prompt_with_cap(
+        &self,
+        tokens: &[i32],
+        prompt_len: usize,
+        cap: usize,
+    ) -> bool {
         if tokens.is_empty() {
             return true;
         }
@@ -555,49 +578,20 @@ impl NativeProposer {
                 let slot_count = rs.first().map_or(0, |r| r.batch_slot_count());
                 let ring_pages = rs.first().and_then(|r| r.ring_phys_pages_per_slot());
                 let window = rs.first().map_or(0, |r| r.sliding_window());
+                let is_hybrid = rs.first().is_some_and(|r| r.cfg.is_hybrid_window());
+                let sliding_ring_pages = rs
+                    .first()
+                    .and_then(|r| r.sliding_ring_phys_pages_per_slot());
+                let sliding_win = rs.first().map_or(0, |r| r.sliding_layer_window());
                 if window > 0
                     && ring_pages.is_some()
                     && prompt_len.saturating_sub(tokens.len()) >= window
                 {
-                    return tokens.len() <= self.capacity;
+                    return tokens.len() <= cap;
                 }
                 let need_bytes = tokens.len().saturating_mul(self.row_bytes);
-                dflash_slot_has_prefix_for_prompt(
-                    &self.resident_tokens,
-                    self.resident_valid_from,
-                    tokens,
-                    prompt_len,
-                    ring_pages,
-                    window,
-                ) || (rs.first().is_some_and(|r| r.is_batch_mode())
-                    && self.mtp_batch_slots.iter().take(slot_count).any(|s| {
-                        dflash_slot_has_prefix_for_prompt(
-                            &s.resident_tokens,
-                            s.resident_valid_from,
-                            tokens,
-                            prompt_len,
-                            ring_pages,
-                            window,
-                        )
-                    }))
-                    || (tokens.len() <= self.capacity
-                        && self
-                            .memos
-                            .iter()
-                            .chain(self.current.iter())
-                            .chain(self.plain_memos.values())
-                            .chain(
-                                self.mtp_batch_slots
-                                    .iter()
-                                    .filter_map(|s| s.current.as_ref()),
-                            )
-                            .any(|m| {
-                                m.tokens.starts_with(tokens) && m.features.len() >= need_bytes
-                            }))
-            }
-            Ranks::Mtp(_) => {
-                let need_bytes = tokens.len().saturating_mul(self.row_bytes);
-                self.memos
+                let has_memo = self
+                    .memos
                     .iter()
                     .chain(self.current.iter())
                     .chain(self.plain_memos.values())
@@ -606,7 +600,60 @@ impl NativeProposer {
                             .iter()
                             .filter_map(|s| s.current.as_ref()),
                     )
-                    .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes)
+                    .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes);
+                let slot_valid =
+                    |res: &[i32], valid_from: usize, sliding_valid_from: usize| -> bool {
+                        if !dflash_slot_has_prefix_for_prompt(
+                            res, valid_from, tokens, prompt_len, ring_pages, window,
+                        ) {
+                            return false;
+                        }
+                        if !is_hybrid {
+                            return true;
+                        }
+                        // In hybrid mode, linear layer 4 is valid whenever `res.starts_with(tokens)`,
+                        // but `sliding_kv` (layers 0..3) wraps every `sliding_ring_pages * 16` tokens
+                        // and may only have been populated from `sliding_valid_from`. If its valid
+                        // floor exceeds `win_start`, we need a memo to replay `[win_start..n)`.
+                        let sliding_floor = dflash_effective_valid_from(
+                            res.len(),
+                            sliding_valid_from,
+                            sliding_ring_pages,
+                        );
+                        let win_start = (tokens.len().saturating_sub(sliding_win) / 16) * 16;
+                        sliding_floor <= win_start || (tokens.len() <= cap && has_memo)
+                    };
+                (tokens.len() <= cap
+                    && slot_valid(
+                        &self.resident_tokens,
+                        self.resident_valid_from,
+                        self.resident_sliding_valid_from,
+                    ))
+                    || (tokens.len() <= cap
+                        && rs.first().is_some_and(|r| r.is_batch_mode())
+                        && self.mtp_batch_slots.iter().take(slot_count).any(|s| {
+                            slot_valid(
+                                &s.resident_tokens,
+                                s.resident_valid_from,
+                                s.resident_sliding_valid_from,
+                            )
+                        }))
+                    || (tokens.len() <= cap && has_memo)
+            }
+            Ranks::Mtp(_) => {
+                let need_bytes = tokens.len().saturating_mul(self.row_bytes);
+                tokens.len() <= cap
+                    && self
+                        .memos
+                        .iter()
+                        .chain(self.current.iter())
+                        .chain(self.plain_memos.values())
+                        .chain(
+                            self.mtp_batch_slots
+                                .iter()
+                                .filter_map(|s| s.current.as_ref()),
+                        )
+                        .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes)
             }
         }
     }
@@ -1169,9 +1216,14 @@ impl NativeProposer {
         }
         let step = max_rows.clamp(1, DFLASH2_MAX_BATCH_ROWS);
         let pool = engine.tp_workers.clone();
+        let sliding_keep_from = rs
+            .first()
+            .filter(|r| r.cfg.is_hybrid_window())
+            .map_or(0, |r| (n.saturating_sub(r.cfg.window) / 16) * 16);
         for c0 in (start_tok..n).step_by(step) {
             let c1 = (c0 + step).min(n);
             let chunk_rows = c1 - c0;
+            let skip_sliding = sliding_keep_from > 0 && c1 <= sliding_keep_from;
             let bytes = &features[c0 * row_bytes..c1 * row_bytes];
             let mut ptrs = Vec::with_capacity(engine.tp_size);
             for t in &engine.ranks {
@@ -1187,10 +1239,15 @@ impl NativeProposer {
                 rs.iter_mut()
                     .zip(&engine.ranks)
                     .zip(&ptrs)
-                    .map(|((r, t), &ptr)| move || r.ingest_ctx(t, ptr, chunk_rows)),
+                    .map(|((r, t), &ptr)| {
+                        move || r.ingest_ctx_no_sync_filtered(t, ptr, chunk_rows, skip_sliding)
+                    }),
             )
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
+        }
+        for t in &engine.ranks {
+            t.stream.synchronize()?;
         }
         Ok(())
     }
@@ -1229,6 +1286,55 @@ impl NativeProposer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn replay_dflash_sliding_only_window(
+        rs: &mut [DFlash2Rank],
+        engine: &Qwen3_5Engine,
+        features: &[u8],
+        start_tok: usize,
+        n: usize,
+        row_bytes: usize,
+        max_rows: usize,
+    ) -> Result<()> {
+        if start_tok >= n {
+            return Ok(());
+        }
+        for r in rs.iter_mut() {
+            r.set_committed(start_tok)?;
+        }
+        let step = max_rows.clamp(1, DFLASH2_MAX_BATCH_ROWS);
+        let pool = engine.tp_workers.clone();
+        for c0 in (start_tok..n).step_by(step) {
+            let c1 = (c0 + step).min(n);
+            let chunk_rows = c1 - c0;
+            let bytes = &features[c0 * row_bytes..c1 * row_bytes];
+            let mut ptrs = Vec::with_capacity(engine.tp_size);
+            for t in &engine.ranks {
+                let stage = t
+                    .tap_aux_bf16
+                    .as_ref()
+                    .ok_or_else(|| loader_err("missing target feature capture"))?;
+                stage.copy_from_host(bytes, &t.stream)?;
+                ptrs.push(stage.addr());
+            }
+            crate::coordinated::run_tp_closures(
+                pool.as_deref(),
+                rs.iter_mut()
+                    .zip(&engine.ranks)
+                    .zip(&ptrs)
+                    .map(|((r, t), &ptr)| {
+                        move || r.ingest_ctx_no_sync_layer_filter(t, ptr, chunk_rows, false, true)
+                    }),
+            )
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        }
+        for t in &engine.ranks {
+            t.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
     fn restore_dflash(&mut self, engine: &mut Qwen3_5Engine, tokens: &[i32]) -> Result<()> {
         let Ranks::DFlash(rs) = &mut self.ranks else {
             return Err(loader_err("expected DFlash2 ranks"));
@@ -1260,13 +1366,35 @@ impl NativeProposer {
         }
         let ring_pages = rs.first().and_then(|r| r.ring_phys_pages_per_slot());
         let window = rs.first().map_or(0, |r| r.sliding_window());
-        let self_eff = self.resident_tokens.starts_with(tokens).then(|| {
-            dflash_effective_valid_from(
-                self.resident_tokens.len(),
-                self.resident_valid_from,
-                ring_pages,
-            )
-        });
+        let is_hybrid = rs.first().is_some_and(|r| r.cfg.is_hybrid_window());
+        let sliding_ring_pages = rs
+            .first()
+            .and_then(|r| r.sliding_ring_phys_pages_per_slot());
+        let sliding_win = rs.first().map_or(0, |r| r.sliding_layer_window());
+        let hybrid_win_start = (n.saturating_sub(sliding_win) / 16) * 16;
+        let has_full_memo = self
+            .memos
+            .iter()
+            .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_dflash_bytes);
+        let self_sliding_floor = dflash_effective_valid_from(
+            self.resident_tokens.len(),
+            self.resident_sliding_valid_from,
+            sliding_ring_pages,
+        );
+        let self_eff = self
+            .resident_tokens
+            .starts_with(tokens)
+            .then(|| {
+                let eff = dflash_effective_valid_from(
+                    self.resident_tokens.len(),
+                    self.resident_valid_from,
+                    ring_pages,
+                );
+                let sliding_ok =
+                    !is_hybrid || self_sliding_floor <= hybrid_win_start || has_full_memo;
+                sliding_ok.then_some(eff)
+            })
+            .flatten();
         let slot_count = rs.first().map_or(0, |r| r.batch_slot_count());
         let best_donor = rs
             .first()
@@ -1277,50 +1405,97 @@ impl NativeProposer {
                         s != self.mtp_batch_active_slot
                             && self.mtp_batch_slots[s].resident_tokens.starts_with(tokens)
                     })
-                    .map(|s| {
+                    .filter_map(|s| {
+                        let s_res = &self.mtp_batch_slots[s];
+                        let s_sliding_floor = dflash_effective_valid_from(
+                            s_res.resident_tokens.len(),
+                            s_res.resident_sliding_valid_from,
+                            sliding_ring_pages,
+                        );
+                        if is_hybrid && s_sliding_floor > hybrid_win_start && !has_full_memo {
+                            return None;
+                        }
                         let eff = dflash_effective_valid_from(
-                            self.mtp_batch_slots[s].resident_tokens.len(),
-                            self.mtp_batch_slots[s].resident_valid_from,
+                            s_res.resident_tokens.len(),
+                            s_res.resident_valid_from,
                             ring_pages,
                         );
-                        (s, eff)
+                        let needs_sliding_repair = is_hybrid && s_sliding_floor > hybrid_win_start;
+                        Some((s, eff, s_sliding_floor, needs_sliding_repair))
                     })
-                    .min_by_key(|&(_, eff)| eff)
+                    .min_by_key(|&(_, eff, _, needs_repair)| (needs_repair, eff))
             })
             .flatten();
-        if let Some((donor, donor_eff)) = best_donor
+        let self_needs_sliding_repair = is_hybrid && self_sliding_floor > hybrid_win_start;
+        if let Some((donor, donor_eff, donor_sliding_floor, donor_needs_repair)) = best_donor
             && donor_eff < n
-            && self_eff.is_none_or(|se| donor_eff < se)
+            && self_eff
+                .is_none_or(|se| (donor_needs_repair, donor_eff) < (self_needs_sliding_repair, se))
         {
             let dst = self.mtp_batch_active_slot;
             for (r, t) in rs.iter_mut().zip(&engine.ranks) {
                 r.copy_kv_from_slot(t, donor, dst, n)?;
+                r.set_committed(n)?;
+            }
+            let cloned_memo = Self::clone_aligned_memo_prefix(
+                &mut self.memos,
+                tokens,
+                need_dflash_bytes,
+                self.row_bytes,
+                self.memo_budget,
+            );
+            if donor_needs_repair {
+                Self::replay_dflash_sliding_only_window(
+                    rs,
+                    engine,
+                    &cloned_memo.features,
+                    hybrid_win_start,
+                    n,
+                    self.row_bytes,
+                    self.max_rows,
+                )?;
             }
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = donor_eff;
-            self.current = Some(Self::clone_aligned_memo_prefix(
-                &mut self.memos,
-                tokens,
-                need_dflash_bytes,
-                self.row_bytes,
-                self.memo_budget,
-            ));
+            self.resident_sliding_valid_from = if donor_needs_repair {
+                hybrid_win_start
+            } else {
+                donor_sliding_floor
+            };
+            self.current = Some(cloned_memo);
         } else if let Some(se) = self_eff
             && se < n
         {
-            for r in rs {
+            for r in rs.iter_mut() {
                 r.truncate(n)?;
             }
-            self.resident_tokens.truncate(n);
-            self.resident_valid_from = se;
-            self.current = Some(Self::clone_aligned_memo_prefix(
+            let cloned_memo = Self::clone_aligned_memo_prefix(
                 &mut self.memos,
                 tokens,
                 need_dflash_bytes,
                 self.row_bytes,
                 self.memo_budget,
-            ));
+            );
+            if self_needs_sliding_repair {
+                Self::replay_dflash_sliding_only_window(
+                    rs,
+                    engine,
+                    &cloned_memo.features,
+                    hybrid_win_start,
+                    n,
+                    self.row_bytes,
+                    self.max_rows,
+                )?;
+            }
+            self.resident_tokens.truncate(n);
+            self.resident_valid_from = se;
+            self.resident_sliding_valid_from = if self_needs_sliding_repair {
+                hybrid_win_start
+            } else {
+                self_sliding_floor
+            };
+            self.current = Some(cloned_memo);
         } else if let Some(idx) = self
             .memos
             .iter()
@@ -1348,6 +1523,11 @@ impl NativeProposer {
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = start_tok;
+            self.resident_sliding_valid_from = if is_hybrid {
+                hybrid_win_start
+            } else {
+                start_tok
+            };
             if n > 4096 && memo.tokens.len().saturating_sub(n) < 64 {
                 memo.tokens.truncate(n);
                 memo.features.truncate(need_dflash_bytes);
@@ -1369,6 +1549,7 @@ impl NativeProposer {
             self.resident_tokens.clear();
             self.resident_tokens.extend_from_slice(tokens);
             self.resident_valid_from = n;
+            self.resident_sliding_valid_from = n;
             self.current = Some(PrefixMemo {
                 tokens: tokens.to_vec(),
                 features: vec![],
@@ -1767,6 +1948,7 @@ impl NativeProposer {
                 }
                 let prev_processed = self.processed;
                 let prev_valid_from = self.resident_valid_from;
+                let prev_sliding_valid_from = self.resident_sliding_valid_from;
                 let prev_res_len = self.resident_tokens.len();
                 if let Ranks::DFlash(rs) = &mut self.ranks
                     && let Err(e) = rs.iter_mut().try_for_each(|r| r.set_committed(skip_end))
@@ -1780,6 +1962,7 @@ impl NativeProposer {
                 self.resident_tokens.extend_from_slice(&tokens[..skip_rows]);
                 self.processed = skip_end;
                 self.resident_valid_from = self.resident_valid_from.max(skip_end);
+                self.resident_sliding_valid_from = self.resident_sliding_valid_from.max(skip_end);
                 if skip_rows == tokens.len() {
                     return Ok(());
                 }
@@ -1796,6 +1979,7 @@ impl NativeProposer {
                     self.resident_tokens.truncate(prev_res_len);
                     self.processed = prev_processed;
                     self.resident_valid_from = prev_valid_from;
+                    self.resident_sliding_valid_from = prev_sliding_valid_from;
                     self.current = None;
                     return Err(e);
                 }
@@ -2146,8 +2330,10 @@ impl NativeProposer {
                     return Ok(ids);
                 }
                 let comm = engine.tp2_comm.as_deref();
-                let dflash_graph =
-                    use_graph && rs.iter().all(DFlash2Rank::can_capture_select_greedy);
+                let dflash_graph = use_graph
+                    && rs
+                        .iter()
+                        .all(|r| r.can_capture_select_greedy() && !r.graph_oom_disabled());
                 let mut memo_prev_lens = None;
                 let mut pending_pinned_memo_copy = None;
                 let outputs_res: Result<Vec<Vec<i32>>> = if dflash_graph {
@@ -2268,7 +2454,7 @@ impl NativeProposer {
                     return self.propose(engine, anchor, k);
                 }
                 if let Some(memo) = &self.current
-                    && (memo.tokens.len() + tokens.len()) * self.row_bytes > MEMO_BUDGET
+                    && (memo.tokens.len() + tokens.len()) * self.row_bytes > self.memo_budget
                 {
                     self.current = None;
                 }
@@ -2583,8 +2769,10 @@ impl NativeProposer {
                     ids.truncate(k);
                     return Ok(ids);
                 }
-                let dflash_graph =
-                    use_graph && rs.iter().all(DFlash2Rank::can_capture_select_greedy);
+                let dflash_graph = use_graph
+                    && rs
+                        .iter()
+                        .all(|r| r.can_capture_select_greedy() && !r.graph_oom_disabled());
                 let mut outputs = if dflash_graph {
                     use crate::coordinated::{ReplayPhase, replay_ranks};
                     let replay_res = replay_ranks(rs.len(), |phase, rank| {
@@ -2861,7 +3049,6 @@ impl NativeProposer {
                 return Ok(None);
             };
             let slot_count = rs[0].batch_slot_count().min(self.mtp_batch_slots.len());
-            let slot_cap = rs[0].batch_slot_capacity();
             let mut seen = 0u16;
             rs.iter()
                 .zip(&engine.ranks)
@@ -2871,7 +3058,8 @@ impl NativeProposer {
                         && s < 16
                         && (seen & (1u16 << s)) == 0
                         && toks.len() <= max_ingest_per_slot
-                        && self.slot_processed(s) + toks.len() <= slot_cap;
+                        && self.slot_processed(s).saturating_add(toks.len())
+                            <= rs[0].slot_capacity(s);
                     if s < 16 {
                         seen |= 1u16 << s;
                     }
@@ -2980,14 +3168,34 @@ impl NativeProposer {
         }
 
         let comm = engine.tp2_comm.as_deref();
-        let use_graph = engine.use_cuda_graph;
         let outputs_res: Result<Vec<Vec<Vec<i32>>>> = {
             let Ranks::DFlash(rs) = &mut self.ranks else {
                 unreachable!()
             };
+            let use_graph = engine.use_cuda_graph && rs.iter().all(|r| !r.graph_oom_disabled());
             for r in rs.iter_mut() {
                 r.use_cuda_graph = use_graph;
             }
+            let run_eager = |rs: &mut [DFlash2Rank],
+                             already_prepared: bool|
+             -> Result<Vec<Vec<Vec<i32>>>> {
+                let pool = engine.tp_workers.clone();
+                crate::coordinated::run_tp_closures(
+                    pool.as_deref(),
+                    rs.iter_mut().zip(&engine.ranks).map(|(r, t)| {
+                        move || -> Result<Vec<Vec<i32>>> {
+                            t.device.make_current()?;
+                            if !already_prepared {
+                                r.prepare_batched_select_greedy_inputs_async(t, slots, anchors)?;
+                            }
+                            r.forward_batched_select_greedy_eager_async(t, b_reqs, comm)?;
+                            r.collect_batched_select_greedy_host(t, b_reqs)
+                        }
+                    }),
+                )
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+            };
             if use_graph {
                 use crate::coordinated::{ReplayPhase, replay_ranks};
                 let replay_res = replay_ranks(rs.len(), |phase, rank| {
@@ -3020,24 +3228,21 @@ impl NativeProposer {
                             );
                             std::process::abort();
                         }
-                        Err(error.source)
+                        if rs.iter().any(|r| r.graph_oom_disabled()) {
+                            // Graph capture hit low VRAM / OOM before Launch: disable batched
+                            // graphs symmetrically across ranks and finish this step eagerly.
+                            for r in rs.iter_mut() {
+                                r.set_graph_oom_disabled(true);
+                                r.use_cuda_graph = false;
+                            }
+                            run_eager(rs, true)
+                        } else {
+                            Err(error.source)
+                        }
                     }
                 }
             } else {
-                let pool = engine.tp_workers.clone();
-                crate::coordinated::run_tp_closures(
-                    pool.as_deref(),
-                    rs.iter_mut().zip(&engine.ranks).map(|(r, t)| {
-                        move || -> Result<Vec<Vec<i32>>> {
-                            t.device.make_current()?;
-                            r.prepare_batched_select_greedy_inputs_async(t, slots, anchors)?;
-                            r.forward_batched_select_greedy_eager_async(t, b_reqs, comm)?;
-                            r.collect_batched_select_greedy_host(t, b_reqs)
-                        }
-                    }),
-                )
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
+                run_eager(rs, false)
             }
         };
 
@@ -3097,7 +3302,6 @@ impl NativeProposer {
             Ranks::Mtp(rs) => {
                 let r0 = &rs[0];
                 let slot_count = r0.batch_slot_count().min(self.mtp_batch_slots.len());
-                let slot_cap = r0.batch_slot_capacity();
                 let mut seen = 0u16;
                 r0.is_batch_mode()
                     && r0.supports_cuda_graph()
@@ -3106,7 +3310,10 @@ impl NativeProposer {
                             && s < 16
                             && (seen & (1u16 << s)) == 0
                             && self.slot_processed(s) >= 1
-                            && self.slot_processed(s) - 1 + toks.len() + k_max <= slot_cap;
+                            && (self.slot_processed(s) - 1)
+                                .saturating_add(toks.len())
+                                .saturating_add(k_max)
+                                <= r0.slot_capacity(s);
                         if s < 16 {
                             seen |= 1u16 << s;
                         }
@@ -3202,7 +3409,7 @@ impl NativeProposer {
             }
 
             let comm = engine.tp2_comm.as_deref();
-            let mut long_ctx_per_rank = [false; 2];
+            let mut long_ctx_per_rank = [false; 4];
             use crate::coordinated::{ReplayPhase, replay_ranks};
             let replay_res = replay_ranks(rs.len(), |phase, ri| {
                 let r = &mut rs[ri];
@@ -4070,5 +4277,39 @@ mod tests {
             memos.is_empty(),
             "single-session Mamba chunk tail (<64 past >4K) should move in O(1)"
         );
+    }
+
+    #[test]
+    fn hybrid_sliding_valid_from_catches_partial_replay_and_wrapped_ring_gaps() {
+        // SenseNova-Loop-9B-DFlash2: sliding layers 0..3 have window = 2048 in a 138-page
+        // (2208-token) ring, while linear layer 4 is valid from 0. Tracking `sliding_valid_from`
+        // separately from linear `valid_from` prevents attending over stale sliding KV when the
+        // ring is wider than `sliding_win` (`2208 > 2048`).
+        let sliding_ring_pages = Some(138usize);
+        let sliding_win = 2048usize;
+
+        // Case A: after memo replay or sliding repair at n = 4096, sliding_kv is only valid for
+        // `[2048..4096)` (sliding_valid_from = 2048), whereas linear layer 4 has valid_from = 0.
+        // A follow-up restore at m = 4000 needs win_start = 1952 < 2048 -> MUST trigger repair.
+        let win_start_a = (4000usize.saturating_sub(sliding_win) / 16) * 16;
+        assert_eq!(win_start_a, 1952);
+        // Using linear valid_from = 0 would falsely compute 4096 - 2208 = 1888 <= 1952!
+        assert_eq!(
+            dflash_effective_valid_from(4096, 0, sliding_ring_pages),
+            1888
+        );
+        // Using sliding_valid_from = 2048 correctly computes 2048 > 1952.
+        let floor_a = dflash_effective_valid_from(4096, 2048, sliding_ring_pages);
+        assert_eq!(floor_a, 2048);
+        assert!(floor_a > win_start_a);
+
+        // Case B: after wrapping at 8000 and repairing n = 2100 from win_start = 48,
+        // sliding_valid_from = 48 while linear valid_from = 0. A follow-up restore at m = 1000
+        // needs win_start = 0 < 48 -> MUST trigger repair.
+        let repair_start_b = (2100usize.saturating_sub(sliding_win) / 16) * 16;
+        assert_eq!(repair_start_b, 48);
+        let floor_b = dflash_effective_valid_from(2100, repair_start_b, sliding_ring_pages);
+        assert_eq!(floor_b, 48);
+        assert!(floor_b > 0);
     }
 }

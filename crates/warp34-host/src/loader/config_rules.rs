@@ -297,9 +297,12 @@ impl CompressedTensorRules {
                     }) || group.get("type").and_then(Json::as_str) != Some("hadamard")
                         || group.get("randomize").and_then(Json::as_bool) != Some(false)
                         || group.get("requires_grad").is_some_and(|v| v != false)
-                        || group
-                            .get("precision")
-                            .is_some_and(|v| v != "torch.float32" && v != "float32")
+                        || group.get("precision").is_some_and(|v| {
+                            !matches!(
+                                v.as_str(),
+                                Some("torch.float32" | "float32" | "torch.bfloat16" | "bfloat16")
+                            )
+                        })
                     {
                         return Err(invalid(
                             "unsupported non-deterministic HGPTQ transform metadata",
@@ -502,7 +505,8 @@ impl CompressedTensorRules {
                 }
             }
         }
-        if offline != input.as_ref().map(|(hd, _)| *hd) {
+        let has_offline_rules = self.transforms.iter().any(|r| r.offline);
+        if has_offline_rules && offline != input.as_ref().map(|(hd, _)| *hd) {
             return Err(invalid(format!(
                 "inconsistent offline/input transform for {name}"
             )));

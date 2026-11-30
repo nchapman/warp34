@@ -886,12 +886,8 @@ pub(super) fn target_pool_geometry_with_fp8(
     policy: KvFormatPolicy,
     supports_fp8_kv: bool,
 ) -> (usize, usize) {
-    let full = cfg
-        .layer_types
-        .iter()
-        .filter(|kind| matches!(kind, LayerKind::FullAttention))
-        .count();
-    let gdn = cfg.layer_types.len() - full;
+    let full = cfg.exec_full_attn_layer_count();
+    let gdn = cfg.exec_linear_attn_layer_count();
     let block = KV_PAGE_BLOCK_TOKENS;
     let mut page = 0usize;
     for ord in 0..full {

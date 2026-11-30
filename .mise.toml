@@ -201,6 +201,18 @@ run = """
 ./target/release/warp34 bench --offline --model nchapman/Qwen3.8-Flash-Next-W4A16-HGPTQ --tp 2 --stage all --kv-format tq4 --kv-pages 512 --prompt-len 64 --gen-len 64 --batch-size 8 --speculative dflash2 --draft-model nchapman/Qwen3.8-Flash-Next-DFlash2-W4A16-HGPTQ
 """
 
+[tasks."longctx-gate"]
+description = "Long-context scaling & speculation cliff gate (512..32K across plain, MTP, and DFlash2 + B=4 batched serve on single, tp2, dp2)"
+run = "python3 tools/check_long_context_scaling.py --preset sensenova-9b --topologies single,tp2,dp2 --batch 4"
+
+[tasks."longctx-gate-full"]
+description = "Full multi-model long-context scaling gate across SenseNova-Loop-9B (single/tp2/dp2), Qwen3.5-9B (single/tp2/dp2), and Qwen3.8-27B (tp2 plain/mtp/dflash2)"
+run = """
+python3 tools/check_long_context_scaling.py --preset sensenova-9b --topologies single,tp2,dp2 --batch 4 --json-out outputs/longctx-sensenova-9b.json &&
+python3 tools/check_long_context_scaling.py --preset qwen35-9b --topologies single,tp2,dp2 --batch 4 --json-out outputs/longctx-qwen35-9b.json &&
+python3 tools/check_long_context_scaling.py --preset qwen38-27b --topologies tp2 --batch 4 --json-out outputs/longctx-qwen38-27b.json
+"""
+
 [tasks."bench-gate"]
 description = "Run 4B benchmark regression gate (Plain vs MTP-3 vs DFlash2, synthetic vs realistic prompts) and render Markdown comparison table"
 depends = ["build"]

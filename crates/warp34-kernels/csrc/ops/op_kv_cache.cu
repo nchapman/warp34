@@ -1185,6 +1185,7 @@ __global__ void paged_attention_gqa_packed_bf16_kernel(
     int q_group,
     int q_subgroups,
     int tok_group,
+    int tok_blocks_per_req,
     int split_k) {
     constexpr int TILE = (HEAD_DIM <= 128) ? 64 : 16;
     constexpr int K_STEPS = HEAD_DIM >> 4;
@@ -1194,17 +1195,19 @@ __global__ void paged_attention_gqa_packed_bf16_kernel(
     constexpr int SMEM_STRIDE = HEAD_DIM + 8;
     constexpr int P_STRIDE = TILE + 8;
 
-    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[0] == 0) return;
+    const int req = (int)blockIdx.x / tok_blocks_per_req;
+    const int tok_blk_in_req = (int)blockIdx.x % tok_blocks_per_req;
+    if (req >= batch.num_reqs) return;
+    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[req] == 0) return;
 
-    const int q_start = batch.query_start_loc[0];
-    const int q_end = batch.query_start_loc[1];
+    const int q_start = batch.query_start_loc[req];
+    const int q_end = batch.query_start_loc[req + 1];
     const int ctx_before = (batch.context_lens_before != nullptr)
-        ? batch.context_lens_before[0]
-        : (batch.seq_lens_after[0] - (q_end - q_start));
-    const int seq_after = batch.seq_lens_after[0];
+        ? batch.context_lens_before[req]
+        : (batch.seq_lens_after[req] - (q_end - q_start));
+    const int seq_after = batch.seq_lens_after[req];
 
-    const int tok_blk = (int)blockIdx.x;
-    const int tok_base = tok_blk * tok_group;
+    const int tok_base = q_start + tok_blk_in_req * tok_group;
     const int kv_sub = (int)blockIdx.y;
     const int kv_head = kv_sub / q_subgroups;
     const int q_head_base = kv_head * gqa_ratio + (kv_sub % q_subgroups) * q_group;
@@ -1351,7 +1354,8 @@ __global__ void paged_attention_gqa_packed_bf16_kernel(
         num_frag[step][3] = 0.f;
     }
 
-    const int32_t* req_blocks = batch.block_tables;
+    const int32_t* req_blocks =
+        batch.block_tables + (size_t)req * (size_t)batch.max_blocks_per_req;
     const float scale = batch.sm_scale * 1.4426950408889634f;
     const int row_r = tid >> 3;
     const int sub_lane = tid & 7;
@@ -1584,13 +1588,15 @@ __global__ void paged_attention_gqa_splitk_reduce_bf16_kernel(
     __nv_bfloat16* __restrict__ attn_out,
     int num_q_heads,
     int split_k) {
-    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[0] == 0) return;
     const int tok = (int)blockIdx.x;
     const int q_h = (int)blockIdx.y;
     if (tok >= batch.total_tokens) return;
     const int q_lo = batch.query_start_loc[0];
-    const int q_hi = batch.query_start_loc[1];
+    const int q_hi = batch.query_start_loc[batch.num_reqs];
     if (tok < q_lo || tok >= q_hi) return;
+    if (batch.valid_req_mask != nullptr && batch.num_reqs == 1 && batch.valid_req_mask[0] == 0) {
+        return;
+    }
 
     __shared__ float2 s_st[16];
     const int tid = (int)threadIdx.x;
@@ -1717,11 +1723,14 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                 ? dev_props.multi_processor_count
                 : 84;
         const int unpacked_ctas = batch->total_tokens * kv_groups;
-        if (batch->num_reqs == 1 && batch->valid_token_mask == nullptr &&
-            q_group <= 8 && batch->total_tokens > 1 && unpacked_ctas < sm_count) {
+        if (batch->num_reqs >= 1 && batch->valid_token_mask == nullptr &&
+            (batch->valid_req_mask == nullptr || batch->num_reqs == 1) &&
+            q_group <= 8 && batch->max_q_len > 1 &&
+            (batch->num_reqs == 1 ? unpacked_ctas < sm_count : true)) {
             int tok_group = 16 / q_group;
-            if (tok_group > batch->total_tokens) tok_group = batch->total_tokens;
-            const int tok_blocks = (batch->total_tokens + tok_group - 1) / tok_group;
+            if (tok_group > batch->max_q_len) tok_group = batch->max_q_len;
+            const int tok_blocks_per_req = (batch->max_q_len + tok_group - 1) / tok_group;
+            const int tok_blocks = batch->num_reqs * tok_blocks_per_req;
             const int tile = (layout->head_dim <= 128) ? 64 : 16;
             const int max_win = (batch->sliding_window > 0 &&
                                  (batch->max_seq_len <= 0 || batch->sliding_window < batch->max_seq_len))
@@ -1729,14 +1738,17 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                 : batch->max_seq_len;
             const int max_tiles = (max_win > 0) ? ((max_win + tile - 1) / tile) : 1;
             int split_k = 1;
-            if (max_tiles >= 24) {
+            const int base_ctas = tok_blocks * layout->local_kv_heads * q_subgroups;
+            if (max_tiles >= 128 && base_ctas * 8 < 128) {
+                split_k = 16;
+            } else if (max_tiles >= 24) {
                 split_k = 8;
             } else if (max_tiles >= 8) {
                 split_k = 4;
             }
             float* split_partial = nullptr;
             float2* split_stats = nullptr;
-            if (split_k > 1) {
+            while (split_k > 1) {
                 const size_t total_entries =
                     (size_t)batch->total_tokens * (size_t)num_q_heads * (size_t)split_k;
                 const size_t partial_bytes =
@@ -1746,9 +1758,9 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                     ex->scratch_size >= partial_bytes + stats_bytes) {
                     split_partial = reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr);
                     split_stats = reinterpret_cast<float2*>((uintptr_t)(ex->scratch_ptr + partial_bytes));
-                } else {
-                    split_k = 1;
+                    break;
                 }
+                split_k /= 2;
             }
             dim3 pgrid(
                 (unsigned)tok_blocks,
@@ -1758,12 +1770,12 @@ extern "C" int warp34_paged_attention_bf16(const warp34_exec* ex, const warp34_k
                 warp34_attn::paged_attention_gqa_packed_bf16_kernel<128><<<pgrid, 128, 0, (cudaStream_t)ex->stream>>>(
                     *layout, *batch, (const __nv_bfloat16*)q, (__nv_bfloat16*)out,
                     split_partial, split_stats, num_q_heads, gqa_ratio, q_group, q_subgroups,
-                    tok_group, split_k);
+                    tok_group, tok_blocks_per_req, split_k);
             } else {
                 warp34_attn::paged_attention_gqa_packed_bf16_kernel<256><<<pgrid, 128, 0, (cudaStream_t)ex->stream>>>(
                     *layout, *batch, (const __nv_bfloat16*)q, (__nv_bfloat16*)out,
                     split_partial, split_stats, num_q_heads, gqa_ratio, q_group, q_subgroups,
-                    tok_group, split_k);
+                    tok_group, tok_blocks_per_req, split_k);
             }
             if (split_k > 1) {
                 cudaError_t perr = cudaGetLastError();

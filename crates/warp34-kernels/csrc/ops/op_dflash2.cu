@@ -69,7 +69,8 @@ __global__ void tap_add_f16_to_bf16_kernel(
     if (tok >= num_tokens || col >= hidden_size) return;
     const int64_t src_idx = (int64_t)tok * hidden_size + col;
     const int64_t dst_idx = (int64_t)tok * dst_row_stride + dst_col_offset + col;
-    const float sum = __half2float(res_f16[src_idx]) + __half2float(mlp_f16[src_idx]);
+    const float sum = __half2float(res_f16[src_idx])
+        + (mlp_f16 != nullptr ? __half2float(mlp_f16[src_idx]) : 0.0f);
     dst_bf16[dst_idx] = __float2bfloat16(sum);
 }
 
@@ -214,6 +215,86 @@ __global__ void __launch_bounds__(128) norm_bf16_vec8_4warp(
 #pragma unroll
     for (int i = 0; i < ROUNDS; ++i) {
         const int col0 = ((i << 5) + lane) << 3;
+        Bf16Vec8 wv;
+        wv.u = *reinterpret_cast<const uint4*>(weight + col0);
+        if (residual) {
+            Bf16Vec8 rv_out;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                rv_out.b[j] = __float2bfloat16(vals[i][j]);
+            }
+            *reinterpret_cast<uint4*>(residual + base + col0) = rv_out.u;
+        }
+        Bf16Vec8 yv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            yv.b[j] = __float2bfloat16(vals[i][j] * inv * (float)wv.b[j]);
+        }
+        *reinterpret_cast<uint4*>(y + base + col0) = yv.u;
+    }
+}
+
+template <int ROUNDS>
+__global__ __launch_bounds__(128) void norm_bf16_vec8_cta4w(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ y,
+    int rows,
+    float eps) {
+    // 4 warps (128 threads) per row; each thread owns ROUNDS * 8 = 32..40 elements via uint4.
+    // Supports HIDDEN = ROUNDS * 1024 (4096 for ROUNDS=4, 5120 for ROUNDS=5) with zero local spill.
+    constexpr int HIDDEN = ROUNDS * 1024;
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int64_t base = (int64_t)row * HIDDEN;
+
+    __shared__ float warp_sq[4];
+    float vals[ROUNDS][8];
+    float sq = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < ROUNDS; ++i) {
+        const int col0 = ((i << 7) + tid) << 3;
+        Bf16Vec8 xv;
+        xv.u = *reinterpret_cast<const uint4*>(x + base + col0);
+        if (residual) {
+            Bf16Vec8 rv;
+            rv.u = *reinterpret_cast<const uint4*>(residual + base + col0);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = (float)xv.b[j] + (float)rv.b[j];
+                vals[i][j] = v;
+                sq += v * v;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = (float)xv.b[j];
+                vals[i][j] = v;
+                sq += v * v;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+    }
+    if (lane == 0) warp_sq[wid] = sq;
+    __syncthreads();
+
+    const float total_sq = warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3];
+    float inv;
+    const float var_eps = total_sq / (float)HIDDEN + eps;
+    asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(var_eps));
+
+#pragma unroll
+    for (int i = 0; i < ROUNDS; ++i) {
+        const int col0 = ((i << 7) + tid) << 3;
         Bf16Vec8 wv;
         wv.u = *reinterpret_cast<const uint4*>(weight + col0);
         if (residual) {
@@ -1086,7 +1167,7 @@ int warp34_tap_add_f16_to_bf16(
     int hidden_size,
     int dst_row_stride,
     int dst_col_offset) {
-    if (!ex || !res_f16 || !mlp_f16 || !dst_bf16 || num_tokens < 0 || hidden_size <= 0 ||
+    if (!ex || !res_f16 || !dst_bf16 || num_tokens < 0 || hidden_size <= 0 ||
         dst_col_offset < 0 || dst_row_stride < hidden_size ||
         dst_col_offset > dst_row_stride - hidden_size) {
         return (int)cudaErrorInvalidValue;
@@ -1175,7 +1256,7 @@ int warp34_rms_norm_bf16(
     int hidden,
     float eps) {
     if (!ex || !x || !weight || !y || rows < 0 || hidden <= 0 ||
-        !(eps > 0.0f) || !isfinite(eps) ||
+        !(eps > 0.0f) || !isfinite(eps) || weight == y ||
         (residual && (residual == x || residual == y))) {
         return (int)cudaErrorInvalidValue;
     }
@@ -1211,6 +1292,20 @@ int warp34_rms_norm_bf16(
             default: LAUNCH_NORM_4WARP(12); break;
         }
         #undef LAUNCH_NORM_4WARP
+        return (int)cudaGetLastError();
+    }
+    if (aligned16 && hidden == 4096) {
+        norm_bf16_vec8_cta4w<4><<<(unsigned)rows, 128, 0, (cudaStream_t)ex->stream>>>(
+            (const __nv_bfloat16*)x, (__nv_bfloat16*)residual,
+            (const __nv_bfloat16*)weight, (__nv_bfloat16*)y,
+            rows, eps);
+        return (int)cudaGetLastError();
+    }
+    if (aligned16 && hidden == 5120) {
+        norm_bf16_vec8_cta4w<5><<<(unsigned)rows, 128, 0, (cudaStream_t)ex->stream>>>(
+            (const __nv_bfloat16*)x, (__nv_bfloat16*)residual,
+            (const __nv_bfloat16*)weight, (__nv_bfloat16*)y,
+            rows, eps);
         return (int)cudaGetLastError();
     }
     const int threads = (hidden <= 3072) ? 32 : ((hidden <= 6144) ? 64 : 128);

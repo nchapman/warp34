@@ -379,6 +379,10 @@ int warp34_marlin_gemm_bf16u4(const warp34_exec* ex, const void* a, const void* 
                            const void* scales, void* c, int32_t* workspace,
                            int64_t m, int64_t n, int64_t k,
                            int64_t workspace_ints, int group_blocks);
+int warp34_marlin_gemm_bf16u8(const warp34_exec* ex, const void* a, const void* b,
+                           const void* scales, void* c, int32_t* workspace,
+                           int64_t m, int64_t n, int64_t k,
+                           int64_t workspace_ints, int group_blocks);
 int warp34_marlin_gemm_f16u4_zp(const warp34_exec* ex, const void* a, const void* b,
                              const void* scales, const void* zeros, void* c,
                              int32_t* workspace, int64_t m, int64_t n, int64_t k,
@@ -832,6 +836,16 @@ int warp34_moe_f16_down_accum(const warp34_exec* ex, const void* interm_in, cons
 int warp34_hc_init_streams_f16(const warp34_exec* ex, const void* embed_in, void* residual_out,
                             const uint8_t* valid_token_mask, int num_tokens,
                             int hc_count, int hidden_size);
+// --- SenseNova-Loop: Manifold-Constrained Hyper-Connections (mHC) Kernels ---
+int warp34_mhc_route_and_pre_f16(const warp34_exec* ex, const void* residual, const float* weight,
+                                 const float* bias, void* branch_out, float* post_out,
+                                 float* mix_out, const uint8_t* valid_token_mask, int num_tokens,
+                                 int streams, int hidden_size, int iterations, int fixed_identity,
+                                 float pre_scale);
+int warp34_mhc_merge_f16(const warp34_exec* ex, void* residual, const void* branch_out,
+                         const float* post_in, const float* mix_in, void* hidden_out,
+                         const uint8_t* valid_token_mask, int num_tokens, int streams,
+                         int hidden_size);
 int warp34_hc_rmsnorm_f16(const warp34_exec* ex, const void* residual_in, const void* norm_weight,
                        void* normed_out, const uint8_t* valid_token_mask,
                        int num_tokens, int hc_count, int hidden_size, float eps);

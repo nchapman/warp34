@@ -25,6 +25,14 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WARP34_BIN = REPO_ROOT / "target" / "release" / "warp34"
 
+BFCL_SWE_SUBSETS = [
+    "multi_turn_base",
+    "multi_turn_miss_func",
+    "multi_turn_miss_param",
+    "multi_turn_long_context",
+    "live_parallel_multiple",
+]
+
 MATH_LEVELS = ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5"]
 
 
@@ -54,8 +62,10 @@ def wait_for_server(proc: subprocess.Popen[str], base_url: str, log_path: pathli
     raise TimeoutError(f"warp34 did not become healthy within {timeout_s}s (see {log_path})")
 
 
-def build_preset_suites(preset: str, custom_tasks: list[str] | None) -> list[dict[str, Any]]:
-    """Returns per-benchmark `(dataset, limit, dataset_args)` specs."""
+def build_preset_suites(
+    preset: str, custom_tasks: list[str] | None, limit_override: int | None = None
+) -> list[dict[str, Any]]:
+    """Returns per-benchmark `(dataset, limit, dataset_args, use_sandbox, max_batch_size)` specs."""
     if preset == "smoke":
         specs = [
             {"dataset": "ifeval", "limit": 2, "dataset_args": {}},
@@ -78,12 +88,88 @@ def build_preset_suites(preset: str, custom_tasks: list[str] | None) -> list[dic
             {"dataset": "math_500", "limit": None, "dataset_args": {"math_500": {"few_shot_num": 0, "subset_list": MATH_LEVELS}}},
             {"dataset": "aime25", "limit": None, "dataset_args": {}},
         ]
+    elif preset == "router":
+        # ARC-1.0-aligned deterministic router calibration suite (no external LLM judge/simulator):
+        # 50 LiveCodeBench (v5_v6) + 100 BFCL-v4 (5x20) + 50 GPQA Diamond + 50 SWE-bench Verified Mini.
+        # (`terminal_bench_v2_1` is opt-in via `--tasks terminal_bench_v2_1` due to 1.5h+ Harbor timeout noise.)
+        specs = [
+            {
+                "dataset": "live_code_bench",
+                "limit": 50,
+                "dataset_args": {"live_code_bench": {"subset_list": ["v5_v6"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "bfcl_v4",
+                "limit": 20,
+                "dataset_args": {"bfcl_v4": {"subset_list": BFCL_SWE_SUBSETS}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "gpqa_diamond",
+                "limit": 50,
+                "dataset_args": {},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "swe_bench_verified_mini_agentic",
+                "limit": 50,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "max_batch_size": 4,
+            },
+        ]
+    elif preset == "router-smoke":
+        specs = [
+            {
+                "dataset": "live_code_bench",
+                "limit": 1,
+                "dataset_args": {"live_code_bench": {"subset_list": ["v5_v6"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "bfcl_v4",
+                "limit": 1,
+                "dataset_args": {"bfcl_v4": {"subset_list": ["multi_turn_base"]}},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "gpqa_diamond",
+                "limit": 1,
+                "dataset_args": {},
+                "use_sandbox": False,
+            },
+            {
+                "dataset": "swe_bench_verified_mini_agentic",
+                "limit": 1,
+                "dataset_args": {},
+                "use_sandbox": False,
+                "omit_max_tokens": True,
+                "max_batch_size": 2,
+            },
+        ]
     else:
         raise ValueError(f"unknown preset: {preset}")
 
     if custom_tasks:
         wanted = set(custom_tasks)
         specs = [s for s in specs if s["dataset"] in wanted]
+        if "terminal_bench_v2_1" in wanted and all(s["dataset"] != "terminal_bench_v2_1" for s in specs):
+            specs.append(
+                {
+                    "dataset": "terminal_bench_v2_1",
+                    "limit": 1 if preset == "router-smoke" else 20,
+                    "dataset_args": {},
+                    "use_sandbox": False,
+                    "omit_max_tokens": True,
+                    "ignore_errors": True,
+                    "max_batch_size": 2 if preset == "router-smoke" else 4,
+                }
+            )
+    if limit_override is not None:
+        for s in specs:
+            s["limit"] = limit_override
     return specs
 
 
@@ -232,6 +318,70 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
     return out
 
 
+def audit_server_log(log_path: pathlib.Path) -> dict[str, Any]:
+    """Scan warp34-serve.log for HTTP 4xx/5xx, panics/errors, and context-window pressure."""
+    audit: dict[str, Any] = {
+        "turns": 0,
+        "max_prompt_tokens": 0,
+        "context_limit": None,
+        "thinking_budget_exhausted": 0,
+        "http_400": 0,
+        "http_4xx_other": 0,
+        "http_5xx": 0,
+        "server_errors": 0,
+        "samples": [],
+    }
+    if not log_path.exists():
+        return audit
+    samples: list[str] = audit["samples"]
+    with log_path.open("r", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            if '"inference.turn_end"' in line:
+                audit["turns"] += 1
+                try:
+                    ev = json.loads(line)
+                    pt = ev.get("prompt_tokens") or 0
+                    if pt > audit["max_prompt_tokens"]:
+                        audit["max_prompt_tokens"] = pt
+                    if audit["context_limit"] is None and ev.get("context_window"):
+                        audit["context_limit"] = ev["context_window"]
+                    if ev.get("thinking_budget_exhausted"):
+                        audit["thinking_budget_exhausted"] += 1
+                except Exception:
+                    pass
+                continue
+            if '"inference.http_error"' in line:
+                try:
+                    ev = json.loads(line)
+                    st = int(ev.get("http_status") or 0)
+                    if st == 400:
+                        audit["http_400"] += 1
+                    elif 400 <= st < 500:
+                        audit["http_4xx_other"] += 1
+                    elif st >= 500:
+                        audit["http_5xx"] += 1
+                except Exception:
+                    audit["server_errors"] += 1
+                if len(samples) < 5:
+                    samples.append(line[:200])
+                continue
+            lower = line.lower()
+            if (
+                "panicked at" in lower
+                or "cuda error" in lower
+                or '"level":"error"' in lower
+                or ("[warp34] proposer" in lower and "failed" in lower)
+                or "fatal:" in lower
+            ):
+                audit["server_errors"] += 1
+                if len(samples) < 5:
+                    samples.append(line[:200])
+    return audit
+
+
 def format_markdown_summary(summary: dict[str, Any]) -> str:
     lines = [
         f"# EvalScope Summary — `{summary['label']}`",
@@ -287,27 +437,50 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
             f"| **Macro Average** | **{mean_pct:.2f}%** | {summary['total_output_tokens']:,} | "
             f"{summary['total_wall_seconds']:.1f} | {summary['overall_local_gen_tok_per_s']:.1f} | {ov_mtp_str} | {ov_cloud} | {ov_spend} |"
         )
+    audit = summary.get("server_log_audit")
+    if audit:
+        ctx_str = f"{audit['max_prompt_tokens']:,}/{audit['context_limit']:,}" if audit.get("context_limit") else f"{audit['max_prompt_tokens']:,}"
+        flag = (
+            " **ALERT**"
+            if (
+                audit.get("http_400", 0)
+                or audit.get("http_4xx_other", 0)
+                or audit.get("http_5xx", 0)
+                or audit.get("server_errors", 0)
+            )
+            else " ok"
+        )
+        lines.append(
+            f"- **Server Log Audit (`{flag.strip()}`):** "
+            f"turns={audit['turns']:,}, max_prompt={ctx_str}, "
+            f"http_400={audit['http_400']}, http_5xx={audit['http_5xx']}, "
+            f"server_errors={audit['server_errors']}, "
+            f"thinking_budget_exhausted={audit['thinking_budget_exhausted']}"
+        )
+        for sample in audit.get("samples") or []:
+            lines.append(f"  - `{sample}`")
     lines.append("")
     return "\n".join(lines)
 
 
 def run_compare(dirs: list[str]) -> int:
-    rows = []
+    rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
     all_datasets: list[str] = []
     for d in dirs:
         p = pathlib.Path(d)
         sj = p / "summary.json" if p.is_dir() else p
         data = json.loads(sj.read_text())
-        rows.append(data)
+        audit = data.get("server_log_audit") or audit_server_log(sj.parent / "warp34-serve.log")
+        rows.append((data, audit))
         for t in data["tasks"]:
             if t["dataset"] not in all_datasets:
                 all_datasets.append(t["dataset"])
 
-    hdr = "| Candidate | " + " | ".join(f"`{ds}`" for ds in all_datasets) + " | Macro Avg | Total Wall (s) | Eff. tok/s | Cloud Spend |"
-    sep = "| :--- | " + " | ".join("---:" for _ in all_datasets) + " | ---: | ---: | ---: | ---: |"
+    hdr = "| Candidate | " + " | ".join(f"`{ds}`" for ds in all_datasets) + " | Macro Avg | Total Wall (s) | Eff. tok/s | Log Errors | Cloud Spend |"
+    sep = "| :--- | " + " | ".join("---:" for _ in all_datasets) + " | ---: | ---: | ---: | ---: | ---: |"
     print(hdr)
     print(sep)
-    for data in rows:
+    for data, audit in rows:
         by_ds = {t["dataset"]: t for t in data["tasks"]}
         cells = []
         vals = []
@@ -327,10 +500,19 @@ def run_compare(dirs: list[str]) -> int:
                 total_spend += t["telemetry"]["arc_router"]["spend_usd"]
         avg_s = f"**{sum(vals) / len(vals):.2f}%**" if vals else "—"
         spend_s = f"${total_spend:.4f}" if has_router else "—"
+        n400 = audit.get("http_400", 0)
+        n4xx = audit.get("http_4xx_other", 0)
+        n5xx = audit.get("http_5xx", 0)
+        nerr = audit.get("server_errors", 0)
+        err_s = (
+            f"**ALERT(400={n400},4xx={n4xx},5xx={n5xx},err={nerr})**"
+            if (n400 or n4xx or n5xx or nerr)
+            else "0"
+        )
         print(
             f"| `{data['label']}` | "
             + " | ".join(cells)
-            + f" | {avg_s} | {data['total_wall_seconds']:.1f}s | {data['overall_local_gen_tok_per_s']:.1f} | {spend_s} |"
+            + f" | {avg_s} | {data['total_wall_seconds']:.1f}s | {data['overall_local_gen_tok_per_s']:.1f} | {err_s} | {spend_s} |"
         )
     return 0
 
@@ -351,8 +533,13 @@ def main() -> int:
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--reasoning-effort", default="high", help="Server default reasoning effort (high = 80%% cap + 20%% answer reserve)")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (0 = auto free port)")
-    ap.add_argument("--preset", default="screen", choices=["smoke", "screen", "full"])
+    ap.add_argument(
+        "--preset",
+        default="screen",
+        choices=["smoke", "screen", "full", "router", "router-smoke"],
+    )
     ap.add_argument("--tasks", nargs="*", default=None, help="Optional subset of tasks to run")
+    ap.add_argument("--limit", type=int, default=None, help="Optional per-task sample limit override")
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=12288)
     ap.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (default: model generation_config.json)")
@@ -440,7 +627,7 @@ def main() -> int:
             wait_for_server(proc, base_url, server_log_path)
             print(f"[{label}] Server healthy at {base_url}; starting EvalScope `{args.preset}` suite...", flush=True)
 
-            suites = build_preset_suites(args.preset, args.tasks)
+            suites = build_preset_suites(args.preset, args.tasks, args.limit)
             task_results: list[dict[str, Any]] = []
             had_task_error = False
             t_suite_start = time.time()
@@ -456,9 +643,10 @@ def main() -> int:
                 try:
                     m_before = fetch_json(f"{base_url}/api/metrics")
                     gen_cfg: dict[str, Any] = {
-                        "max_tokens": args.max_tokens,
                         "n": 1,
                     }
+                    if not spec.get("omit_max_tokens"):
+                        gen_cfg["max_tokens"] = args.max_tokens
                     if args.temperature is not None:
                         gen_cfg["temperature"] = args.temperature
                     if args.top_p is not None:
@@ -466,6 +654,9 @@ def main() -> int:
                     if args.top_k is not None:
                         gen_cfg["top_k"] = args.top_k
 
+                    task_batch_size = args.eval_batch_size
+                    if spec.get("max_batch_size") is not None:
+                        task_batch_size = min(task_batch_size, int(spec["max_batch_size"]))
                     cfg_kwargs: dict[str, Any] = {
                         "model": api_model,
                         "api_url": f"{base_url}/v1",
@@ -473,19 +664,33 @@ def main() -> int:
                         "eval_type": "openai_api",
                         "datasets": [ds],
                         "dataset_args": spec["dataset_args"],
-                        "eval_batch_size": args.eval_batch_size,
+                        "eval_batch_size": task_batch_size,
                         "seed": args.seed,
                         "timeout": 3600,
                         "work_dir": str(ds_work_dir),
                         "no_timestamp": True,
                         "generation_config": gen_cfg,
                     }
+                    if spec.get("use_sandbox"):
+                        cfg_kwargs["use_sandbox"] = True
+                    if spec.get("ignore_errors"):
+                        cfg_kwargs["ignore_errors"] = True
                     if spec["limit"] is not None:
                         cfg_kwargs["limit"] = spec["limit"]
 
+                    audit_before = audit_server_log(server_log_path)
                     report_obj = run_task(TaskConfig(**cfg_kwargs))
                     wall_s = time.time() - t0
                     m_after = fetch_json(f"{base_url}/api/metrics")
+                    audit_after = audit_server_log(server_log_path)
+                    log_delta = {
+                        "http_400": audit_after["http_400"] - audit_before["http_400"],
+                        "http_4xx_other": audit_after["http_4xx_other"] - audit_before["http_4xx_other"],
+                        "http_5xx": audit_after["http_5xx"] - audit_before["http_5xx"],
+                        "server_errors": audit_after["server_errors"] - audit_before["server_errors"],
+                        "max_prompt_tokens": audit_after["max_prompt_tokens"],
+                        "context_limit": audit_after["context_limit"],
+                    }
 
                     extracted = extract_evalscope_score(report_obj, ds_work_dir, ds, min_mtime=t0)
                     telem = metrics_delta(m_before, m_after, wall_s)
@@ -495,11 +700,18 @@ def main() -> int:
                         if isinstance(sc, (int, float))
                         else str(sc)
                     )
+                    err_note = ""
+                    if log_delta["http_400"] or log_delta["http_5xx"] or log_delta["server_errors"]:
+                        err_note = (
+                            f", ALERT(http_400={log_delta['http_400']},"
+                            f"http_5xx={log_delta['http_5xx']},"
+                            f"server_errors={log_delta['server_errors']})"
+                        )
                     print(
                         f"[{label}] <<< `{ds}` done in {wall_s:.1f}s: score={sc_disp}, "
                         f"local_gen_toks={telem['local_generation_tokens']:,}, "
                         f"eff_tok_s={telem['effective_local_gen_tok_per_s']:.1f}, "
-                        f"mtp_accept={telem['mtp_accept_rate']}",
+                        f"mtp_accept={telem['mtp_accept_rate']}{err_note}",
                         flush=True,
                     )
                     task_results.append(
@@ -513,6 +725,7 @@ def main() -> int:
                             "execution_summary": extracted.get("execution_summary"),
                             "report_file": extracted.get("report_file"),
                             "telemetry": telem,
+                            "server_log_delta": log_delta,
                         }
                     )
                 except Exception as exc:
@@ -557,6 +770,23 @@ def main() -> int:
             ]
             total_out_toks = sum(c_outs) if c_outs else overall["local_generation_tokens"]
 
+            server_log_audit = audit_server_log(server_log_path)
+            if (
+                server_log_audit["http_400"]
+                or server_log_audit["http_5xx"]
+                or server_log_audit["server_errors"]
+            ):
+                print(
+                    f"[{label}] !!! SERVER LOG AUDIT ALERT: "
+                    f"http_400={server_log_audit['http_400']}, "
+                    f"http_5xx={server_log_audit['http_5xx']}, "
+                    f"server_errors={server_log_audit['server_errors']} "
+                    f"(max_prompt={server_log_audit['max_prompt_tokens']:,}, "
+                    f"context_limit={server_log_audit['context_limit']})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
             summary = {
                 "label": label,
                 "model": args.model,
@@ -577,6 +807,7 @@ def main() -> int:
                 "total_output_tokens": total_out_toks,
                 "overall_local_gen_tok_per_s": overall["effective_local_gen_tok_per_s"],
                 "overall_telemetry": overall,
+                "server_log_audit": server_log_audit,
                 "tasks": task_results,
             }
             (work_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

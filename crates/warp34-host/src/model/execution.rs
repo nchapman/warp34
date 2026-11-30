@@ -301,7 +301,7 @@ impl Qwen3_5Engine {
         if num_tokens == 0 {
             return Err(loader_err("step_tokens requires at least 1 token"));
         }
-        let max_prefill_chunk = self
+        let mut max_prefill_chunk = self
             .ranks
             .iter()
             .map(|rank| rank.ordinary_prefill_token_capacity(1))
@@ -309,10 +309,15 @@ impl Qwen3_5Engine {
             .into_iter()
             .min()
             .ok_or_else(|| loader_err("no model ranks"))?;
+        if let Some(tp2) = self.tp2_comm.as_ref() {
+            let row_bytes = self.cfg.hidden_size.saturating_mul(2).max(1);
+            let tp_cap = (tp2.max_stage_bytes_per_epoch / row_bytes).max(1);
+            max_prefill_chunk = max_prefill_chunk.min(tp_cap);
+        }
         if num_tokens > max_prefill_chunk
             && custom_positions.is_none()
             && dump_out.is_none()
-            && self.ranks[0].tap_layer_ids.is_empty()
+            && !self.ranks[0].has_speculative_taps()
             && self.ranks[0].last_final_hidden_f16.is_none()
             && self.ranks[0].pending_visual_splice.is_none()
         {

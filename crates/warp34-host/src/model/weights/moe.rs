@@ -2273,9 +2273,18 @@ pub(crate) fn load_ple_layer_weights(
 }
 
 #[cfg(feature = "cuda")]
+pub struct MhcLayerWeights {
+    pub attn_weight_ptr: u64,
+    pub attn_bias_ptr: u64,
+    pub ffn_weight_ptr: u64,
+    pub ffn_bias_ptr: u64,
+}
+
+#[cfg(feature = "cuda")]
 pub struct DecoderLayerWeights {
     pub layer_id: usize,
     pub residual: LayerResidual,
+    pub mhc: Option<MhcLayerWeights>,
     pub ple: Option<PleLayerWeights>,
     pub block: LayerBlockWeights,
     pub ffn: FfnBlockWeights,

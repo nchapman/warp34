@@ -337,6 +337,36 @@ unsafe extern "C" {
         hidden_size: i32,
     ) -> i32;
 
+    pub fn warp34_mhc_route_and_pre_f16(
+        ex: *const Warp34Exec,
+        residual: *const c_void,
+        weight: *const f32,
+        bias: *const f32,
+        branch_out: *mut c_void,
+        post_out: *mut f32,
+        mix_out: *mut f32,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        streams: i32,
+        hidden_size: i32,
+        iterations: i32,
+        fixed_identity: i32,
+        pre_scale: f32,
+    ) -> i32;
+
+    pub fn warp34_mhc_merge_f16(
+        ex: *const Warp34Exec,
+        residual: *mut c_void,
+        branch_out: *const c_void,
+        post_in: *const f32,
+        mix_in: *const f32,
+        hidden_out: *mut c_void,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        streams: i32,
+        hidden_size: i32,
+    ) -> i32;
+
     pub fn warp34_hc_rmsnorm_f16(
         ex: *const Warp34Exec,
         residual_in: *const c_void,
