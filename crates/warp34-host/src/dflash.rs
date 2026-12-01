@@ -92,10 +92,20 @@ impl DFlash2Config {
     }
 
     pub fn with_adaptive_v1_top_k(mut self, adaptive: bool) -> Self {
-        if adaptive && !self.has_selector() {
-            self.top_k = 8;
+        if !self.has_selector() {
+            self.top_k = if adaptive { 8 } else { 1 };
         }
         self
+    }
+
+    /// Maximum `top_k` needed at runtime so v1 DFlash can toggle adaptive `top_k=8` without reallocating scratch.
+    #[inline]
+    pub fn max_runtime_top_k(&self) -> usize {
+        if self.has_selector() {
+            self.top_k
+        } else {
+            self.top_k.max(8)
+        }
     }
 
     #[inline]
@@ -962,7 +972,7 @@ fn mandatory_bytes(
         product(&[b, h, 2])?,
         product(&[b - 1, cfg.selector_rank, 2])?.max(16),
         product(&[sum(&[product(&[4, b])?, 4])?, 4])?,
-        product(&[b - 1, cfg.top_k, 8])?,
+        product(&[b - 1, cfg.max_runtime_top_k(), 8])?,
         product(&[b - 1, 4])?,
         // Preserve NativeProposer's larger target tap capture for tiered MoE;
         // the drafter forward and shifted staging remain capped at 256 rows.
@@ -1157,9 +1167,7 @@ impl DFlash2Rank {
         max_rows: usize,
         block_size_override: Option<usize>,
     ) -> Result<Self> {
-        let cfg = DFlash2Config::load(dir)?
-            .with_block_size_override(block_size_override)?
-            .with_adaptive_v1_top_k(true);
+        let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
         let c = &cfg.model;
         let (h, d, tp, r) = (c.hidden_size, c.head_dim, t.tp_size, t.rank);
         if !matches!(tp, 1 | 2 | 4)
@@ -1871,7 +1879,7 @@ impl DFlash2Rank {
             ((cfg.block_size - 1) * cfg.selector_rank * 2).max(16),
         )?;
         let k_draft = cfg.block_size - 1;
-        let topk_elems = k_draft * cfg.top_k;
+        let topk_elems = k_draft * cfg.max_runtime_top_k();
         let graph_io = DFlashGraphIo {
             forward_graph: None,
             select_greedy_graphs: std::array::from_fn(|_| None),
@@ -1936,6 +1944,19 @@ impl DFlash2Rank {
             hidden,
             projected,
         })
+    }
+    pub fn set_adaptive_v1_top_k(&mut self, enabled: bool) {
+        if self.cfg.has_selector() {
+            return;
+        }
+        let next_top_k = if enabled { 8 } else { 1 };
+        if self.cfg.top_k != next_top_k {
+            self.cfg.top_k = next_top_k;
+            self.graph_io.select_greedy_graphs = std::array::from_fn(|_| None);
+            if let Some(bio) = self.batch_io.as_mut() {
+                bio.graphs = std::array::from_fn(|_| None);
+            }
+        }
     }
     pub fn committed_len(&self) -> usize {
         self.committed
@@ -3517,7 +3538,7 @@ impl DFlash2Rank {
         let k = m - 1;
         let h = self.cfg.model.hidden_size;
         let meta_i32s = max_b * (4 * m + 3) + 1;
-        let topk_elems = max_b * k * self.cfg.top_k;
+        let topk_elems = max_b * k * self.cfg.max_runtime_top_k();
         let alloc_blocks = if self.ring_pages_dev_buf.is_some() {
             max_blocks
         } else {
@@ -5390,6 +5411,67 @@ mod memory_tests {
         )
         .unwrap();
         assert!(DFlash2Config::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn dflash_v1_adaptive_top_k_and_softmax_confs() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1_cfg = serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "block_size": 16,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "num_hidden_layers": 6,
+            "vocab_size": 248320,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 248070,
+                "target_layer_ids": [0, 8, 16, 24, 32, 39]
+            }
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&v1_cfg).unwrap(),
+        )
+        .unwrap();
+        let cfg = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.top_k, 1);
+        assert_eq!(cfg.max_runtime_top_k(), 8);
+        assert_eq!(cfg.clone().with_adaptive_v1_top_k(true).top_k, 8);
+        assert_eq!(
+            cfg.clone()
+                .with_adaptive_v1_top_k(true)
+                .with_adaptive_v1_top_k(false)
+                .top_k,
+            1
+        );
+        let mut dflash2_like = cfg.clone();
+        dflash2_like.selector_rank = 64;
+        dflash2_like.top_k = 16;
+        assert_eq!(dflash2_like.clone().with_adaptive_v1_top_k(false).top_k, 16);
+        assert_eq!(dflash2_like.max_runtime_top_k(), 16);
+
+        #[cfg(feature = "cuda")]
+        {
+            let (ids, confs) = DFlash2Rank::top1_ids_and_softmax_confs(
+                &[5, 6, 7, 8],
+                &[2.0, 2.0, 10.0, 0.0],
+                2,
+                2,
+            );
+            assert_eq!(ids, vec![5, 7]);
+            assert!((confs[0] - 0.5).abs() < 1e-4);
+            assert!(confs[1] > 0.999);
+            let (ids1, confs1) =
+                DFlash2Rank::top1_ids_and_softmax_confs(&[3, 4], &[1.0, 2.0], 2, 1);
+            assert_eq!(ids1, vec![3, 4]);
+            assert_eq!(confs1, vec![1.0, 1.0]);
+        }
     }
 }
 

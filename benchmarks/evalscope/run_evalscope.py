@@ -596,9 +596,13 @@ def main() -> int:
         "--reasoning-effort",
         args.reasoning_effort,
     ]
-    if args.kv_pages and args.kv_pages > 0:
+    if args.kv_pages < 0:
+        ap.error("--kv-pages must be >= 0 (0 = auto-fit full VRAM)")
+    if args.max_model_len < 0:
+        ap.error("--max-model-len must be >= 0 (0 = full model context)")
+    if args.kv_pages > 0:
         cmd += ["--kv-pages", str(args.kv_pages)]
-    if args.max_model_len and args.max_model_len > 0:
+    if args.max_model_len > 0:
         cmd += ["--max-model-len", str(args.max_model_len)]
     if args.speculative == "mtp":
         cmd += ["--mtp-k", "3"]

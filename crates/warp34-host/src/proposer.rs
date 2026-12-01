@@ -544,9 +544,14 @@ impl NativeProposer {
     }
 
     pub fn set_adaptive_draft(&mut self, enabled: bool) {
-        let kind = match &self.ranks {
+        let kind = match &mut self.ranks {
             Ranks::Mtp(_) => SpeculativeKind::Mtp,
-            Ranks::DFlash(_) => SpeculativeKind::DFlash2,
+            Ranks::DFlash(ranks) => {
+                for rank in ranks.iter_mut() {
+                    rank.set_adaptive_v1_top_k(enabled);
+                }
+                SpeculativeKind::DFlash2
+            }
         };
         let is_moe = self.adaptive.is_moe();
         self.adaptive = adaptive::AdaptiveDraftController::new(enabled, kind, self.max_k, is_moe);
