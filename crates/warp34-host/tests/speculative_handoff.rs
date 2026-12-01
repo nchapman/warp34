@@ -1177,6 +1177,10 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
             },
             SchedulerConfig {
                 max_num_seqs: 1,
+                // Match DFlash2's 256-row tap cap for small 512-page test pools so Plain,
+                // MTP, and DFlash2 execute identical prefill chunk boundaries (and W4A8/W4A16
+                // dispatch) on every trajectory turn across sm_86 and sm_89.
+                chunk_prefill_size: 256,
                 ..SchedulerConfig::default()
             },
         )

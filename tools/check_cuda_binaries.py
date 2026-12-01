@@ -59,6 +59,11 @@ STACK_ALLOWLIST: tuple[tuple[str, int, str], ...] = (
         "libdevice __nv_powf/__nv_sinf/__nv_cosf call frame",
     ),
     (
+        "timestep_sinusoidal_f16_kernel",
+        32,
+        "libdevice __nv_expf/__nv_sinf/__nv_cosf call frame",
+    ),
+    (
         "sampler_step_f16_kernel",
         32,
         "__noinline__ radix helper call frame (0 register spill)",
