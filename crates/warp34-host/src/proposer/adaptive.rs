@@ -186,6 +186,7 @@ pub struct AdaptiveDraftController {
     /// Online EMA of drafter latency (ms) by batch size (`1..=MAX_TRACKED_BATCH_SIZE`).
     draft_ms: [f64; MAX_TRACKED_BATCH_SIZE + 1],
     draft_seen: [u32; MAX_TRACKED_BATCH_SIZE + 1],
+    draft_spike_streak: [u8; MAX_TRACKED_BATCH_SIZE + 1],
     /// Online calibration multiplier mapping raw draft top-1 confidence to expected
     /// target acceptance probability.
     prob_calibration: f64,
@@ -264,6 +265,7 @@ impl AdaptiveDraftController {
             verify_spike_streak: vec![0; MAX_TRACKED_VERIFY_TOKENS + 1],
             draft_ms: [0.0; MAX_TRACKED_BATCH_SIZE + 1],
             draft_seen: [0; MAX_TRACKED_BATCH_SIZE + 1],
+            draft_spike_streak: [0; MAX_TRACKED_BATCH_SIZE + 1],
             prob_calibration: 1.0,
             rounds_observed: 0,
         }
@@ -518,40 +520,46 @@ impl AdaptiveDraftController {
         }
 
         // 2. Update online draft latency table when drafting actually ran (skip the 1st
-        //    observation per batch size to avoid drafter graph-capture spikes).
+        //    observation per batch size to avoid drafter graph-capture spikes, and mirror
+        //    verify's 2-consecutive-spike regime shift so sustained long-context drafter
+        //    slowdowns are learned).
         if total_drafted > 0 && draft_ms.is_finite() && draft_ms > 0.0 {
             let b = batch_size.clamp(1, MAX_TRACKED_BATCH_SIZE);
             let seen = &mut self.draft_seen[b];
             *seen = seen.saturating_add(1);
             if *seen >= 2 {
                 let slot = &mut self.draft_ms[b];
+                let streak = &mut self.draft_spike_streak[b];
                 if *slot <= 0.0 {
                     *slot = draft_ms;
+                    *streak = 0;
                 } else if draft_ms <= *slot * 2.5 {
                     *slot = (1.0 - LATENCY_EMA_ALPHA) * *slot + LATENCY_EMA_ALPHA * draft_ms;
+                    *streak = 0;
+                } else {
+                    *streak = streak.saturating_add(1);
+                    if *streak >= 2 {
+                        *slot = draft_ms;
+                        *streak = 0;
+                    }
                 }
             }
         }
 
         // 3. Update online probability calibration from observed accepted drafts vs
-        //    uncalibrated survival-sum expectation.
+        //    uncalibrated survival-sum expectation (skip rows with non-finite confidences).
         if !verified_confs_per_req.is_empty()
             && verified_confs_per_req.len() == accepted_per_req.len()
         {
             let mut sum_raw_expected = 0.0f64;
             let mut sum_actual = 0.0f64;
             for (&acc, &confs) in accepted_per_req.iter().zip(verified_confs_per_req.iter()) {
-                if confs.is_empty() {
+                if confs.is_empty() || confs.iter().any(|p| !p.is_finite()) {
                     continue;
                 }
                 let mut surv = 1.0f64;
                 for &p in confs {
-                    let p_clamped = if p.is_finite() {
-                        (p as f64).clamp(0.0, 0.995)
-                    } else {
-                        0.0
-                    };
-                    surv *= p_clamped;
+                    surv *= (p as f64).clamp(0.0, 0.995);
                     sum_raw_expected += surv;
                 }
                 sum_actual += acc as f64;
@@ -699,5 +707,52 @@ mod tests {
             "expected calibration to drop below 0.5 for overconfident drafter, got {}",
             ctrl.prob_calibration()
         );
+    }
+
+    #[test]
+    fn draft_and_verify_latency_regime_shift_requires_two_spikes() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        // 1st observation skipped (capture stall), 2nd seeds steady state.
+        ctrl.observe_round(1, 7, 8, 50.0, 80.0, &[3], &[]);
+        ctrl.observe_round(1, 7, 8, 1.0, 4.0, &[3], &[]);
+        assert!((ctrl.draft_ms[1] - 1.0).abs() < 1e-6);
+        assert!((ctrl.verify_ms[8] - 4.0).abs() < 1e-6);
+
+        // Single >2.5x outlier is rejected for both draft and verify.
+        ctrl.observe_round(1, 7, 8, 5.0, 20.0, &[3], &[]);
+        assert!((ctrl.draft_ms[1] - 1.0).abs() < 1e-6);
+        assert!((ctrl.verify_ms[8] - 4.0).abs() < 1e-6);
+
+        // A normal observation resets both spike streaks.
+        ctrl.observe_round(1, 7, 8, 1.0, 4.0, &[3], &[]);
+        assert_eq!(ctrl.draft_spike_streak[1], 0);
+        assert_eq!(ctrl.verify_spike_streak[8], 0);
+
+        // Two consecutive >2.5x observations are accepted as a genuine regime shift.
+        ctrl.observe_round(1, 7, 8, 5.0, 20.0, &[3], &[]);
+        assert!((ctrl.draft_ms[1] - 1.0).abs() < 1e-6);
+        assert!((ctrl.verify_ms[8] - 4.0).abs() < 1e-6);
+        ctrl.observe_round(1, 7, 8, 5.5, 22.0, &[3], &[]);
+        assert!((ctrl.draft_ms[1] - 5.5).abs() < 1e-6);
+        assert!((ctrl.verify_ms[8] - 22.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn calibration_ignores_nonfinite_confidence_rows_and_prunes_safely() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        let initial_cal = ctrl.prob_calibration();
+        let bad_row = [0.95f32, f32::NAN, 0.95, 0.95];
+        // Non-finite rows must not drift calibration.
+        for _ in 0..10 {
+            ctrl.observe_round(1, 4, 5, 1.0, 4.0, &[0], &[&bad_row]);
+        }
+        assert!(
+            (ctrl.prob_calibration() - initial_cal).abs() < 1e-9,
+            "non-finite confidences drifted calibration: {}",
+            ctrl.prob_calibration()
+        );
+        // Pruning treats NaN as 0.0 survival, cutting off the suffix cleanly.
+        let keep = ctrl.choose_single_verify_len(&bad_row);
+        assert!(keep <= 1, "expected NaN suffix pruned, got keep={keep}");
     }
 }

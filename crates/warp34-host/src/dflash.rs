@@ -416,6 +416,16 @@ impl DFlash2Config {
                 .or_else(|| root.get("final_logit_softcapping"))
                 .and_then(Value::as_f64)
                 .is_some_and(|v| v > 0.0)
+            || body
+                .get("projector_type")
+                .or_else(|| root.get("projector_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("domino"))
+            || body
+                .get("shift_label")
+                .or_else(|| root.get("shift_label"))
+                .and_then(Value::as_bool)
+                == Some(true)
         {
             return Err(loader_err("unsupported DFlash checkpoint geometry"));
         }
@@ -5455,6 +5465,25 @@ mod memory_tests {
         dflash2_like.top_k = 16;
         assert_eq!(dflash2_like.clone().with_adaptive_v1_top_k(false).top_k, 16);
         assert_eq!(dflash2_like.max_runtime_top_k(), 16);
+
+        // Domino / shift_label checkpoints are explicitly rejected rather than mis-loaded.
+        let mut domino = v1_cfg.clone();
+        domino["projector_type"] = serde_json::json!("domino");
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&domino).unwrap(),
+        )
+        .unwrap();
+        assert!(DFlash2Config::load(dir.path()).is_err());
+
+        let mut shift_lbl = v1_cfg.clone();
+        shift_lbl["shift_label"] = serde_json::json!(true);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&shift_lbl).unwrap(),
+        )
+        .unwrap();
+        assert!(DFlash2Config::load(dir.path()).is_err());
 
         #[cfg(feature = "cuda")]
         {

@@ -2400,8 +2400,9 @@ impl NativeProposer {
                     r.use_cuda_graph = use_graph;
                 }
                 if rs.len() == 1 {
+                    let prev_committed = rs[0].committed_len();
                     rs[0].ingest_no_sync(&engine.ranks[0], features[0], n)?;
-                    let staged_memo = Self::stage_current_memo_append(
+                    let staged_memo = match Self::stage_current_memo_append(
                         &mut self.current,
                         self.memo_pinned_staging.as_ref(),
                         &engine.ranks[0],
@@ -2409,7 +2410,15 @@ impl NativeProposer {
                         tokens,
                         self.row_bytes,
                         self.memo_budget,
-                    )?;
+                    ) {
+                        Ok(staged) => staged,
+                        Err(e) => {
+                            let _ = engine.ranks[0].device.make_current();
+                            let _ = engine.ranks[0].stream.synchronize();
+                            let _ = rs[0].truncate(prev_committed);
+                            return Err(e);
+                        }
+                    };
                     let (memo_prev_lens, pending_pinned_memo_copy) =
                         (staged_memo.prev_lens, staged_memo.pending_pinned);
                     let res = rs[0].forward_select_greedy(&engine.ranks[0], anchor);
@@ -2418,6 +2427,7 @@ impl NativeProposer {
                         Err(e) => {
                             let _ = engine.ranks[0].device.make_current();
                             let _ = engine.ranks[0].stream.synchronize();
+                            let _ = rs[0].truncate(prev_committed);
                             Self::rollback_staged_memo_append(&mut self.current, memo_prev_lens);
                             return Err(e);
                         }
@@ -2433,6 +2443,7 @@ impl NativeProposer {
                     return Ok(ids);
                 }
                 let comm = engine.tp2_comm.as_deref();
+                let prev_committed: Vec<usize> = rs.iter().map(|r| r.committed_len()).collect();
                 let dflash_graph = use_graph
                     && rs
                         .iter()
@@ -2528,6 +2539,9 @@ impl NativeProposer {
                 let mut outputs = match outputs_res {
                     Ok(o) => o,
                     Err(e) => {
+                        for (r, &prev) in rs.iter_mut().zip(&prev_committed) {
+                            let _ = r.truncate(prev);
+                        }
                         for t in &engine.ranks {
                             let _ = t.device.make_current();
                             let _ = t.stream.synchronize();
@@ -2537,6 +2551,9 @@ impl NativeProposer {
                     }
                 };
                 if outputs.windows(2).any(|p| p[0] != p[1]) {
+                    for (r, &prev) in rs.iter_mut().zip(&prev_committed) {
+                        let _ = r.truncate(prev);
+                    }
                     Self::rollback_staged_memo_append(&mut self.current, memo_prev_lens);
                     return Err(loader_err("DFlash TP token disagreement"));
                 }
