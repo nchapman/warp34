@@ -75,6 +75,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "kv_format": "tq4",
         "kv_pages": 4096,
     },
+    "ornith-35b": {
+        "model": "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ",
+        "draft_model": "nchapman/Ornith-1.5-35B-A3B-DFlash-W4A16-HGPTQ",
+        "modes": ["plain", "dflash2", "dflash2-adaptive"],
+        "tp": 2,
+        "kv_format": "tq4",
+        "kv_pages": 4096,
+    },
     "qwen35-4b": {
         "model": "Qwen/Qwen3.5-4B",
         "draft_model": None,
@@ -174,6 +182,8 @@ def run_single_bench(
     gpus: str,
     timeout_s: int,
     topology: str = "single",
+    adaptive_draft: bool = False,
+    dflash_block_size: int | None = None,
 ) -> BenchPoint:
     prompt = build_realistic_prompt(target_len, variant=0)
     with tempfile.NamedTemporaryFile(
@@ -204,11 +214,13 @@ def run_single_bench(
         "--gen-len",
         str(gen_len),
     ]
-    if mode == "plain":
+    base_mode = mode[:-9] if mode.endswith("-adaptive") else mode
+    use_adaptive = adaptive_draft or mode.endswith("-adaptive")
+    if base_mode == "plain":
         cmd += ["--speculative", "off"]
-    elif mode == "mtp":
+    elif base_mode == "mtp":
         cmd += ["--speculative", "mtp"]
-    elif mode == "dflash2":
+    elif base_mode == "dflash2":
         if not draft_model:
             return BenchPoint(
                 mode=mode,
@@ -225,8 +237,12 @@ def run_single_bench(
                 error="dflash2 mode requested without --draft-model",
             )
         cmd += ["--speculative", "dflash2", "--draft-model", draft_model]
+        if dflash_block_size is not None:
+            cmd += ["--dflash-block-size", str(dflash_block_size)]
     else:
         raise ValueError(f"Unsupported mode: {mode}")
+    if use_adaptive and base_mode != "plain":
+        cmd += ["--adaptive-draft"]
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpus
@@ -375,6 +391,8 @@ def run_batched_sweep(
     gpus: str,
     timeout_s: int,
     topology: str = "single",
+    adaptive_draft: bool = False,
+    dflash_block_size: int | None = None,
 ) -> list[BatchPoint]:
     port = pick_free_port()
     cmd = [
@@ -399,11 +417,13 @@ def run_batched_sweep(
         "--port",
         str(port),
     ]
-    if mode == "plain":
+    base_mode = mode[:-9] if mode.endswith("-adaptive") else mode
+    use_adaptive = adaptive_draft or mode.endswith("-adaptive")
+    if base_mode == "plain":
         cmd += ["--speculative", "off"]
-    elif mode == "mtp":
+    elif base_mode == "mtp":
         cmd += ["--speculative", "mtp"]
-    elif mode == "dflash2":
+    elif base_mode == "dflash2":
         if not draft_model:
             return [
                 BatchPoint(
@@ -422,6 +442,10 @@ def run_batched_sweep(
                 for L in lengths
             ]
         cmd += ["--speculative", "dflash2", "--draft-model", draft_model]
+        if dflash_block_size is not None:
+            cmd += ["--dflash-block-size", str(dflash_block_size)]
+    if use_adaptive and base_mode != "plain":
+        cmd += ["--adaptive-draft"]
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpus
@@ -700,7 +724,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="sensenova-9b")
     p.add_argument("--model", default=None, help="Override preset target model")
     p.add_argument("--draft-model", default=None, help="Override preset DFlash2 draft model")
-    p.add_argument("--modes", default=None, help="Comma-separated modes: plain,mtp,dflash2")
+    p.add_argument("--modes", default=None, help="Comma-separated modes: plain,mtp,mtp-adaptive,dflash2,dflash2-adaptive")
+    p.add_argument("--adaptive-draft", action="store_true", help="Enable --adaptive-draft on all speculative modes")
+    p.add_argument("--dflash-block-size", type=int, default=None, choices=[8, 16], help="Override DFlash block size (8 or 16)")
     p.add_argument(
         "--lengths",
         default="512,2048,4096,8192,16384,32768",
@@ -814,6 +840,8 @@ def main(argv: list[str] | None = None) -> int:
                         gpus=topo_gpus,
                         timeout_s=args.timeout,
                         topology=topo,
+                        adaptive_draft=args.adaptive_draft,
+                        dflash_block_size=args.dflash_block_size,
                     )
                     single_points.append(pt)
 
@@ -849,6 +877,8 @@ def main(argv: list[str] | None = None) -> int:
                         gpus=topo_gpus,
                         timeout_s=args.timeout,
                         topology=topo,
+                        adaptive_draft=args.adaptive_draft,
+                        dflash_block_size=args.dflash_block_size,
                     )
                 )
 

@@ -178,6 +178,7 @@ pub struct AdaptiveDraftController {
     /// `0.0` means not yet observed.
     verify_ms: Vec<f64>,
     verify_seen: Vec<u32>,
+    verify_spike_streak: Vec<u8>,
     /// Online EMA of drafter latency (ms) by batch size (`1..=MAX_TRACKED_BATCH_SIZE`).
     draft_ms: [f64; MAX_TRACKED_BATCH_SIZE + 1],
     draft_seen: [u32; MAX_TRACKED_BATCH_SIZE + 1],
@@ -256,6 +257,7 @@ impl AdaptiveDraftController {
             slots,
             verify_ms: vec![0.0; MAX_TRACKED_VERIFY_TOKENS + 1],
             verify_seen: vec![0; MAX_TRACKED_VERIFY_TOKENS + 1],
+            verify_spike_streak: vec![0; MAX_TRACKED_VERIFY_TOKENS + 1],
             draft_ms: [0.0; MAX_TRACKED_BATCH_SIZE + 1],
             draft_seen: [0; MAX_TRACKED_BATCH_SIZE + 1],
             prob_calibration: 1.0,
@@ -435,10 +437,20 @@ impl AdaptiveDraftController {
         let mut expected = num_reqs as f64; // each request gets its anchor token
         let mut best_budget = 0usize;
         let mut best_tps = expected / (draft_ms + self.estimated_verify_ms(num_reqs));
+        let coarse_step = num_reqs.max(1);
 
         for (i, &(surv, _)) in ranked.iter().enumerate() {
             expected += surv;
             let budget = i + 1;
+            // Quantize batched verify budget to a graph-friendly ladder (multiples of batch
+            // size up to 4*B, then 2*B, plus full budget) so cold `batched_spec_verify_graphs`
+            // does not capture dozens of distinct shapes on the first burst.
+            let is_candidate = budget == total_candidates
+                || (budget <= 4 * coarse_step && budget.is_multiple_of(coarse_step))
+                || (budget > 4 * coarse_step && budget.is_multiple_of(2 * coarse_step));
+            if !is_candidate {
+                continue;
+            }
             let total_verify = num_reqs + budget;
             let cost = draft_ms + self.estimated_verify_ms(total_verify);
             let tps = expected / cost.max(1e-6);
@@ -474,7 +486,8 @@ impl AdaptiveDraftController {
 
         // 1. Update online verify latency table (skip the 1st observation per shape so lazy
         //    CUDA Graph capture stalls do not poison the steady-state replay cost curve, and
-        //    reject transient >2.5x spikes).
+        //    reject single >2.5x spikes while accepting 2 consecutive high observations as a
+        //    genuine context-length regime shift, e.g. 4K -> 32K on a live server).
         if verify_ms.is_finite()
             && verify_ms > 0.0
             && (1..=MAX_TRACKED_VERIFY_TOKENS).contains(&total_verify_tokens)
@@ -483,10 +496,19 @@ impl AdaptiveDraftController {
             *seen = seen.saturating_add(1);
             if *seen >= 2 {
                 let slot = &mut self.verify_ms[total_verify_tokens];
+                let streak = &mut self.verify_spike_streak[total_verify_tokens];
                 if *slot <= 0.0 {
                     *slot = verify_ms;
+                    *streak = 0;
                 } else if verify_ms <= *slot * 2.5 {
                     *slot = (1.0 - LATENCY_EMA_ALPHA) * *slot + LATENCY_EMA_ALPHA * verify_ms;
+                    *streak = 0;
+                } else {
+                    *streak = streak.saturating_add(1);
+                    if *streak >= 2 {
+                        *slot = verify_ms;
+                        *streak = 0;
+                    }
                 }
             }
         }
