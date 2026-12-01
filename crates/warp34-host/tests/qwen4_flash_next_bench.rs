@@ -35,6 +35,7 @@ fn test_qwen4_exp_reference_bench_suite() {
         kind: warp34_host::proposer::SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     engine
         .enable_speculative(&spec_cfg)

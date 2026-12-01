@@ -48,6 +48,7 @@ fn lossless_cold_and_warm(kind: SpeculativeKind, tp: usize, large: bool) {
             kind,
             mtp_k: 3,
             draft_model: draft,
+            dflash_block_size: None,
         })
         .unwrap();
     // Existing target-only cache entries cannot be mistaken for a complete
@@ -270,6 +271,7 @@ fn native_sampled_terminal_grammar() {
             kind: SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 3,
+            dflash_block_size: None,
         })
         .unwrap();
     let terminal = (0..engine.cfg.vocab_size as i32)
@@ -316,6 +318,7 @@ fn native_processed_sampling_and_grammar() {
             kind: SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 3,
+            dflash_block_size: None,
         })
         .unwrap();
     let plain = engine
@@ -605,6 +608,7 @@ fn speculative_verify_cuda_graph_matches_eager_and_sampled() {
         kind: SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     let mut eager =
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 1, KvFormatPolicy::Tq4, Some(16), false).unwrap();
@@ -693,6 +697,7 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
         kind: SpeculativeKind::DFlash2,
         draft_model: Some(draft_model.to_string()),
         mtp_k: 3,
+        dflash_block_size: None,
     };
     let mut eager_df =
         Qwen3_5Engine::load(target_model, 1, KvFormatPolicy::Tq4, Some(16), false).unwrap();
@@ -724,6 +729,7 @@ fn dflash_and_tp2_proposer_cuda_graphs_match_eager() {
         kind: SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     let mut eager_mtp2 =
         Qwen3_5Engine::load("Qwen/Qwen3.5-4B", 2, KvFormatPolicy::Tq4, Some(16), false).unwrap();

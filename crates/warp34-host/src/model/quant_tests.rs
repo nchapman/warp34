@@ -810,6 +810,7 @@ fn synthetic_hybrid_engine_forward_generate_and_diagnostics() {
             kind: crate::proposer::SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 2,
+            dflash_block_size: None,
         })
         .unwrap();
     let mtp_dump = engine.dump_prompt(&[1, 2, 3, 4]).unwrap();

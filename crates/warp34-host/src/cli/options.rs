@@ -150,10 +150,13 @@ Parallelism & Speculative Decoding:
                                       supports 2x/3x/4x GPU configs, e.g. --tp 1 --dp 3 or --tp 2 --dp 2;
                                       alias: --data-parallel-size)
   --dp-routing <policy>               DP request routing: prefix (default), least-loaded, round-robin
-  --speculative auto|mtp|dflash2|off  Speculative decoding (default: auto in serve/chat/generate — uses native MTP
-                                      when present or DFlash2 when --draft-model is set; off in bench/oracle)
-  --draft-model <id|path>             DFlash2 draft checkpoint (implies --speculative dflash2 when --speculative is auto)
+  --speculative auto|mtp|dflash|dflash2|off
+                                      Speculative decoding (default: auto in serve/chat/generate — uses native MTP
+                                      when present or DFlash/DFlash2 when --draft-model is set; off in bench/oracle;
+                                      alias: --speculative-algorithm)
+  --draft-model <id|path>             DFlash/DFlash2 draft checkpoint (implies --speculative dflash2 when --speculative is auto)
   --mtp-k <1..3>                      Draft tokens per MTP round (default: 3; alias: --num-speculative-tokens)
+  --dflash-block-size <8|16>          Override DFlash block size (default: checkpoint block_size; alias: --speculative-dflash-block-size)
   --no-cuda-graph, --enforce-eager    Disable CUDA Graph capture and run eager launches
 
 Serving Options (warp34 serve):
@@ -712,6 +715,7 @@ pub(crate) struct CudaCliOptions {
     pub(crate) speculative_kind: Option<crate::proposer::SpeculativeKind>,
     pub(crate) draft_model: Option<String>,
     pub(crate) mtp_k: usize,
+    pub(crate) dflash_block_size: Option<usize>,
     pub(crate) kv_pages: Option<usize>,
     pub(crate) ctx_tokens: Option<usize>,
     pub(crate) explicit_kv_pages: bool,
@@ -810,6 +814,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
     let mut speculative_kind = None;
     let mut draft_model = None;
     let mut mtp_k = 3usize;
+    let mut dflash_block_size: Option<usize> = None;
     let mut kv_pages = None;
     let mut ctx_tokens = None;
     let mut explicit_kv_pages = false;
@@ -874,6 +879,18 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
                     .ok_or("missing --mtp-k")?
                     .parse()
                     .map_err(|_| "invalid --mtp-k")?;
+            }
+            "--dflash-block-size" | "--speculative-dflash-block-size" => {
+                i += 1;
+                let bs: usize = args
+                    .get(i)
+                    .ok_or("missing --dflash-block-size")?
+                    .parse()
+                    .map_err(|_| "invalid --dflash-block-size")?;
+                if !matches!(bs, 8 | 16) {
+                    return Err("--dflash-block-size must be 8 or 16".into());
+                }
+                dflash_block_size = Some(bs);
             }
             "--ctx-size" | "-c" | "--context-length" | "--kv-tokens" => {
                 i += 1;
@@ -1313,6 +1330,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
         speculative_kind,
         draft_model,
         mtp_k,
+        dflash_block_size,
         kv_pages,
         ctx_tokens,
         explicit_kv_pages,
@@ -1496,6 +1514,11 @@ pub(crate) fn validate_cuda_options(
         } else {
             "--draft-model requires --speculative dflash2; native MTP uses target weights".into()
         });
+    }
+    if options.dflash_block_size.is_some()
+        && *speculative_kind != Some(crate::proposer::SpeculativeKind::DFlash2)
+    {
+        return Err("--dflash-block-size requires --speculative dflash/dflash2".into());
     }
     if *speculative_kind == Some(crate::proposer::SpeculativeKind::DFlash2) && draft_model.is_none()
     {
@@ -1770,6 +1793,7 @@ pub(crate) fn prepare_cuda_cli_with_env(
             kind,
             draft_model,
             mtp_k: options.mtp_k,
+            dflash_block_size: options.dflash_block_size,
         });
     for spec in &mut options.lora_modules {
         let dir = resolve(

@@ -274,15 +274,15 @@ pub(super) fn validate_config(dir: &Path, role: ModelRole) -> io::Result<()> {
             .any(|name| dir.join(name).exists())
             {
                 return Err(invalid(
-                    "unsupported quantized DFlash2 drafter; only compressed-tensors W4A16 / W4A16-HGPTQ or unquantized BF16/FP16 drafter weights are supported",
+                    "unsupported quantized DFlash drafter; only compressed-tensors W4A16 / W4A16-HGPTQ or unquantized BF16/FP16 drafter weights are supported",
                 ));
             }
-            if !root["architectures"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "DFlash2DraftModel"))
-            {
+            if !root["architectures"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|v| v == "DFlash2DraftModel" || v == "DFlashDraftModel")
+            }) {
                 return Err(invalid(
-                    "--draft-model requires a DFlash2DraftModel checkpoint",
+                    "--draft-model requires a DFlashDraftModel or DFlash2DraftModel checkpoint",
                 ));
             }
             #[cfg(feature = "cuda")]

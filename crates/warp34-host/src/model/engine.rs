@@ -139,6 +139,7 @@ impl Qwen3_5Engine {
             state_slots,
             native_mtp,
             None,
+            None,
             LoraCapacityReserve::default(),
         )?;
         let mut engine = Self::load_from_dir_with_capacity(
@@ -286,6 +287,7 @@ impl Qwen3_5Engine {
             ..PoolCapacity::default()
         };
         let mut resolved_draft: Option<std::path::PathBuf> = None;
+        let mut dflash_block_size: Option<usize> = None;
         if let Some(config) = &mut selected {
             match config.kind {
                 SpeculativeKind::Mtp => {
@@ -297,9 +299,9 @@ impl Qwen3_5Engine {
                     let name = config
                         .draft_model
                         .as_deref()
-                        .ok_or_else(|| loader_err("DFlash2 requires --draft-model"))?;
+                        .ok_or_else(|| loader_err("DFlash requires --draft-model"))?;
                     let draft = resolve_hf_model_dir(name)
-                        .map_err(|e| loader_err_ctx("resolve DFlash2 checkpoint", e.to_string()))?;
+                        .map_err(|e| loader_err_ctx("resolve DFlash checkpoint", e.to_string()))?;
                     capacity.state_slots = Some(
                         serving_state_slots(max_num_seqs.max(6))?
                             .max(max_num_seqs.saturating_mul(10)),
@@ -310,6 +312,7 @@ impl Qwen3_5Engine {
                             .ok_or_else(|| loader_err("DFlash checkpoint path is not UTF-8"))?
                             .to_owned(),
                     );
+                    dflash_block_size = config.dflash_block_size;
                     resolved_draft = Some(draft);
                 }
             }
@@ -325,13 +328,18 @@ impl Qwen3_5Engine {
                 capacity.state_slots.unwrap_or(base_state_slots),
                 capacity.native_mtp,
                 resolved_draft.as_deref(),
+                dflash_block_size,
                 lora_reserve,
             )?;
         let (dflash_reserve_bytes, dflash_min_state_slots) = if let Some(ref draft) = resolved_draft
         {
-            if let Ok(exact) =
-                crate::dflash::serving_reserve(draft, &cfg, tp_size, fit_plan.kv_pages * 16)
-            {
+            if let Ok(exact) = crate::dflash::serving_reserve(
+                draft,
+                &cfg,
+                tp_size,
+                fit_plan.kv_pages * 16,
+                dflash_block_size,
+            ) {
                 (exact.resident_bytes, exact.min_state_slots)
             } else {
                 (dflash_reserve_bytes, dflash_min_state_slots)

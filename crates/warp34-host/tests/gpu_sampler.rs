@@ -334,6 +334,7 @@ fn tp1_and_tp2_gpu_sampler_and_bitmask_parity_plain_and_speculative() {
                     kind: SpeculativeKind::Mtp,
                     draft_model: None,
                     mtp_k: 3,
+                    dflash_block_size: None,
                 })
                 .unwrap();
         }

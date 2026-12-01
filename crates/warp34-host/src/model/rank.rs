@@ -1060,6 +1060,7 @@ impl Qwen3_5ModelRank {
         requested_state_slots: usize,
         native_mtp: bool,
         dflash_draft_dir: Option<&Path>,
+        dflash_block_size: Option<usize>,
         lora_reserve: LoraCapacityReserve,
     ) -> Result<(ServingAutoFitPlan, usize, usize)> {
         let devices: Vec<i32> = (0..tp_size).map(|r| r as i32).collect();
@@ -1073,6 +1074,7 @@ impl Qwen3_5ModelRank {
             requested_state_slots,
             native_mtp,
             dflash_draft_dir,
+            dflash_block_size,
             lora_reserve,
         )
     }
@@ -1088,6 +1090,7 @@ impl Qwen3_5ModelRank {
         requested_state_slots: usize,
         native_mtp: bool,
         dflash_draft_dir: Option<&Path>,
+        dflash_block_size: Option<usize>,
         lora_reserve: LoraCapacityReserve,
     ) -> Result<(ServingAutoFitPlan, usize, usize)> {
         let tp_size = devices.len();
@@ -1162,12 +1165,13 @@ impl Qwen3_5ModelRank {
         let max_target_pages = ((max_model_context_tokens / 16) & !63).max(DEFAULT_TARGET_KV_PAGES);
         let dflash_budget = if let Some(draft) = dflash_draft_dir {
             Some(
-                crate::dflash::DFlashReserveBudget::load(draft, cfg, tp_size).map_err(|e| {
-                    loader_err_ctx(
-                        "DFlash2 memory preflight",
-                        format!("{}: {e}", draft.display()),
-                    )
-                })?,
+                crate::dflash::DFlashReserveBudget::load(draft, cfg, tp_size, dflash_block_size)
+                    .map_err(|e| {
+                        loader_err_ctx(
+                            "DFlash memory preflight",
+                            format!("{}: {e}", draft.display()),
+                        )
+                    })?,
             )
         } else {
             None

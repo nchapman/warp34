@@ -1138,6 +1138,10 @@ pub(crate) fn profile_bench_args(options: &CudaCliOptions, exe: &Path) -> Vec<St
             }
             crate::proposer::SpeculativeKind::DFlash2 => {
                 args.push("dflash2".to_string());
+                if let Some(bs) = options.dflash_block_size {
+                    args.push("--dflash-block-size".to_string());
+                    args.push(bs.to_string());
+                }
             }
         }
     }

@@ -2248,6 +2248,7 @@ mod tests {
             kind: SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 4,
+            dflash_block_size: None,
         };
         assert_eq!(serve_state_slot_seqs(2, Some(&mtp)), 2);
         let dflash = SpeculativeConfig {

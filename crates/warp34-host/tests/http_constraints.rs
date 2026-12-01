@@ -123,6 +123,7 @@ fn exercise(kind: SpeculativeKind) {
                 None
             },
             mtp_k: 3,
+            dflash_block_size: None,
         })
         .unwrap();
     let state = OpenAiServerState::new("constraint-test".into(), engine);
@@ -457,6 +458,7 @@ fn qwen3_6_moe_mtp_http_tool_and_schema_adherence() {
             kind: SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 3,
+            dflash_block_size: None,
         })
         .unwrap();
     let state = OpenAiServerState::new("qwen3.6-moe-test".into(), engine);

@@ -125,7 +125,7 @@ fn cached_sensenova_9b_native_bf16_dflash_block() {
         .step_tokens(&tokens, 0, &pages, state, state, false, None)
         .unwrap();
     let target = &engine.ranks[0];
-    let mut draft = DFlash2Rank::load(target, &dir, 64, 64).unwrap();
+    let mut draft = DFlash2Rank::load(target, &dir, 64, 64, None).unwrap();
     for l in draft.kv_layouts() {
         assert_eq!(l.namespace_id, WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX);
         assert_eq!(l.k_format, WARP34_KV_FORMAT_BF16);

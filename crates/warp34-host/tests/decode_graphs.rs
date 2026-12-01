@@ -239,6 +239,7 @@ fn batched_spec_verify_graphs_match_eager_uniform_and_nonuniform() {
                 kind: warp34_host::proposer::SpeculativeKind::Mtp,
                 mtp_k: 3,
                 draft_model: None,
+                dflash_block_size: None,
             })
             .unwrap();
         let shapes: &[&[usize]] = &[&[3, 3], &[2, 4], &[2, 3, 2], &[3, 3, 3, 3, 3, 3, 3, 3]];

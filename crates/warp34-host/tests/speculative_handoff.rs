@@ -28,6 +28,7 @@ fn worker_with_policy(kind: Option<SpeculativeKind>, policy: KvFormatPolicy) -> 
                         mtp_k: 3,
                         draft_model: (kind == SpeculativeKind::DFlash2)
                             .then(|| "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ".into()),
+                        dflash_block_size: None,
                     })
                     .map_err(|e| e.to_string())?;
             }
@@ -473,6 +474,7 @@ fn batched_mtp_max4_handles_8_burst_and_reuses_warm_prefixes() {
                     kind: SpeculativeKind::Mtp,
                     draft_model: None,
                     mtp_k: 3,
+                    dflash_block_size: None,
                 }),
             )
             .map_err(|e| e.to_string())
@@ -553,6 +555,7 @@ fn batched_mtp_max4_handles_8_burst_and_reuses_warm_prefixes() {
                     kind: SpeculativeKind::Mtp,
                     draft_model: None,
                     mtp_k: 3,
+                    dflash_block_size: None,
                 }),
             )
             .map_err(|e| e.to_string())
@@ -714,6 +717,7 @@ fn batched_mtp_stochastic_and_tp2_greedy_stay_speculative() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             Ok(engine)
@@ -841,6 +845,7 @@ fn batched_mtp_stochastic_and_tp2_greedy_stay_speculative() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             Ok(engine)
@@ -931,6 +936,7 @@ fn batched_mtp_full_window_budgets_stay_speculative_and_preserve_radix_cache() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             Ok(engine)
@@ -1163,6 +1169,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                             mtp_k: 3,
                             draft_model: (kind == SpeculativeKind::DFlash2)
                                 .then(|| "nchapman/SenseNova-Loop-9B-DFlash2-W4A16-HGPTQ".into()),
+                            dflash_block_size: None,
                         })
                         .map_err(|e| e.to_string())?;
                 }
@@ -1416,6 +1423,7 @@ fn mtp_plain_memo_siblings_and_dp_l2_warmup_and_hol_yield_regressions() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             engine.set_dp_prefix_pool(0, pool_w0);
@@ -1496,6 +1504,7 @@ fn mtp_plain_memo_siblings_and_dp_l2_warmup_and_hol_yield_regressions() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             engine.set_dp_prefix_pool(1, pool_w1);
@@ -1668,6 +1677,7 @@ fn mtp_plain_memo_siblings_and_dp_l2_warmup_and_hol_yield_regressions() {
                     kind: SpeculativeKind::Mtp,
                     mtp_k: 3,
                     draft_model: None,
+                    dflash_block_size: None,
                 })
                 .map_err(|e| e.to_string())?;
             engine.set_dp_prefix_pool(1, pool_w2);
@@ -1952,6 +1962,7 @@ fn dflash2_projected_ctx_plain_recovery_and_batched_draft_parity() {
                     kind: SpeculativeKind::DFlash2,
                     draft_model: Some(draft_model.into()),
                     mtp_k: 0,
+                    dflash_block_size: None,
                 }),
             )
             .map_err(|e| e.to_string())

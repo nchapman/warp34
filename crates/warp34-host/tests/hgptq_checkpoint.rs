@@ -39,6 +39,7 @@ fn qualify_model(model_dir: &std::path::Path, tp: usize) -> Vec<i32> {
             kind: SpeculativeKind::Mtp,
             mtp_k: 3,
             draft_model: None,
+            dflash_block_size: None,
         })
         .unwrap();
     for k in [1, 2, 3] {
@@ -216,6 +217,7 @@ fn pinned_hgptq_dflash2_lossless_and_tp2() {
                 kind: SpeculativeKind::DFlash2,
                 mtp_k: 1,
                 draft_model: Some(draft_dir.to_str().unwrap().to_string()),
+                dflash_block_size: None,
             })
             .unwrap();
         let spec = engine.generate_tokens(&prompt, 32, false).unwrap();

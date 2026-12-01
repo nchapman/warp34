@@ -40,6 +40,7 @@ pub struct SpeculativeConfig {
     pub kind: SpeculativeKind,
     pub draft_model: Option<String>,
     pub mtp_k: usize,
+    pub dflash_block_size: Option<usize>,
 }
 enum Ranks {
     Mtp(Vec<Qwen3_5MtpRank>),
@@ -262,10 +263,12 @@ impl NativeProposer {
             t.batched_decode_graphs.clear();
         }
         if config.kind == SpeculativeKind::Mtp
-            && (!matches!(config.mtp_k, 1..=3) || config.draft_model.is_some())
+            && (!matches!(config.mtp_k, 1..=3)
+                || config.draft_model.is_some()
+                || config.dflash_block_size.is_some())
         {
             return Err(loader_err(
-                "native MTP requires k=1..3 and uses the target checkpoint",
+                "native MTP requires k=1..3, uses the target checkpoint, and does not accept dflash_block_size",
             ));
         }
         let num_pages = engine.ranks[0].kv_pool.num_pages;
@@ -341,12 +344,19 @@ impl NativeProposer {
                 let dir = resolve_hf_model_dir(name)
                     .map_err(|_| loader_err("resolve DFlash2 checkpoint"))?;
                 let dflash_max_rows = max_rows.min(DFLASH2_MAX_BATCH_ROWS);
+                let block_override = config.dflash_block_size;
                 let ranks = if engine.ranks.len() <= 1 {
                     engine
                         .ranks
                         .iter()
                         .map(|t| {
-                            let mut r = DFlash2Rank::load(t, &dir, capacity, dflash_max_rows)?;
+                            let mut r = DFlash2Rank::load(
+                                t,
+                                &dir,
+                                capacity,
+                                dflash_max_rows,
+                                block_override,
+                            )?;
                             r.use_cuda_graph = use_graph;
                             Ok(r)
                         })
@@ -359,8 +369,13 @@ impl NativeProposer {
                             .iter()
                             .map(|t| {
                                 s.spawn(move || {
-                                    let mut r =
-                                        DFlash2Rank::load(t, dir_ref, capacity, dflash_max_rows)?;
+                                    let mut r = DFlash2Rank::load(
+                                        t,
+                                        dir_ref,
+                                        capacity,
+                                        dflash_max_rows,
+                                        block_override,
+                                    )?;
                                     r.use_cuda_graph = use_graph;
                                     Ok(r)
                                 })
