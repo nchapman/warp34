@@ -16,9 +16,9 @@ on:
 
 # Never cancel a release-tag build: a cancelled run can leave `:X.Y.Z` unpublished
 # or, worse, publish `SHA256SUMS` without its tarball. Only `workflow_dispatch`
-# dry-runs supersede each other. A tag job cancelled with no runner assigned and
-# zero steps run is Sprinters spot reclamation ("canceled by @sprinters-sh[bot]"),
-# not concurrency — re-run it.
+# dry-runs supersede each other. A job cancelled with no runner assigned and
+# zero steps run is AWS refusing capacity past the 32-vCPU account limit
+# ("canceled by @sprinters-sh[bot]"), not concurrency — re-run it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
@@ -28,9 +28,11 @@ env:
 
 jobs:
   release-linux-x86_64:
-    # m7a.2xlarge = 8 vCPU / 32 GiB: nvcc runs 8 jobs and rustc sizes to 8
-    # threads instead of oversubscribing 16 jobs onto 16 cores. Same
-    # $/CPU-second, half the bill, deeper spot pool (fewer reclaims).
+    # AWS account limit: 32 vCPUs at once. m7a.2xlarge (8 vCPU / 32 GiB) keeps a
+    # simultaneous main docker + tag docker + release at 24 vCPUs. The old
+    # m7a.4xlarge pushed that to 48 and AWS refused the capacity, which shows up
+    # as the job "canceled by @sprinters-sh[bot]" with no runner attached.
+    # WARP34_NVCC_JOBS=8 / CARGO_BUILD_JOBS=8 = one job per core.
     runs-on: sprinters:aws:ubuntu-24.04-minimal:m7a.2xlarge:temp=gp3/48/max/max:spot=rerun
     permissions:
       contents: write
