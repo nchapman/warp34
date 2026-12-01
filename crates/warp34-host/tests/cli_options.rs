@@ -72,7 +72,9 @@ fn speculative_cli_validation_without_a_visible_gpu() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--speculative auto|mtp|dflash2|off"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--speculative auto|mtp|dflash|dflash2|off")
+    );
 }
 
 #[test]
@@ -128,7 +130,8 @@ fn cli_option_parsing_preserves_errors_and_help_short_circuit() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("--speculative auto|mtp|dflash2|off")
+            String::from_utf8_lossy(&out.stderr)
+                .contains("--speculative auto|mtp|dflash|dflash2|off")
         );
     }
 }
