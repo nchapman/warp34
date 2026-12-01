@@ -75,6 +75,18 @@ pub struct DFlash2Config {
     pub layer_is_causal: Vec<bool>,
 }
 impl DFlash2Config {
+    pub fn with_block_size_override(mut self, block_size: Option<usize>) -> Result<Self> {
+        if let Some(bs) = block_size {
+            if !matches!(bs, 8 | 16) || bs > self.block_size || bs < self.taps {
+                return Err(loader_err(
+                    "unsupported --dflash-block-size (must be 8 or 16 and <= checkpoint block_size)",
+                ));
+            }
+            self.block_size = bs;
+        }
+        Ok(self)
+    }
+
     #[inline]
     pub fn num_layers(&self) -> usize {
         self.model.num_hidden_layers
@@ -1107,8 +1119,9 @@ impl DFlash2Rank {
         dir: &Path,
         capacity: usize,
         max_rows: usize,
+        block_size_override: Option<usize>,
     ) -> Result<Self> {
-        let cfg = DFlash2Config::load(dir)?;
+        let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
         let c = &cfg.model;
         let (h, d, tp, r) = (c.hidden_size, c.head_dim, t.tp_size, t.rank);
         if !matches!(tp, 1 | 2 | 4)

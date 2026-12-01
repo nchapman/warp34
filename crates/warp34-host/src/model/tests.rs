@@ -11,6 +11,7 @@ mod dflash_serving_preflight_tests {
             kind: crate::proposer::SpeculativeKind::DFlash2,
             draft_model: None,
             mtp_k: 1,
+            dflash_block_size: None,
         };
         let error = Qwen3_5Engine::load_for_serving_with_speculative(
             target.path().to_str().unwrap(),

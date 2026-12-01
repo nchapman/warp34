@@ -755,6 +755,7 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
         kind: warp34_host::proposer::SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     let mut engine_tp1_graph =
         Qwen3_5Engine::load_from_dir(&dir, 1, KvFormatPolicy::Fp16, Some(64), true)
@@ -1497,6 +1498,7 @@ fn verify_qwen4_exp_dflash2_lossless(
             kind: warp34_host::proposer::SpeculativeKind::DFlash2,
             draft_model: Some("nchapman/Qwen3.8-Flash-Next-DFlash2-W4A16-HGPTQ".to_string()),
             mtp_k: 1,
+            dflash_block_size: None,
         })
         .unwrap_or_else(|e| panic!("enable real Qwen3.8 DFlash2 on {label}: {e:?}"));
     let df_cold = engine
@@ -1631,6 +1633,7 @@ fn test_qwen4_exp_real_checkpoint_tp1_and_tp2() {
         kind: warp34_host::proposer::SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     engine_tp1
         .enable_speculative(&spec_cfg)
@@ -1772,6 +1775,7 @@ fn test_qwen4_exp_real_checkpoint_tp1_and_tp2() {
             kind: warp34_host::proposer::SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 3,
+            dflash_block_size: None,
         };
         let t_mtp_load = std::time::Instant::now();
         engine_tp2
@@ -1886,6 +1890,7 @@ fn test_qwen4_flash_next_128tok_plain_mtp3_dflash2_exact_parity() {
                 kind: warp34_host::proposer::SpeculativeKind::Mtp,
                 draft_model: None,
                 mtp_k: 3,
+                dflash_block_size: None,
             })
             .unwrap();
         let mtp = engine
@@ -1897,6 +1902,7 @@ fn test_qwen4_flash_next_128tok_plain_mtp3_dflash2_exact_parity() {
                 kind: warp34_host::proposer::SpeculativeKind::DFlash2,
                 draft_model: Some("nchapman/Qwen3.8-Flash-Next-DFlash2-W4A16-HGPTQ".to_string()),
                 mtp_k: 1,
+                dflash_block_size: None,
             })
             .unwrap();
         let dflash = engine

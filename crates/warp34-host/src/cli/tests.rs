@@ -778,11 +778,13 @@ fn serve_state_slot_seqs_promotes_small_max_num_seqs_for_dflash2() {
         kind: crate::proposer::SpeculativeKind::DFlash2,
         draft_model: Some("draft".to_string()),
         mtp_k: 3,
+        dflash_block_size: None,
     };
     let mtp = crate::proposer::SpeculativeConfig {
         kind: crate::proposer::SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     assert_eq!(serve_state_slot_seqs(1, Some(&dflash)), 6);
     assert_eq!(serve_state_slot_seqs(2, Some(&dflash)), 6);
@@ -990,6 +992,7 @@ fn token_counts_ctx_size_and_serve_effective_kv_pages() {
         kind: crate::proposer::SpeculativeKind::Mtp,
         draft_model: None,
         mtp_k: 3,
+        dflash_block_size: None,
     };
     assert_eq!(ServeCliConfig::effective_kv_pages(None, None, None), None);
     assert_eq!(

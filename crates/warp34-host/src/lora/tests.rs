@@ -2234,6 +2234,7 @@ fn test_synthetic_fp16_multi_lora_tp1_tp2_and_mtp() {
             kind: crate::proposer::SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 2,
+            dflash_block_size: None,
         })
         .unwrap();
     for (idx, lid) in [BASE_MODEL_LORA_ID, 0, 1].into_iter().enumerate() {

@@ -143,6 +143,7 @@ fn single_client_27b_mtp_fits_both_long_context_budgets() {
                 kind: SpeculativeKind::Mtp,
                 draft_model: None,
                 mtp_k: 3,
+                dflash_block_size: None,
             })
             .unwrap_or_else(|error| panic!("MTP allocation failed at {pages} pages: {error}"));
         assert_eq!(engine.ranks[0].kv_pool.num_pages, pages);
@@ -178,6 +179,7 @@ fn single_client_27b_dflash_serving_preserves_32k_context() {
             kind: SpeculativeKind::DFlash2,
             draft_model: Some(draft.to_str().unwrap().to_owned()),
             mtp_k: 3,
+            dflash_block_size: None,
         }),
     )
     .expect("single-client DFlash must not require the preferred 24-slot state pool");
@@ -197,6 +199,7 @@ fn single_client_27b_dflash_serving_preserves_32k_context() {
             kind: SpeculativeKind::DFlash2,
             draft_model: Some(draft.to_str().unwrap().to_owned()),
             mtp_k: 3,
+            dflash_block_size: None,
         }),
         &[],
     )
@@ -244,6 +247,7 @@ fn concurrent_27b_mtp_serving_allocates_verify_and_burst_state_slots() {
             kind: SpeculativeKind::Mtp,
             draft_model: None,
             mtp_k: 3,
+            dflash_block_size: None,
         }),
     )
     .expect("concurrent 27B MTP serving must fit 4096 KV pages");
@@ -284,6 +288,7 @@ fn flash_next_serving_mtp_and_dflash2_allocate_state_pools_tp1_and_tp2() {
                 kind: SpeculativeKind::Mtp,
                 draft_model: None,
                 mtp_k: 3,
+                dflash_block_size: None,
             }),
         )
         .expect("TP=2 Flash-Next MTP-3 serving at 4096 KV pages must fit in 24 GiB/rank");
@@ -311,6 +316,7 @@ fn flash_next_serving_mtp_and_dflash2_allocate_state_pools_tp1_and_tp2() {
                 kind: SpeculativeKind::DFlash2,
                 draft_model: Some(draft.to_str().unwrap().to_owned()),
                 mtp_k: 3,
+                dflash_block_size: None,
             }),
         )
         .expect("TP=2 Flash-Next DFlash2 serving at 4096 KV pages must fit in 24 GiB/rank");

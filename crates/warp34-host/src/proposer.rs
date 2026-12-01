@@ -40,6 +40,7 @@ pub struct SpeculativeConfig {
     pub kind: SpeculativeKind,
     pub draft_model: Option<String>,
     pub mtp_k: usize,
+    pub dflash_block_size: Option<usize>,
 }
 enum Ranks {
     Mtp(Vec<Qwen3_5MtpRank>),
@@ -341,12 +342,19 @@ impl NativeProposer {
                 let dir = resolve_hf_model_dir(name)
                     .map_err(|_| loader_err("resolve DFlash2 checkpoint"))?;
                 let dflash_max_rows = max_rows.min(DFLASH2_MAX_BATCH_ROWS);
+                let block_override = config.dflash_block_size;
                 let ranks = if engine.ranks.len() <= 1 {
                     engine
                         .ranks
                         .iter()
                         .map(|t| {
-                            let mut r = DFlash2Rank::load(t, &dir, capacity, dflash_max_rows)?;
+                            let mut r = DFlash2Rank::load(
+                                t,
+                                &dir,
+                                capacity,
+                                dflash_max_rows,
+                                block_override,
+                            )?;
                             r.use_cuda_graph = use_graph;
                             Ok(r)
                         })
@@ -359,8 +367,13 @@ impl NativeProposer {
                             .iter()
                             .map(|t| {
                                 s.spawn(move || {
-                                    let mut r =
-                                        DFlash2Rank::load(t, dir_ref, capacity, dflash_max_rows)?;
+                                    let mut r = DFlash2Rank::load(
+                                        t,
+                                        dir_ref,
+                                        capacity,
+                                        dflash_max_rows,
+                                        block_override,
+                                    )?;
                                     r.use_cuda_graph = use_graph;
                                     Ok(r)
                                 })
