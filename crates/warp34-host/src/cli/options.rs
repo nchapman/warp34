@@ -816,7 +816,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
     let mut draft_model = None;
     let mut mtp_k = 3usize;
     let mut dflash_block_size: Option<usize> = None;
-    let mut adaptive_draft = false;
+    let mut adaptive_draft = true;
     let mut kv_pages = None;
     let mut ctx_tokens = None;
     let mut explicit_kv_pages = false;

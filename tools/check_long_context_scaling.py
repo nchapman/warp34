@@ -241,8 +241,8 @@ def run_single_bench(
             cmd += ["--dflash-block-size", str(dflash_block_size)]
     else:
         raise ValueError(f"Unsupported mode: {mode}")
-    if use_adaptive and base_mode != "plain":
-        cmd += ["--adaptive-draft"]
+    if base_mode != "plain":
+        cmd += ["--adaptive-draft" if use_adaptive else "--no-adaptive-draft"]
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpus
@@ -444,8 +444,8 @@ def run_batched_sweep(
         cmd += ["--speculative", "dflash2", "--draft-model", draft_model]
         if dflash_block_size is not None:
             cmd += ["--dflash-block-size", str(dflash_block_size)]
-    if use_adaptive and base_mode != "plain":
-        cmd += ["--adaptive-draft"]
+    if base_mode != "plain":
+        cmd += ["--adaptive-draft" if use_adaptive else "--no-adaptive-draft"]
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpus

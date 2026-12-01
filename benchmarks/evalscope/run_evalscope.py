@@ -528,7 +528,12 @@ def main() -> int:
     ap.add_argument("--speculative", default="mtp", choices=["auto", "mtp", "dflash2", "off"])
     ap.add_argument("--draft-model", default=None, help="Optional DFlash2 drafter repo/path")
     ap.add_argument("--dflash-block-size", type=int, default=None, choices=[8, 16], help="Optional --dflash-block-size override")
-    ap.add_argument("--adaptive-draft", action="store_true", help="Pass --adaptive-draft to warp34 serve")
+    ap.add_argument(
+        "--adaptive-draft",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable --adaptive-draft on warp34 serve (default: enabled)",
+    )
     ap.add_argument("--kv-format", default="tq4")
     ap.add_argument("--kv-pages", type=int, default=0, help="Override KV pages (0 = auto-fit full VRAM)")
     ap.add_argument("--max-num-seqs", type=int, default=8)
@@ -612,6 +617,8 @@ def main() -> int:
         cmd += ["--dflash-block-size", str(args.dflash_block_size)]
     if args.adaptive_draft:
         cmd.append("--adaptive-draft")
+    else:
+        cmd.append("--no-adaptive-draft")
     if args.offline and not args.online_hub:
         cmd.append("--offline")
     if args.router:

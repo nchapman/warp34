@@ -1146,6 +1146,8 @@ pub(crate) fn profile_bench_args(options: &CudaCliOptions, exe: &Path) -> Vec<St
         }
         if options.adaptive_draft {
             args.push("--adaptive-draft".to_string());
+        } else {
+            args.push("--no-adaptive-draft".to_string());
         }
     }
     for (flag, value) in [

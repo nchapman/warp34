@@ -1947,7 +1947,7 @@ fn dflash_block_size_and_alias_cli_validation() {
         "16",
     ]);
     assert_eq!(sglang_alias.dflash_block_size, Some(16));
-    assert!(!sglang_alias.adaptive_draft);
+    assert!(sglang_alias.adaptive_draft);
 
     let adaptive = parse(&[
         "bench",
