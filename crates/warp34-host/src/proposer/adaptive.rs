@@ -140,10 +140,10 @@ impl AdaptiveBatchSlot {
         while idx > 0 {
             let prev_step = self.candidate_steps[idx - 1];
             let drop_threshold = if prev_step == 0 {
-                0.5
+                (0.35 + self.down_hysteresis).max(0.20)
             } else {
-                prev_step as f64 - 0.5
-            } + self.down_hysteresis;
+                (prev_step as f64 * 0.35 + 0.15 + self.down_hysteresis).max(0.25)
+            };
             if self.ema_accept_len <= drop_threshold {
                 idx -= 1;
             } else {
@@ -154,7 +154,11 @@ impl AdaptiveBatchSlot {
         if idx == old_idx {
             while idx + 1 < self.candidate_steps.len() {
                 let cur_step = self.candidate_steps[idx];
-                let rise_threshold = (cur_step as f64 - 0.5).max(0.5) + self.up_hysteresis;
+                let rise_threshold = if cur_step == 0 {
+                    0.50 + self.up_hysteresis
+                } else {
+                    cur_step as f64 * 0.40 + 0.25 + self.up_hysteresis
+                };
                 if self.ema_accept_len > rise_threshold {
                     idx += 1;
                 } else {
@@ -214,8 +218,8 @@ impl AdaptiveDraftController {
         };
 
         let slots = [
-            // B = 1: full range, mild downward hysteresis (SGLang default -0.25)
-            AdaptiveBatchSlot::new(make_candidates(max_k), max_k, -0.25, 0.0),
+            // B = 1: full range, conservative step-down so moderate-entropy workloads keep k=3
+            AdaptiveBatchSlot::new(make_candidates(max_k), max_k, -0.10, 0.0),
             // B = 2..=4: full range for MTP, capped at 7 for DFlash
             AdaptiveBatchSlot::new(
                 make_candidates(if kind == SpeculativeKind::DFlash2 {
