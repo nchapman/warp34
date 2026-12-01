@@ -1913,3 +1913,89 @@ fn dp_cli_options_and_validation() {
     let dp0 = parse(&["serve", "org/model", "--dp", "0"]);
     assert!(validate_cuda_command(&dp0, "serve").is_err());
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn dflash_block_size_and_alias_cli_validation() {
+    let ok = parse(&[
+        "bench",
+        "--model",
+        "org/target",
+        "--speculative",
+        "dflash",
+        "--draft-model",
+        "org/draft",
+        "--dflash-block-size",
+        "8",
+    ]);
+    assert_eq!(
+        ok.speculative_kind,
+        Some(crate::proposer::SpeculativeKind::DFlash2)
+    );
+    assert_eq!(ok.dflash_block_size, Some(8));
+    assert!(validate_cuda_command(&ok, "bench").is_ok());
+
+    let sglang_alias = parse(&[
+        "serve",
+        "--model",
+        "org/target",
+        "--speculative-algorithm",
+        "dflash",
+        "--speculative-draft-model-path",
+        "org/draft",
+        "--speculative-dflash-block-size",
+        "16",
+    ]);
+    assert_eq!(sglang_alias.dflash_block_size, Some(16));
+    assert!(validate_cuda_command(&sglang_alias, "serve").is_ok());
+
+    let prof_args = super::oracle::profile_bench_args(&ok, std::path::Path::new("/bin/warp34"));
+    let bs_pos = prof_args
+        .iter()
+        .position(|a| a == "--dflash-block-size")
+        .expect("profile_bench_args must forward --dflash-block-size");
+    assert_eq!(prof_args.get(bs_pos + 1).map(String::as_str), Some("8"));
+
+    // Invalid block sizes are rejected at parse time.
+    let bad_bs = parse_cuda_options(&args(&[
+        "bench",
+        "--model",
+        "org/target",
+        "--speculative",
+        "dflash",
+        "--draft-model",
+        "org/draft",
+        "--dflash-block-size",
+        "12",
+    ]));
+    assert!(bad_bs.is_err());
+
+    // --dflash-block-size with --speculative mtp or off is rejected before model resolution.
+    for values in [
+        &[
+            "bench",
+            "--model",
+            "org/target",
+            "--speculative",
+            "mtp",
+            "--dflash-block-size",
+            "8",
+        ][..],
+        &[
+            "serve",
+            "--model",
+            "org/target",
+            "--speculative",
+            "off",
+            "--dflash-block-size",
+            "8",
+        ][..],
+    ] {
+        let err = prepare_cuda_cli(&args(values), |_, _, _| {
+            panic!("invalid --dflash-block-size must fail before resolution")
+        })
+        .err()
+        .expect("expected error");
+        assert!(err.contains("--dflash-block-size requires --speculative dflash/dflash2"));
+    }
+}

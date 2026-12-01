@@ -263,10 +263,12 @@ impl NativeProposer {
             t.batched_decode_graphs.clear();
         }
         if config.kind == SpeculativeKind::Mtp
-            && (!matches!(config.mtp_k, 1..=3) || config.draft_model.is_some())
+            && (!matches!(config.mtp_k, 1..=3)
+                || config.draft_model.is_some()
+                || config.dflash_block_size.is_some())
         {
             return Err(loader_err(
-                "native MTP requires k=1..3 and uses the target checkpoint",
+                "native MTP requires k=1..3, uses the target checkpoint, and does not accept dflash_block_size",
             ));
         }
         let num_pages = engine.ranks[0].kv_pool.num_pages;

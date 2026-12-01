@@ -78,8 +78,12 @@ impl DFlash2Config {
     pub fn with_block_size_override(mut self, block_size: Option<usize>) -> Result<Self> {
         if let Some(bs) = block_size {
             if !matches!(bs, 8 | 16) || bs > self.block_size || bs < self.taps {
-                return Err(loader_err(
-                    "unsupported --dflash-block-size (must be 8 or 16 and <= checkpoint block_size)",
+                return Err(loader_err_ctx(
+                    "DFlash block size override",
+                    format!(
+                        "unsupported --dflash-block-size {bs} (must be 8 or 16, <= checkpoint block_size {}, and >= conv_kernel_size {})",
+                        self.block_size, self.taps
+                    ),
                 ));
             }
             self.block_size = bs;
@@ -186,7 +190,7 @@ impl DFlash2Config {
         {
             return Err(loader_err_ctx(
                 "DFlash model config",
-                "unsupported quantized DFlash2 drafter; only compressed-tensors W4A16/W8A16 (incl. HGPTQ) or unquantized BF16/FP16 drafter weights are supported",
+                "unsupported quantized DFlash drafter; only compressed-tensors W4A16/W8A16 (incl. HGPTQ) or unquantized BF16/FP16 drafter weights are supported",
             ));
         }
         let dc = root.get("dflash_config").unwrap_or(&root);
@@ -248,6 +252,11 @@ impl DFlash2Config {
             .get("is_causal")
             .or_else(|| root.get("is_causal"))
             .and_then(Value::as_bool);
+        let sliding_non_causal = root
+            .get("sliding_window_non_causal")
+            .or_else(|| body.get("sliding_window_non_causal"))
+            .and_then(Value::as_bool)
+            == Some(true);
         let (layer_windows, layer_is_causal) = if let Some(raw_types) = body.get("layer_types") {
             let types = raw_types
                 .as_array()
@@ -265,8 +274,9 @@ impl DFlash2Config {
                         }
                         wins[idx] = window;
                         // SGLang `_get_dflash_layer_attention_params` & vLLM `_dflash_layer_causal`:
-                        // sliding_attention defaults to causal unless `is_causal: false` is explicit.
-                        causals[idx] = explicit_is_causal.unwrap_or(true);
+                        // sliding_attention defaults to causal unless `is_causal: false` or
+                        // Speculators' `sliding_window_non_causal: true` is explicit.
+                        causals[idx] = explicit_is_causal.unwrap_or(!sliding_non_causal);
                     }
                     Some("full_attention") => {
                         wins[idx] = 0;
@@ -378,7 +388,6 @@ impl DFlash2Config {
             || m.num_key_value_heads == 0
             || !m.num_attention_heads.is_multiple_of(m.num_key_value_heads)
             || m.intermediate_size == 0
-            || explicit_is_causal == Some(true)
             || body.get("attention_bias").and_then(Value::as_bool) == Some(true)
             || body
                 .get("output_multiplier")
@@ -880,7 +889,7 @@ fn dflash_ring_params(cfg: &DFlash2Config, tp: usize, target_tiered_moe: bool) -
     } else {
         // Tiered MoE (e.g. Flash-Next 80B-A3B) runs at <= 4 concurrent sequences on 24 GiB cards;
         // capping ring KV at 4 slots preserves GDN state-pool headroom (`>= 13` slots on TP=2).
-        let slots = if target_tiered_moe || (tp == 1 && cfg.model.hidden_size == 2560) {
+        let slots = if target_tiered_moe || (tp == 1 && cfg.model.hidden_size <= 2560) {
             4
         } else {
             8
@@ -890,6 +899,18 @@ fn dflash_ring_params(cfg: &DFlash2Config, tp: usize, target_tiered_moe: bool) -
             (cfg.window + cfg.block_size).div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS) + 9,
         )
     }
+}
+
+/// Scratch arena size for context ingestion (`256`-row chunks). Always `>= 32 MiB`,
+/// expanding cleanly for high `feature_count()` (up to `DFLASH_MAX_LAYERS = 16`).
+fn dflash_scratch_bytes(cfg: &DFlash2Config) -> usize {
+    let ingest_peak = 256usize
+        .saturating_mul(cfg.model.hidden_size)
+        .saturating_mul(cfg.feature_count().saturating_add(2))
+        .saturating_mul(2)
+        .saturating_add(4 * 1024 * 1024);
+    let aligned = (ingest_peak + (1024 * 1024 - 1)) & !(1024 * 1024 - 1);
+    (32 * 1024 * 1024).max(aligned)
 }
 
 fn mandatory_bytes(
@@ -929,7 +950,7 @@ fn mandatory_bytes(
             cfg.model.head_dim,
             4,
         ])?,
-        32 * 1024 * 1024,
+        dflash_scratch_bytes(cfg),
         DFLASH2_FORWARD_GRAPH_ARENA_BYTES,
         product(&[b, h, 2])?,
         product(&[b - 1, cfg.selector_rank, 2])?.max(16),
@@ -977,8 +998,13 @@ pub(crate) struct DFlashReserveBudget {
 }
 
 impl DFlashReserveBudget {
-    pub(crate) fn load(dir: &Path, target: &ModelConfig, tp: usize) -> Result<Self> {
-        let cfg = DFlash2Config::load(dir)?;
+    pub(crate) fn load(
+        dir: &Path,
+        target: &ModelConfig,
+        tp: usize,
+        block_size_override: Option<usize>,
+    ) -> Result<Self> {
+        let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
         if cfg.model.hidden_size != target.hidden_size || cfg.model.vocab_size != target.vocab_size
         {
             return Err(loader_err("DFlash target hidden/vocabulary/tap mismatch"));
@@ -1026,8 +1052,9 @@ pub(crate) fn serving_reserve(
     target: &ModelConfig,
     tp: usize,
     capacity: usize,
+    block_size_override: Option<usize>,
 ) -> Result<ServingReserve> {
-    let cfg = DFlash2Config::load(dir)?;
+    let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
     if cfg.model.hidden_size != target.hidden_size || cfg.model.vocab_size != target.vocab_size {
         return Err(loader_err("DFlash target hidden/vocabulary/tap mismatch"));
     }
@@ -1846,6 +1873,7 @@ impl DFlash2Rank {
         };
         t.stream.synchronize()?;
         let all_pages = raw_pages;
+        let scratch_bytes = dflash_scratch_bytes(&cfg);
         let slot_page_offsets =
             Self::uniform_slot_page_offsets(all_pages.len(), default_batch_slots);
         Ok(Self {
@@ -1857,7 +1885,7 @@ impl DFlash2Rank {
             graph_io,
             batch_io: None,
             _weights: weights,
-            scratch: DeviceArena::new(t.device.device_id, 32 * 1024 * 1024)?,
+            scratch: DeviceArena::new(t.device.device_id, scratch_bytes)?,
             kv,
             sliding_kv,
             layer_to_pool_idx,
@@ -4092,8 +4120,11 @@ impl DFlash2Rank {
         for idx in 0..batch_size {
             let base = idx * 2 * k;
             let mut path: Vec<i32> = raw[base..base + k].iter().map(|&w| w as i32).collect();
-            if path.first().is_some_and(|&id| id < 0) {
-                return Err(loader_err("nonfinite DFlash edges"));
+            if path
+                .iter()
+                .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+            {
+                return Err(loader_err("nonfinite DFlash logits/edges"));
             }
             if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) = gate {
                 let confs: Vec<f32> = raw[base + k..base + 2 * k]
@@ -4210,8 +4241,11 @@ impl DFlash2Rank {
             .out_path_dev
             .copy_to_host(&mut raw, &t.stream)?;
         let mut path: Vec<i32> = raw[..k].iter().map(|&w| w as i32).collect();
-        if path.first().is_some_and(|&id| id < 0) {
-            return Err(loader_err("nonfinite DFlash edges"));
+        if path
+            .iter()
+            .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+        {
+            return Err(loader_err("nonfinite DFlash logits/edges"));
         }
         if self.cfg.has_selector()
             && let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) =
@@ -4423,6 +4457,12 @@ impl DFlash2Rank {
                 "DFlash v1 argmax copy",
             )?;
             t.stream.synchronize()?;
+            if path
+                .iter()
+                .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+            {
+                return Err(loader_err("nonfinite DFlash logits/edges"));
+            }
             return Ok(path);
         }
         if self.cfg.selector_rank <= 256 && n <= 32 && k <= 16 {
@@ -4464,8 +4504,11 @@ impl DFlash2Rank {
             )?;
             t.stream.synchronize()?;
             let mut path: Vec<i32> = raw[..k].iter().map(|&w| w as i32).collect();
-            if path.first().is_some_and(|&id| id < 0) {
-                return Err(loader_err("nonfinite DFlash edges"));
+            if path
+                .iter()
+                .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+            {
+                return Err(loader_err("nonfinite DFlash logits/edges"));
             }
             if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) =
                 Self::offloaded_moe_draft_confidence_gate(t)
@@ -5167,6 +5210,53 @@ mod memory_tests {
         .unwrap();
         let cfg_nc = DFlash2Config::load(dir.path()).unwrap();
         assert_eq!(cfg_nc.layer_is_causal, vec![false; 6]);
+
+        // Explicit `is_causal: true` makes all layers causal (matching SGLang).
+        let mut explicit_c = v1_cfg.clone();
+        explicit_c["is_causal"] = serde_json::json!(true);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&explicit_c).unwrap(),
+        )
+        .unwrap();
+        let cfg_c = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(cfg_c.layer_is_causal, vec![true; 6]);
+
+        // Speculators `sliding_window_non_causal: true` disables default causality on sliding layers.
+        let mut sw_nc = v1_cfg.clone();
+        sw_nc["sliding_window_non_causal"] = serde_json::json!(true);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&sw_nc).unwrap(),
+        )
+        .unwrap();
+        let cfg_sw_nc = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(cfg_sw_nc.layer_is_causal, vec![false; 6]);
+
+        // `with_block_size_override` accepts 8/16 <= checkpoint block_size and rejects larger/invalid.
+        assert_eq!(
+            cfg.clone()
+                .with_block_size_override(Some(8))
+                .unwrap()
+                .block_size,
+            8
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_block_size_override(Some(16))
+                .unwrap()
+                .block_size,
+            16
+        );
+        assert!(cfg.clone().with_block_size_override(Some(12)).is_err());
+        let bs8 = cfg.clone().with_block_size_override(Some(8)).unwrap();
+        assert!(bs8.with_block_size_override(Some(16)).is_err());
+
+        // High feature_count (16 taps @ h=5120) scales scratch cleanly past 32 MiB.
+        let mut wide = cfg.clone();
+        wide.model.hidden_size = 5120;
+        wide.target_layers = (0..16).collect();
+        assert!(dflash_scratch_bytes(&wide) > 48 * 1024 * 1024);
 
         // DFlash2DraftModel still requires conv + selector config.
         let mut bad_dflash2 = v1_cfg;
