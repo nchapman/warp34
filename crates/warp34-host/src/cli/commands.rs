@@ -1772,7 +1772,10 @@ pub(crate) fn run_serve(
         let router = crate::arc_router::ArcRouter::load(crate::arc_router::ArcRouterConfig {
             model_dir: router_dir,
             device_id: 0,
-            local_model_name: model.clone(),
+            // Infer the calibrated LocalProfile from the backbone checkpoint id, not the served
+            // alias: `--served-model-name router` (or any custom name) would otherwise fall to
+            // the default profile and silently drop the model's logit-bias calibration.
+            local_model_name: checkpoint_label.clone(),
             local_logit_bias: serve.router_local_bias,
             cloud_model_filter: serve.router_cloud_models.clone(),
             policy,
