@@ -1561,6 +1561,7 @@ impl OpenAiServerState {
                     router.metrics_arc(),
                     &decision,
                     anthropic_beta,
+                    session_key,
                 )
                 .await;
             if is_err {

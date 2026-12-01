@@ -442,6 +442,26 @@ impl UpstreamProxy {
         }
     }
 
+    /// Returns the `x-opencode-session` header value required by `opencode-go` endpoints,
+    /// reusing the ARC router's stable conversation `session_key` when available so multi-turn
+    /// spillover requests retain upstream session affinity and prompt caching.
+    fn opencode_session_header(
+        endpoint: &ProviderEndpoint,
+        session_key: Option<&str>,
+    ) -> Option<String> {
+        let is_opencode_go = endpoint.provider_id.eq_ignore_ascii_case("opencode-go")
+            || endpoint.base_url.contains("opencode.ai/inference/go");
+        if !is_opencode_go {
+            return None;
+        }
+        if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(key.to_string());
+        }
+        static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(format!("warp34-{}-{seq}", std::process::id()))
+    }
+
     /// Forward a request to `endpoint`, rewriting `"model"` to `wire_model` and streaming the
     /// response body + `x-warp34-route*` headers directly back to the client. Records actual cloud
     /// usage & USD spend in `metrics` when reported by the upstream.
@@ -458,6 +478,7 @@ impl UpstreamProxy {
         metrics: Arc<RouterMetrics>,
         decision: &RoutingDecision,
         anthropic_beta: Option<&str>,
+        session_key: Option<&str>,
     ) -> (Response, bool) {
         let base = endpoint.base_url.trim_end_matches('/');
         let url = match (endpoint.dialect, protocol) {
@@ -507,6 +528,9 @@ impl UpstreamProxy {
                     .header("HTTP-Referer", "https://github.com/warp34/warp34")
                     .header("X-Title", "warp34");
             }
+        }
+        if let Some(oc_session) = Self::opencode_session_header(endpoint, session_key) {
+            req = req.header("x-opencode-session", oc_session);
         }
 
         let upstream_resp = match req.send().await {
@@ -901,5 +925,36 @@ mod tests {
             Some(&anth_caps),
         );
         assert_eq!(anth_xhigh["output_config"]["effort"], "xhigh");
+    }
+
+    #[test]
+    fn opencode_go_requires_and_reuses_session_header() {
+        let go_ep = ProviderEndpoint {
+            provider_id: "opencode-go".into(),
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            dialect: WireDialect::OpenAiChatCompat,
+            api_key: Some("k".into()),
+            env_hint: "OPENCODE_API_KEY".into(),
+        };
+        assert_eq!(
+            UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42")).as_deref(),
+            Some("sess-42")
+        );
+        let fallback = UpstreamProxy::opencode_session_header(&go_ep, None).unwrap();
+        assert!(fallback.starts_with("warp34-"));
+        let fallback2 = UpstreamProxy::opencode_session_header(&go_ep, Some("  ")).unwrap();
+        assert_ne!(fallback, fallback2);
+
+        let zen_ep = ProviderEndpoint {
+            provider_id: "opencode".into(),
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            dialect: WireDialect::OpenAiChatCompat,
+            api_key: Some("k".into()),
+            env_hint: "OPENCODE_API_KEY".into(),
+        };
+        assert_eq!(
+            UpstreamProxy::opencode_session_header(&zen_ep, Some("sess-42")),
+            None
+        );
     }
 }
