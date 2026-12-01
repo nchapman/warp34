@@ -205,12 +205,10 @@ impl AdaptiveDraftController {
                     }
                 }
                 SpeculativeKind::DFlash2 => {
-                    for &s in &[2usize, 4, 7, 11, 15] {
-                        if s <= cap {
-                            steps.push(s);
-                        }
-                    }
-                    if cap > 0 && *steps.last().unwrap() != cap {
+                    // DFlash is a parallel block-diffusion drafter: one forward pass always
+                    // produces all `cap` tokens at fixed cost. Option A only gates drafting
+                    // on/off (`0` vs `cap`); Option B chooses the optimal verify prefix length.
+                    if cap > 0 {
                         steps.push(cap);
                     }
                 }
@@ -338,16 +336,17 @@ impl AdaptiveDraftController {
             }
             (None, None) => {
                 // Smooth dimensionless prior before any observation arrives:
-                // MoE verify grows ~8% per extra token (expert activation); dense ~2.5%/token.
+                // MoE verify grows ~8% per extra token (expert activation); dense Marlin M<=16
+                // is weight-bandwidth bound (~0.6%/token until long-context attention dominates).
                 let base = 1.0;
-                let per_tok = if self.is_moe { 0.08 } else { 0.025 };
+                let per_tok = if self.is_moe { 0.08 } else { 0.006 };
                 base + per_tok * (t - 1) as f64
             }
         }
     }
 
     fn marginal_token_slope_prior(&self, ref_ms: f64, ref_tokens: usize) -> f64 {
-        let frac = if self.is_moe { 0.08 } else { 0.025 };
+        let frac = if self.is_moe { 0.08 } else { 0.006 };
         let base_est = ref_ms / (1.0 + frac * (ref_tokens.saturating_sub(1)) as f64);
         base_est * frac
     }
