@@ -530,9 +530,9 @@ def main() -> int:
     ap.add_argument("--dflash-block-size", type=int, default=None, choices=[8, 16], help="Optional --dflash-block-size override")
     ap.add_argument("--adaptive-draft", action="store_true", help="Pass --adaptive-draft to warp34 serve")
     ap.add_argument("--kv-format", default="tq4")
-    ap.add_argument("--kv-pages", type=int, default=8192)
+    ap.add_argument("--kv-pages", type=int, default=0, help="Override KV pages (0 = auto-fit full VRAM)")
     ap.add_argument("--max-num-seqs", type=int, default=8)
-    ap.add_argument("--max-model-len", type=int, default=16384)
+    ap.add_argument("--max-model-len", type=int, default=0, help="Override max model length (0 = full model context)")
     ap.add_argument("--reasoning-effort", default="high", help="Server default reasoning effort (high = 80%% cap + 20%% answer reserve)")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (0 = auto free port)")
     ap.add_argument(
@@ -591,15 +591,15 @@ def main() -> int:
         args.speculative,
         "--kv-format",
         args.kv_format,
-        "--kv-pages",
-        str(args.kv_pages),
         "--max-num-seqs",
         str(args.max_num_seqs),
-        "--max-model-len",
-        str(args.max_model_len),
         "--reasoning-effort",
         args.reasoning_effort,
     ]
+    if args.kv_pages and args.kv_pages > 0:
+        cmd += ["--kv-pages", str(args.kv_pages)]
+    if args.max_model_len and args.max_model_len > 0:
+        cmd += ["--max-model-len", str(args.max_model_len)]
     if args.speculative == "mtp":
         cmd += ["--mtp-k", "3"]
     if args.draft_model:
