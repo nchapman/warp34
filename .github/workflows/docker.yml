@@ -105,7 +105,13 @@ jobs:
   image:
     needs: checks
     if: needs.checks.outputs.build_image == 'true'
-    runs-on: sprinters:aws:ubuntu-24.04-minimal:m7a.4xlarge:temp=gp3/48/max/max:spot=rerun
+    # m7a.2xlarge = 8 vCPU / 32 GiB. The cold CUDA kernels layer compiles 29
+    # files; nvcc self-sizes to min(available_parallelism, 16) so an 8-vCPU
+    # box runs 8 jobs (≈4 GiB RAM each) instead of oversubscribing 16 jobs
+    # onto 16 cores like the old m7a.4xlarge did. Same $/CPU-second, half the
+    # bill, and a much deeper spot pool (smaller instances get reclaimed far
+    # less — the 4xlarge image jobs were cancelled twice in one day).
+    runs-on: sprinters:aws:ubuntu-24.04-minimal:m7a.2xlarge:temp=gp3/48/max/max:spot=rerun
     permissions:
       contents: read
       packages: write
@@ -141,6 +147,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            WARP34_NVCC_JOBS=16
+            # Let build.rs size nvcc to the runner (min(nproc, 16)) instead of
+            # pinning 16 jobs onto whatever core count the instance has.
+            WARP34_NVCC_JOBS=8
           cache-from: type=gha
           cache-to: type=gha,mode=max

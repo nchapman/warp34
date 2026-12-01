@@ -28,7 +28,10 @@ env:
 
 jobs:
   release-linux-x86_64:
-    runs-on: sprinters:aws:ubuntu-24.04-minimal:m7a.4xlarge:temp=gp3/48/max/max:spot=rerun
+    # m7a.2xlarge = 8 vCPU / 32 GiB: nvcc runs 8 jobs and rustc sizes to 8
+    # threads instead of oversubscribing 16 jobs onto 16 cores. Same
+    # $/CPU-second, half the bill, deeper spot pool (fewer reclaims).
+    runs-on: sprinters:aws:ubuntu-24.04-minimal:m7a.2xlarge:temp=gp3/48/max/max:spot=rerun
     permissions:
       contents: write
     steps:
@@ -92,8 +95,9 @@ jobs:
             -e CUDA_HOME=/usr/local/cuda \
             -e LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
             -e WARP34_ARCH=sm_86,sm_89 \
-            -e WARP34_NVCC_JOBS=16 \
+            -e WARP34_NVCC_JOBS=8 \
             -e WARP34_NVCC_EXTRA=--compress-mode=size \
+            -e CARGO_BUILD_JOBS=8 \
             -e CARGO_INCREMENTAL=0 \
             -e RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/lib" \
             nvidia/cuda:13.4.1-devel-ubuntu22.04 \
