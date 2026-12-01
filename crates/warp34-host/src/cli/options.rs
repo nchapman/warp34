@@ -716,6 +716,7 @@ pub(crate) struct CudaCliOptions {
     pub(crate) draft_model: Option<String>,
     pub(crate) mtp_k: usize,
     pub(crate) dflash_block_size: Option<usize>,
+    pub(crate) adaptive_draft: bool,
     pub(crate) kv_pages: Option<usize>,
     pub(crate) ctx_tokens: Option<usize>,
     pub(crate) explicit_kv_pages: bool,
@@ -815,6 +816,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
     let mut draft_model = None;
     let mut mtp_k = 3usize;
     let mut dflash_block_size: Option<usize> = None;
+    let mut adaptive_draft = false;
     let mut kv_pages = None;
     let mut ctx_tokens = None;
     let mut explicit_kv_pages = false;
@@ -891,6 +893,12 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
                     return Err("--dflash-block-size must be 8 or 16".into());
                 }
                 dflash_block_size = Some(bs);
+            }
+            "--adaptive-draft" => {
+                adaptive_draft = true;
+            }
+            "--no-adaptive-draft" => {
+                adaptive_draft = false;
             }
             "--ctx-size" | "-c" | "--context-length" | "--kv-tokens" => {
                 i += 1;
@@ -1331,6 +1339,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
         draft_model,
         mtp_k,
         dflash_block_size,
+        adaptive_draft,
         kv_pages,
         ctx_tokens,
         explicit_kv_pages,

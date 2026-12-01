@@ -370,6 +370,7 @@ pub(crate) fn run_generate(
         use_cuda_graph,
         lora_modules,
         active_lora,
+        adaptive_draft,
         ..
     } = options;
     let gen_kv_pages = kv_pages.or_else(|| {
@@ -399,6 +400,7 @@ pub(crate) fn run_generate(
         active_lora.as_deref(),
     )
     .map_err(|e| e.to_string())?;
+    engine.set_adaptive_draft(adaptive_draft);
     let (expanded_prompt, mm_images) = prepare_multimodal_prompt_and_images(
         &engine.cfg,
         &prompt,
@@ -549,6 +551,7 @@ pub(crate) fn run_bench(
         use_cuda_graph,
         lora_modules,
         active_lora,
+        adaptive_draft,
         ..
     } = options;
     let min_stage_tokens =
@@ -577,6 +580,7 @@ pub(crate) fn run_bench(
         .map_err(|e| e.to_string())?;
         attach_cli_lora(&mut eng, &lora_modules, active_lora.as_deref(), true)
             .map_err(|e| e.to_string())?;
+        eng.set_adaptive_draft(adaptive_draft);
         eng
     } else {
         let bench_kv_pages =
@@ -585,7 +589,7 @@ pub(crate) fn run_bench(
             } else {
                 None
             });
-        load_cli_engine_with_lora(
+        let mut eng = load_cli_engine_with_lora(
             &resolved_model,
             tp,
             policy,
@@ -595,7 +599,9 @@ pub(crate) fn run_bench(
             &lora_modules,
             active_lora.as_deref(),
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        eng.set_adaptive_draft(adaptive_draft);
+        eng
     };
     let (prompt_source, seed_text) =
         select_bench_prompt_seed(prompt.as_str(), prompt_explicit, realistic_prompt);
@@ -1363,6 +1369,7 @@ pub(crate) fn run_serve(
         use_cuda_graph,
         lora_modules,
         speculative_choice,
+        adaptive_draft,
         offline,
         ..
     } = options;
@@ -1589,6 +1596,7 @@ pub(crate) fn run_serve(
                     .map_err(|e| e.to_string())?;
                     attach_cli_lora(&mut engine, &lora_modules_loader, None, false)
                         .map_err(|e| e.to_string())?;
+                    engine.set_adaptive_draft(adaptive_draft);
                     if dp_rank == 0
                         && let Some(r0) = engine.ranks.first()
                     {
@@ -1845,6 +1853,7 @@ pub(crate) fn run_chat(
         use_cuda_graph,
         lora_modules,
         active_lora,
+        adaptive_draft,
         ..
     } = options;
     ensure_llm_model_dir(&model, &resolved_model, "chat")?;
@@ -1860,6 +1869,7 @@ pub(crate) fn run_chat(
         active_lora.as_deref(),
     )
     .map_err(|e| e.to_string())?;
+    engine.set_adaptive_draft(adaptive_draft);
     let enter_repl = interactive
         || (!prompt_explicit
             && image_urls.is_empty()

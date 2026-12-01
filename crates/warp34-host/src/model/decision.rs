@@ -662,6 +662,14 @@ impl Qwen3_5Engine {
         Ok(())
     }
 
+    /// Enable or disable the online hybrid adaptive speculative draft controller
+    /// (Option A EMA+hysteresis gate/MTP steps + Option B verify-cost & confidence pruner).
+    pub fn set_adaptive_draft(&mut self, enabled: bool) {
+        if let Some(proposer) = &mut self.speculative {
+            proposer.set_adaptive_draft(enabled);
+        }
+    }
+
     /// Tear down the active speculative drafter (`MTP` or `DFlash2`) and release all
     /// drafter-owned device buffers (`tap_aux_bf16`, `speculative_logits`, and target
     /// decode/verify CUDA graphs) so at most one draft model ever occupies VRAM.

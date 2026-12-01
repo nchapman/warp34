@@ -91,6 +91,13 @@ impl DFlash2Config {
         Ok(self)
     }
 
+    pub fn with_adaptive_v1_top_k(mut self, adaptive: bool) -> Self {
+        if adaptive && !self.has_selector() {
+            self.top_k = 8;
+        }
+        self
+    }
+
     #[inline]
     pub fn num_layers(&self) -> usize {
         self.model.num_hidden_layers
@@ -1095,6 +1102,8 @@ struct DFlashGraphIo {
 
 pub struct DFlash2Rank {
     pub cfg: DFlash2Config,
+    pub last_step_confs: Vec<f32>,
+    pub last_batch_step_confs: Vec<Vec<f32>>,
     pub use_cuda_graph: bool,
     rank: usize,
     tp: usize,
@@ -1148,7 +1157,9 @@ impl DFlash2Rank {
         max_rows: usize,
         block_size_override: Option<usize>,
     ) -> Result<Self> {
-        let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
+        let cfg = DFlash2Config::load(dir)?
+            .with_block_size_override(block_size_override)?
+            .with_adaptive_v1_top_k(true);
         let c = &cfg.model;
         let (h, d, tp, r) = (c.hidden_size, c.head_dim, t.tp_size, t.rank);
         if !matches!(tp, 1 | 2 | 4)
@@ -1878,6 +1889,8 @@ impl DFlash2Rank {
             Self::uniform_slot_page_offsets(all_pages.len(), default_batch_slots);
         Ok(Self {
             cfg,
+            last_step_confs: Vec::new(),
+            last_batch_step_confs: Vec::new(),
             use_cuda_graph: true,
             rank: r,
             tp,
@@ -3397,7 +3410,7 @@ impl DFlash2Rank {
                     },
                     "DFlash greedy selector",
                 )
-            } else {
+            } else if n == 1 {
                 check_rc(
                     // SAFETY: for DFlash v1 (`top_k == 1`), `topk_ids` already holds `k` exact argmax token IDs.
                     unsafe {
@@ -3410,6 +3423,8 @@ impl DFlash2Rank {
                     },
                     "DFlash v1 argmax copy",
                 )
+            } else {
+                Ok(())
             }
         })?;
         self.graph_io.select_greedy_graphs[slot_idx] = Some(graph);
@@ -4010,7 +4025,7 @@ impl DFlash2Rank {
                     },
                     "DFlash batched greedy selector",
                 )?;
-            } else {
+            } else if n == 1 {
                 check_rc(
                     // SAFETY: for DFlash v1 (`top_k == 1`), `ids_b` already holds `k` exact argmax token IDs.
                     unsafe {
@@ -4099,6 +4114,35 @@ impl DFlash2Rank {
         self.enqueue_batched_select_greedy_body(t, batch_size, comm)
     }
 
+    fn top1_ids_and_softmax_confs(
+        ids: &[i32],
+        scores: &[f32],
+        k: usize,
+        n: usize,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let mut path = Vec::with_capacity(k);
+        let mut confs = Vec::with_capacity(k);
+        for row in 0..k {
+            let base = row * n;
+            let top_id = ids[base];
+            let max_s = scores[base];
+            path.push(top_id);
+            if !max_s.is_finite() {
+                confs.push(0.0);
+                continue;
+            }
+            let mut sum_exp = 0.0f32;
+            for j in 0..n {
+                let s = scores[base + j];
+                if s.is_finite() {
+                    sum_exp += (s - max_s).exp();
+                }
+            }
+            confs.push(if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 });
+        }
+        (path, confs)
+    }
+
     pub fn collect_batched_select_greedy_host(
         &mut self,
         t: &Qwen3_5ModelRank,
@@ -4108,7 +4152,33 @@ impl DFlash2Rank {
             .batch_io
             .as_ref()
             .ok_or_else(|| loader_err("DFlash batch_io not initialized"))?;
-        let k = self.cfg.block_size - 1;
+        let (k, n) = (self.cfg.block_size - 1, self.cfg.top_k);
+        self.last_batch_step_confs.clear();
+        if !self.cfg.has_selector() && n > 1 {
+            let mut ids = vec![0i32; batch_size * k * n];
+            let mut scores = vec![0f32; batch_size * k * n];
+            bio.topk_ids_dev.copy_to_host(&mut ids, &t.stream)?;
+            bio.topk_scores_dev.copy_to_host(&mut scores, &t.stream)?;
+            let mut out = Vec::with_capacity(batch_size);
+            for idx in 0..batch_size {
+                let base = idx * k * n;
+                let (path, confs) = Self::top1_ids_and_softmax_confs(
+                    &ids[base..base + k * n],
+                    &scores[base..base + k * n],
+                    k,
+                    n,
+                );
+                if path
+                    .iter()
+                    .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+                {
+                    return Err(loader_err("nonfinite DFlash logits/edges"));
+                }
+                self.last_batch_step_confs.push(confs);
+                out.push(path);
+            }
+            return Ok(out);
+        }
         let mut raw = vec![0u32; batch_size * 2 * k];
         bio.out_path_dev.copy_to_host(&mut raw, &t.stream)?;
         let gate = self
@@ -4126,11 +4196,15 @@ impl DFlash2Rank {
             {
                 return Err(loader_err("nonfinite DFlash logits/edges"));
             }
-            if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) = gate {
-                let confs: Vec<f32> = raw[base + k..base + 2 * k]
+            let confs: Vec<f32> = if self.cfg.has_selector() {
+                raw[base + k..base + 2 * k]
                     .iter()
                     .map(|&w| f32::from_bits(w))
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) = gate {
                 Self::truncate_path_by_step_confidences(
                     &mut path,
                     &confs,
@@ -4140,6 +4214,9 @@ impl DFlash2Rank {
                     allow_zero_drafts,
                 );
             }
+            let kept = path.len();
+            self.last_batch_step_confs
+                .push(confs.into_iter().take(kept).collect());
             out.push(path);
         }
         Ok(out)
@@ -4235,7 +4312,27 @@ impl DFlash2Rank {
         t: &Qwen3_5ModelRank,
         anchor: i32,
     ) -> Result<Vec<i32>> {
-        let k = self.cfg.block_size - 1;
+        let (k, n) = (self.cfg.block_size - 1, self.cfg.top_k);
+        if !self.cfg.has_selector() && n > 1 {
+            let mut ids = vec![0i32; k * n];
+            let mut scores = vec![0f32; k * n];
+            self.graph_io
+                .topk_ids_dev
+                .copy_to_host(&mut ids, &t.stream)?;
+            self.graph_io
+                .topk_scores_dev
+                .copy_to_host(&mut scores, &t.stream)?;
+            let (path, confs) = Self::top1_ids_and_softmax_confs(&ids, &scores, k, n);
+            if path
+                .iter()
+                .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+            {
+                return Err(loader_err("nonfinite DFlash logits/edges"));
+            }
+            self.last_step_confs = confs;
+            self.proposal_anchor = Some(anchor);
+            return Ok(path);
+        }
         let mut raw = vec![0u32; 2 * k];
         self.graph_io
             .out_path_dev
@@ -4247,11 +4344,15 @@ impl DFlash2Rank {
         {
             return Err(loader_err("nonfinite DFlash logits/edges"));
         }
+        let confs: Vec<f32> = if self.cfg.has_selector() {
+            raw[k..2 * k].iter().map(|&w| f32::from_bits(w)).collect()
+        } else {
+            Vec::new()
+        };
         if self.cfg.has_selector()
             && let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) =
                 Self::offloaded_moe_draft_confidence_gate(t)
         {
-            let confs: Vec<f32> = raw[k..2 * k].iter().map(|&w| f32::from_bits(w)).collect();
             Self::truncate_path_by_step_confidences(
                 &mut path,
                 &confs,
@@ -4261,6 +4362,8 @@ impl DFlash2Rank {
                 allow_zero_drafts,
             );
         }
+        let kept = path.len();
+        self.last_step_confs = confs.into_iter().take(kept).collect();
         self.proposal_anchor = Some(anchor);
         Ok(path)
     }
@@ -4443,26 +4546,46 @@ impl DFlash2Rank {
     ) -> Result<Vec<i32>> {
         let (k, n) = (self.cfg.block_size - 1, self.cfg.top_k);
         if !self.cfg.has_selector() {
-            let mut path = vec![0i32; k];
+            let mut raw_ids = vec![0i32; k * n];
             check_rc(
-                // SAFETY: for DFlash v1 (`top_k == 1`), `ids` holds `k` contiguous argmax i32s on t.stream.
+                // SAFETY: `ids` holds `k * n` contiguous i32s on t.stream.
                 unsafe {
                     ffi::warp34_memcpy_d2h_async(
-                        path.as_mut_ptr().cast(),
+                        raw_ids.as_mut_ptr().cast(),
                         ids as *const c_void,
-                        k * 4,
+                        k * n * 4,
                         t.stream.handle,
                     )
                 },
                 "DFlash v1 argmax copy",
             )?;
-            t.stream.synchronize()?;
+            let (path, confs) = if n > 1 {
+                let mut raw_scores = vec![0f32; k * n];
+                check_rc(
+                    // SAFETY: `vals` holds `k * n` contiguous f32s on t.stream.
+                    unsafe {
+                        ffi::warp34_memcpy_d2h_async(
+                            raw_scores.as_mut_ptr().cast(),
+                            vals as *const c_void,
+                            k * n * 4,
+                            t.stream.handle,
+                        )
+                    },
+                    "DFlash v1 scores copy",
+                )?;
+                t.stream.synchronize()?;
+                Self::top1_ids_and_softmax_confs(&raw_ids, &raw_scores, k, n)
+            } else {
+                t.stream.synchronize()?;
+                (raw_ids, Vec::new())
+            };
             if path
                 .iter()
                 .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
             {
                 return Err(loader_err("nonfinite DFlash logits/edges"));
             }
+            self.last_step_confs = confs;
             return Ok(path);
         }
         if self.cfg.selector_rank <= 256 && n <= 32 && k <= 16 {

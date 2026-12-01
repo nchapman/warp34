@@ -1,3 +1,4 @@
+use std::time::Instant;
 use warp34_kernels::ffi;
 
 use crate::{
@@ -351,6 +352,9 @@ impl NativeProposer {
                 &engine.cfg.eos_token_ids,
             )
         });
+        let used_lookup = lookup_drafts.is_some();
+        let k_draft = self.adaptive.draft_budget_for_batch(1, k_budget);
+        let draft_start = Instant::now();
         let mut drafts = if let Some(out) = lookup_drafts {
             if !pending_ingest.is_empty() {
                 let features = self.captured(engine)?;
@@ -358,14 +362,32 @@ impl NativeProposer {
                 pending_ingest.clear();
             }
             out
+        } else if k_draft == 0 {
+            if !pending_ingest.is_empty() {
+                let features = self.captured(engine)?;
+                self.ingest(engine, pending_ingest, &features)?;
+                pending_ingest.clear();
+            }
+            Vec::new()
         } else if pending_ingest.is_empty() {
-            self.propose(engine, anchor, k_budget)?
+            self.propose(engine, anchor, k_draft)?
         } else {
             let features = self.captured(engine)?;
             let out =
-                self.ingest_and_propose(engine, pending_ingest, &features, anchor, k_budget)?;
+                self.ingest_and_propose(engine, pending_ingest, &features, anchor, k_draft)?;
             pending_ingest.clear();
             out
+        };
+        let draft_ms = if !used_lookup && k_draft > 0 {
+            draft_start.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let drafted_count = if used_lookup { 0 } else { drafts.len() };
+        let mut round_confs = if used_lookup {
+            Vec::new()
+        } else {
+            self.adaptive_prune_single(&mut drafts)
         };
         if let Some(eos) = drafts.iter().enumerate().position(|(idx, id)| {
             let pos_before = seq.generated_tokens.len() + idx;
@@ -401,6 +423,7 @@ impl NativeProposer {
             prep.truncate_drafts(drafts.len());
         }
         let k = drafts.len();
+        round_confs.truncate(k);
         let mut verify = vec![anchor];
         verify.extend_from_slice(&drafts);
         let schedule = if k > 0 {
@@ -415,6 +438,7 @@ impl NativeProposer {
             .iter()
             .map(|p| (p.trigger_offset_1based, p.dst_slot))
             .collect();
+        let verify_start = Instant::now();
         let step_res = engine.step_batch_slices_for_sampler(
             &[EngineBatchSlice {
                 tokens: &verify,
@@ -430,6 +454,7 @@ impl NativeProposer {
             None,
             use_gpu_sampler,
         );
+        let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
         let out = match step_res {
             Ok(v) => v,
             Err(e) => {
@@ -483,7 +508,18 @@ impl NativeProposer {
         seq.radix_state
             .commit_tokens(&verify[..processed], &planned);
         pending_ingest.extend_from_slice(&verify[..processed]);
-        self.last_accepted.push(decision.accepted_drafts());
+        let accepted = decision.accepted_drafts();
+        self.last_accepted.push(accepted);
+        if !used_lookup {
+            self.adaptive_observe_single(
+                drafted_count,
+                verify.len(),
+                draft_ms,
+                verify_ms,
+                accepted,
+                &round_confs,
+            );
+        }
 
         let emitted = decision.emitted_tokens().to_vec();
         let mut pushed = 0usize;
@@ -1360,6 +1396,7 @@ impl NativeProposer {
     /// Execute one batched `B = 2..=4` greedy MTP propose + shared target verification round.
     /// Each active slot runs its fast single-layer MTP draft graph (`k = 1..3`), then all
     /// `B` sequences verify together in a single target `step_batch_slices` pass (`M = sum(1 + k_b)`).
+    #[allow(clippy::cognitive_complexity)]
     pub(crate) fn step_scheduled_batched_mtp_verify_round(
         &mut self,
         engine: &mut Qwen3_5Engine,
@@ -1415,7 +1452,7 @@ impl NativeProposer {
             }
         };
 
-        // Pre-allocate speculative GDN state slots round-robin across active items (preserving
+        let k_cap = self.adaptive.draft_budget_for_batch(batch_len, k_cap);
         // waiting session leaf nodes in `radix`) so every slot gets a fair share of speculative
         // verify capacity when GDN state slots are contended on TP=1.
         let raw_budgets: Vec<usize> = items
@@ -1464,8 +1501,12 @@ impl NativeProposer {
         }
         // Pass 1: run proposer draft forwards across active items using their reserved state slots.
         let mut proposed: Vec<ProposedSlot> = Vec::with_capacity(batch_len);
+        let mut batch_confs: Vec<Vec<f32>> = Vec::with_capacity(batch_len);
+        let draft_start = Instant::now();
         let propose_res: Result<()> = (|| {
-            let batched_drafts = {
+            let batched_drafts = if k_cap == 0 {
+                None
+            } else {
                 let slots_vec: Vec<usize> = items.iter().map(|(s, _, _, _)| *s).collect();
                 let ingests_vec: Vec<&[i32]> = items
                     .iter()
@@ -1489,6 +1530,12 @@ impl NativeProposer {
                     &k_budgets_vec,
                 )?
             };
+            let used_batched_dflash = batched_drafts.is_some();
+            let mut batched_confs_iter = if used_batched_dflash && self.adaptive.is_enabled() {
+                Some(self.last_batch_draft_confs().to_vec().into_iter())
+            } else {
+                None
+            };
             let mut batched_iter = batched_drafts.map(Vec::into_iter);
             for ((slot, seq, pending_ingest, sampler), slot_extras) in
                 items.iter_mut().zip(all_extras.iter_mut())
@@ -1503,6 +1550,21 @@ impl NativeProposer {
                 let mut drafts = if let Some(it) = batched_iter.as_mut() {
                     pending_ingest.clear();
                     it.next().unwrap_or_default()
+                } else if k_budget == 0 {
+                    if !pending_ingest.is_empty() {
+                        self.select_mtp_batch_slot(slot)?;
+                        let ptrs: Vec<u64> = self.mtp_batch_slots[slot]
+                            .captured_verify_hidden
+                            .iter()
+                            .map(|b| b.addr())
+                            .collect();
+                        if let Err(e) = self.ingest(engine, pending_ingest, &ptrs) {
+                            engine.free_state_slots(&extras);
+                            return Err(e);
+                        }
+                        pending_ingest.clear();
+                    }
+                    Vec::new()
                 } else {
                     self.select_mtp_batch_slot(slot)?;
                     let propose_step = if pending_ingest.is_empty() {
@@ -1533,6 +1595,15 @@ impl NativeProposer {
                         }
                     }
                 };
+                let mut slot_confs = if let Some(ci) = batched_confs_iter.as_mut() {
+                    ci.next().unwrap_or_default()
+                } else if self.adaptive.is_enabled() && !drafts.is_empty() {
+                    self.last_single_draft_confs().to_vec()
+                } else {
+                    Vec::new()
+                };
+                slot_confs.truncate(drafts.len());
+                batch_confs.push(slot_confs);
                 if let Err(e) = engine.materialize_pending_checkpoint(&mut seq.radix_state) {
                     engine.free_state_slots(&extras);
                     return Err(e);
@@ -1590,6 +1661,37 @@ impl NativeProposer {
             return Err(e);
         }
 
+        let draft_ms = if k_cap > 0 {
+            draft_start.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let total_drafted: usize = proposed.iter().map(|p| p.drafts.len()).sum();
+        if self.adaptive.is_enabled() && batch_confs.iter().any(|c| !c.is_empty()) {
+            for (item, confs) in proposed.iter().zip(batch_confs.iter_mut()) {
+                confs.truncate(item.drafts.len());
+            }
+            let conf_refs: Vec<&[f32]> = batch_confs.iter().map(Vec::as_slice).collect();
+            let keep_lens = self.adaptive.choose_batch_verify_lens(&conf_refs);
+            for ((item, confs), keep) in proposed
+                .iter_mut()
+                .zip(batch_confs.iter_mut())
+                .zip(keep_lens)
+            {
+                if keep < item.drafts.len() {
+                    item.drafts.truncate(keep);
+                    confs.truncate(keep);
+                    if let Some(prep) = &mut item.prepared_sampler {
+                        prep.truncate_drafts(keep);
+                    }
+                    if item.extras.len() > keep {
+                        let excess = item.extras.split_off(keep);
+                        engine.free_state_slots(&excess);
+                    }
+                }
+            }
+        }
+
         // Pass 2: infallibly assemble `StateTx` schedules. Every fallible operation after this
         // point runs inside `res` so any error triggers deterministic `StateTx` cleanup.
         for (
@@ -1637,6 +1739,8 @@ impl NativeProposer {
             });
         }
 
+        let verify_start = Instant::now();
+        let mut batch_accepted: Vec<usize> = Vec::with_capacity(batch_len);
         let res: Result<Vec<Vec<i32>>> = (|| {
             let outs = {
                 let slice_lids: Vec<i32> = items.iter().map(|(_, seq, _, _)| seq.lora_id).collect();
@@ -1732,7 +1836,9 @@ impl NativeProposer {
                 seq.radix_state
                     .commit_tokens(&prep.verify[..processed], &prep.planned);
                 pending_ingest.extend_from_slice(&prep.verify[..processed]);
-                self.last_accepted.push(decision.accepted_drafts());
+                let acc = decision.accepted_drafts();
+                self.last_accepted.push(acc);
+                batch_accepted.push(acc);
 
                 let emitted = decision.emitted_tokens().to_vec();
                 let mut pushed = 0usize;
@@ -1760,7 +1866,26 @@ impl NativeProposer {
         })();
 
         if res.is_ok() {
+            let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
             self.last_verified_draft_tokens = prepared.iter().map(|prep| prep.drafts.len()).sum();
+            if self.adaptive.is_enabled() {
+                let total_verify_tokens: usize = prepared.iter().map(|p| p.verify.len()).sum();
+                let conf_refs: Vec<&[f32]> = batch_confs.iter().map(Vec::as_slice).collect();
+                let obs_confs = if conf_refs.iter().any(|c| !c.is_empty()) {
+                    conf_refs.as_slice()
+                } else {
+                    &[]
+                };
+                self.adaptive.observe_round(
+                    batch_len,
+                    total_drafted,
+                    total_verify_tokens,
+                    draft_ms,
+                    verify_ms,
+                    &batch_accepted,
+                    obs_confs,
+                );
+            }
         }
         if res.is_err() {
             for ((_, seq, _, _), prep) in items.iter_mut().zip(&mut prepared) {

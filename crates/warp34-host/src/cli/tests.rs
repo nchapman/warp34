@@ -1947,6 +1947,31 @@ fn dflash_block_size_and_alias_cli_validation() {
         "16",
     ]);
     assert_eq!(sglang_alias.dflash_block_size, Some(16));
+    assert!(!sglang_alias.adaptive_draft);
+
+    let adaptive = parse(&[
+        "bench",
+        "--model",
+        "m",
+        "--speculative",
+        "dflash",
+        "--draft-model",
+        "d",
+        "--adaptive-draft",
+    ]);
+    assert!(adaptive.adaptive_draft);
+    let adaptive_off = parse(&[
+        "bench",
+        "--model",
+        "m",
+        "--speculative",
+        "dflash",
+        "--draft-model",
+        "d",
+        "--adaptive-draft",
+        "--no-adaptive-draft",
+    ]);
+    assert!(!adaptive_off.adaptive_draft);
     assert!(validate_cuda_command(&sglang_alias, "serve").is_ok());
 
     let prof_args = super::oracle::profile_bench_args(&ok, std::path::Path::new("/bin/warp34"));

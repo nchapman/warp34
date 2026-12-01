@@ -16,6 +16,7 @@ use crate::{
 use std::time::Instant;
 use warp34_kernels::ffi;
 
+pub mod adaptive;
 mod scheduled;
 
 fn generation_stopped(sampler: &SamplerV1, anchor: i32, stop_eos: bool, model_eos: &[i32]) -> bool {
@@ -91,6 +92,7 @@ pub struct NativeProposer {
     /// (summed across requests for batched MTP), after budget/grammar/stop trimming.
     pub(crate) last_verified_draft_tokens: usize,
     pub last_restored_tokens: usize,
+    pub(crate) adaptive: adaptive::AdaptiveDraftController,
 }
 const MEMO_BUDGET: usize = 4 * 1024 * 1024 * 1024;
 const MIN_DP_MEMO_BUDGET: usize = 512 * 1024 * 1024;
@@ -502,6 +504,12 @@ impl NativeProposer {
             max_rows
         };
         let memo_budget = plan_memo_budget(engine.dp_size);
+        let adaptive = adaptive::AdaptiveDraftController::new(
+            false,
+            config.kind,
+            k,
+            engine.cfg.num_experts > 1,
+        );
         Ok(Self {
             ranks,
             capacity,
@@ -531,7 +539,82 @@ impl NativeProposer {
             last_accepted: vec![],
             last_verified_draft_tokens: 0,
             last_restored_tokens: 0,
+            adaptive,
         })
+    }
+
+    pub fn set_adaptive_draft(&mut self, enabled: bool) {
+        let kind = match &self.ranks {
+            Ranks::Mtp(_) => SpeculativeKind::Mtp,
+            Ranks::DFlash(_) => SpeculativeKind::DFlash2,
+        };
+        let is_moe = self.adaptive.is_moe();
+        self.adaptive = adaptive::AdaptiveDraftController::new(enabled, kind, self.max_k, is_moe);
+    }
+
+    pub(crate) fn last_single_draft_confs(&self) -> &[f32] {
+        match &self.ranks {
+            Ranks::DFlash(rs) => rs.first().map_or(&[], |r| r.last_step_confs.as_slice()),
+            Ranks::Mtp(_) => &[],
+        }
+    }
+
+    pub(crate) fn last_batch_draft_confs(&self) -> &[Vec<f32>] {
+        match &self.ranks {
+            Ranks::DFlash(rs) => rs
+                .first()
+                .map_or(&[], |r| r.last_batch_step_confs.as_slice()),
+            Ranks::Mtp(_) => &[],
+        }
+    }
+
+    /// Prune a single-request draft vector using Option B confidence + verify-cost model,
+    /// returning the retained per-step confidences (empty when disabled or MTP).
+    pub(crate) fn adaptive_prune_single(&self, drafts: &mut Vec<i32>) -> Vec<f32> {
+        if !self.adaptive.is_enabled() || drafts.is_empty() {
+            return Vec::new();
+        }
+        let mut confs: Vec<f32> = self
+            .last_single_draft_confs()
+            .iter()
+            .take(drafts.len())
+            .copied()
+            .collect();
+        if !confs.is_empty() {
+            let keep = self.adaptive.choose_single_verify_len(&confs);
+            drafts.truncate(keep);
+            confs.truncate(keep);
+        }
+        confs
+    }
+
+    pub(crate) fn adaptive_observe_single(
+        &mut self,
+        drafted_count: usize,
+        verify_len: usize,
+        draft_ms: f64,
+        verify_ms: f64,
+        accepted: usize,
+        round_confs: &[f32],
+    ) {
+        if !self.adaptive.is_enabled() {
+            return;
+        }
+        let conf_refs: [&[f32]; 1] = [round_confs];
+        let obs_confs = if round_confs.is_empty() {
+            &[][..]
+        } else {
+            &conf_refs[..]
+        };
+        self.adaptive.observe_round(
+            1,
+            drafted_count,
+            verify_len,
+            draft_ms,
+            verify_ms,
+            &[accepted],
+            obs_confs,
+        );
     }
     pub(crate) fn clear_all_caches(&mut self) -> Result<()> {
         let _ = self.set_mtp_batch_mode(false);
@@ -3747,17 +3830,38 @@ impl NativeProposer {
             while generated.len() < max_new
                 && !generation_stopped(&sampler, anchor, stop_eos, &engine.cfg.eos_token_ids)
             {
-                let k = self.k.min(max_new - generated.len() - 1);
+                let k_cap = self.k.min(max_new - generated.len() - 1);
+                let k_draft = self.adaptive.draft_budget_for_batch(1, k_cap);
                 let proposer_range = crate::profiling::Range::new(c"warp34.proposer");
-                let mut drafts = if pending_ingest.is_empty() {
-                    self.propose(engine, anchor, k)?
+                let draft_start = Instant::now();
+                let mut drafts = if k_draft == 0 {
+                    if !pending_ingest.is_empty() {
+                        let features = self.captured(engine)?;
+                        self.ingest(engine, &pending_ingest, &features)?;
+                        pending_ingest.clear();
+                    }
+                    Vec::new()
+                } else if pending_ingest.is_empty() {
+                    self.propose(engine, anchor, k_draft)?
                 } else {
                     let features = self.captured(engine)?;
-                    let out =
-                        self.ingest_and_propose(engine, &pending_ingest, &features, anchor, k)?;
+                    let out = self.ingest_and_propose(
+                        engine,
+                        &pending_ingest,
+                        &features,
+                        anchor,
+                        k_draft,
+                    )?;
                     pending_ingest.clear();
                     out
                 };
+                let draft_ms = if k_draft > 0 {
+                    draft_start.elapsed().as_secs_f64() * 1000.0
+                } else {
+                    0.0
+                };
+                let drafted_count = drafts.len();
+                let mut round_confs = self.adaptive_prune_single(&mut drafts);
                 drop(proposer_range);
                 if stop_eos
                     && let Some(eos) = drafts.iter().enumerate().position(|(idx, id)| {
@@ -3796,6 +3900,7 @@ impl NativeProposer {
                     engine.free_state_slots(&surplus);
                 }
                 let k = drafts.len();
+                round_confs.truncate(k);
                 let mut verify = vec![anchor];
                 verify.extend_from_slice(&drafts);
                 let schedule = if k > 0 {
@@ -3810,6 +3915,7 @@ impl NativeProposer {
                     .iter()
                     .map(|p| (p.trigger_offset_1based, p.dst_slot))
                     .collect();
+                let verify_start = Instant::now();
                 let out = engine.step_batch_slices_for_sampler(
                     &[EngineBatchSlice {
                         tokens: &verify,
@@ -3825,6 +3931,7 @@ impl NativeProposer {
                     None,
                     processed_sampling,
                 )?;
+                let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
                 let (decision, round_lps) = if let Some(prepared) = prepared_sampler {
                     engine.verify_speculative_gpu_prepared(prepared, &sampler, &drafts)?
                 } else {
@@ -3849,7 +3956,16 @@ impl NativeProposer {
                 req.active_state_slot = tx.committed_slot;
                 req.commit_tokens(&verify[..processed], &planned);
                 pending_ingest.extend_from_slice(&verify[..processed]);
-                self.last_accepted.push(decision.accepted_drafts());
+                let accepted = decision.accepted_drafts();
+                self.last_accepted.push(accepted);
+                self.adaptive_observe_single(
+                    drafted_count,
+                    verify.len(),
+                    draft_ms,
+                    verify_ms,
+                    accepted,
+                    &round_confs,
+                );
                 generated.extend_from_slice(decision.emitted_tokens());
                 token_logprobs.extend(round_lps);
                 anchor = *generated.last().unwrap();
