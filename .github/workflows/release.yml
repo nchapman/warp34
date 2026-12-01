@@ -14,9 +14,14 @@ on:
         required: false
         default: ''
 
+# Never cancel a release-tag build: a cancelled run can leave `:X.Y.Z` unpublished
+# or, worse, publish `SHA256SUMS` without its tarball. Only `workflow_dispatch`
+# dry-runs supersede each other. A tag job cancelled with no runner assigned and
+# zero steps run is Sprinters spot reclamation ("canceled by @sprinters-sh[bot]"),
+# not concurrency — re-run it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
   CARGO_INCREMENTAL: 0

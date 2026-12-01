@@ -14,9 +14,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Only supersede in-flight runs for pull requests (a new push to the same PR makes
+# the previous one moot). Never cancel `main`/tag builds: a cancelled `:dev`
+# build leaves the tag pointing at an older commit than `main`, and a cancelled
+# release-tag build can leave `:X.Y.Z`/`:latest` unpublished. Overlapping `main`
+# builds queue instead and the newest finishes last.
+# NOTE: `image` jobs cancelled with no runner assigned and zero steps run are
+# Sprinters spot capacity reclamation ("canceled by @sprinters-sh[bot]"), not
+# concurrency — re-run those rather than hunting for a conflicting workflow.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
