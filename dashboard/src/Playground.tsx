@@ -36,6 +36,7 @@ import {
 
 interface PlaygroundProps {
   model: string | null;
+  routerEnabled?: boolean;
   loraAdapters?: string[];
   maxContextTokens?: number | null;
   decisionMode?: boolean;
@@ -163,6 +164,7 @@ function readFileAsEngineDataUrl(file: File): Promise<string> {
 
 export function Playground({
   model,
+  routerEnabled = false,
   loraAdapters = [],
   maxContextTokens = null,
   decisionMode = false,
@@ -196,10 +198,13 @@ export function Playground({
   const [presetId, setPresetId] = useState<string>(initial.presetId);
   const [selectedAdapter, setSelectedAdapter] = useState<string>("");
   const baseModel = model ?? DEFAULT_MODEL;
+  const routerModel = `${baseModel}-router`;
   const activeModel =
-    selectedAdapter && loraAdapters.includes(selectedAdapter)
-      ? selectedAdapter
-      : baseModel;
+    selectedAdapter === routerModel && routerEnabled
+      ? routerModel
+      : selectedAdapter && loraAdapters.includes(selectedAdapter)
+        ? selectedAdapter
+        : baseModel;
   const maxTokensLimit =
     maxContextTokens && maxContextTokens > 0 ? maxContextTokens : 1_048_576;
 
@@ -935,30 +940,42 @@ export function Playground({
               </FieldDescription>
             </Field>
 
-            {loraAdapters.length > 0 && endpoint.method !== "GET" && (
-              <Field className="pg-field gap-2">
-                <FieldLabel htmlFor="pg-model" className="eyebrow text-[11px]">
-                  MODEL / LORA
-                </FieldLabel>
-                <NativeSelect
-                  disabled={inFlight}
-                  id="pg-model"
-                  value={
-                    selectedAdapter && loraAdapters.includes(selectedAdapter)
-                      ? selectedAdapter
-                      : ""
-                  }
-                  onChange={(e) => setSelectedAdapter(e.target.value)}
-                >
-                  <option value="">{baseModel} (base)</option>
-                  {loraAdapters.map((adapter) => (
-                    <option key={adapter} value={adapter}>
-                      {adapter} (LoRA)
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-            )}
+            {(routerEnabled || loraAdapters.length > 0) &&
+              endpoint.method !== "GET" && (
+                <Field className="pg-field gap-2">
+                  <FieldLabel
+                    htmlFor="pg-model"
+                    className="eyebrow text-[11px]"
+                  >
+                    MODEL / LORA
+                  </FieldLabel>
+                  <NativeSelect
+                    disabled={inFlight}
+                    id="pg-model"
+                    value={
+                      selectedAdapter === routerModel && routerEnabled
+                        ? routerModel
+                        : selectedAdapter &&
+                            loraAdapters.includes(selectedAdapter)
+                          ? selectedAdapter
+                          : ""
+                    }
+                    onChange={(e) => setSelectedAdapter(e.target.value)}
+                  >
+                    <option value="">{baseModel} (base)</option>
+                    {routerEnabled && (
+                      <option value={routerModel}>
+                        {routerModel} (router)
+                      </option>
+                    )}
+                    {loraAdapters.map((adapter) => (
+                      <option key={adapter} value={adapter}>
+                        {adapter} (LoRA)
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </Field>
+              )}
 
             <div className="pg-actions">
               <Button

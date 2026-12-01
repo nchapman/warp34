@@ -1793,7 +1793,7 @@ pub(crate) fn run_serve(
             String::new()
         };
         router_banner = Some(format!(
-            "model=\"router\", policy={policy_label}, local_slot={}{local_bias_label}, cloud={}, pin_pii={pii_label}",
+            "model=\"{model}-router\", policy={policy_label}, local_slot={}{local_bias_label}, cloud={}, pin_pii={pii_label}",
             router.local_slot_name(),
             router.cloud_summary(),
         ));

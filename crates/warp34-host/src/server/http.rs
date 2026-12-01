@@ -639,7 +639,7 @@ async fn models(State(s): State<Arc<OpenAiServerState>>) -> Json<Value> {
     }));
     if let Some(router) = &s.arc_router {
         data.push(json!({
-            "id": "router",
+            "id": format!("{}-router", s.model_name),
             "object": "model",
             "owned_by": "warp34",
             "local_slot": router.local_slot_name(),
@@ -1388,6 +1388,21 @@ enum ArcRouteOutcome {
     Local(crate::arc_router::policy::RoutingDecision),
 }
 
+/// Returns `true` when the request `"model"` targets the ARC-1.0 router (`*-router`, `*/router`,
+/// or a canonical router alias `router` / `auto` / `arc` / `arc-router`). Requests matching the
+/// served `base_model` name itself (even if it happens to end in `-router`) or any non-router name
+/// return `false` and run local-only.
+pub(crate) fn is_arc_router_model(model: &str, base_model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let base = base_model.trim().to_ascii_lowercase();
+    if !base.is_empty() && m == base {
+        return false;
+    }
+    matches!(m.as_str(), "router" | "auto" | "arc" | "arc-router")
+        || m.ends_with("-router")
+        || m.ends_with("/router")
+}
+
 fn attach_arc_headers(
     mut resp: Response,
     decision: Option<&crate::arc_router::policy::RoutingDecision>,
@@ -1435,10 +1450,13 @@ impl OpenAiServerState {
         if bypass_header {
             return passthrough(explicit_session_key);
         }
-        // Skip routing when caller explicitly targets a local LoRA adapter (either via `model`
-        // or via an explicit `adapter` / `lora` field).
-        if let Some(req_model) = body.get("model").and_then(Value::as_str)
-            && self.worker.lora_registry.resolve_name(req_model).is_some()
+        // Only invoke ARC-1.0 when the caller targets a router model (`*-router` / `router` /
+        // `auto` / `arc`); requests for the base local model or a LoRA adapter run local-only.
+        let Some(req_model) = body.get("model").and_then(Value::as_str) else {
+            return passthrough(explicit_session_key);
+        };
+        if !is_arc_router_model(req_model, &self.model_name)
+            || self.worker.lora_registry.resolve_name(req_model).is_some()
         {
             return passthrough(explicit_session_key);
         }
@@ -1533,10 +1551,7 @@ impl OpenAiServerState {
                 eprintln!("[warp34-arc] router fallback to local: {e}");
                 if let Some(obj) = body.as_object_mut()
                     && let Some(m) = obj.get("model").and_then(Value::as_str)
-                    && matches!(
-                        m.to_ascii_lowercase().as_str(),
-                        "router" | "auto" | "arc" | "arc-router"
-                    )
+                    && is_arc_router_model(m, &self.model_name)
                 {
                     obj.insert("model".to_string(), Value::String(self.model_name.clone()));
                 }
@@ -1630,10 +1645,7 @@ impl OpenAiServerState {
             return;
         };
         if let Some(m) = obj.get("model").and_then(Value::as_str)
-            && matches!(
-                m.to_ascii_lowercase().as_str(),
-                "router" | "auto" | "arc" | "arc-router"
-            )
+            && is_arc_router_model(m, &self.model_name)
         {
             obj.insert("model".to_string(), Value::String(self.model_name.clone()));
         }
@@ -3837,8 +3849,31 @@ mod tests {
             latency_ms: 1.5,
         };
 
+        assert!(super::is_arc_router_model("router", "bonsai-27b"));
+        assert!(super::is_arc_router_model("auto", "bonsai-27b"));
+        assert!(super::is_arc_router_model("arc", "bonsai-27b"));
+        assert!(super::is_arc_router_model("arc-router", "bonsai-27b"));
+        assert!(super::is_arc_router_model(
+            "bonsai-27b-router",
+            "bonsai-27b"
+        ));
+        assert!(super::is_arc_router_model(
+            "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ-router",
+            "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ"
+        ));
+        assert!(!super::is_arc_router_model("bonsai-27b", "bonsai-27b"));
+        assert!(!super::is_arc_router_model(
+            "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ",
+            "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ"
+        ));
+        assert!(!super::is_arc_router_model("foo-router", "foo-router"));
+        assert!(super::is_arc_router_model(
+            "foo-router-router",
+            "foo-router"
+        ));
+
         let mut resp_body = json!({
-            "model": "router",
+            "model": "bonsai-27b-router",
             "input": "solve",
             "reasoning": {"summary": "auto"}
         });

@@ -792,11 +792,46 @@ fn dp1_warm_kv_and_stateful_responses_routing() {
                 deterministic verification. Always answer concisely with exact facts. "
                 .repeat(4);
 
+            // 0. `/v1/models` advertises `<model>` and `<model>-router`; requesting the base
+            //    model name directly bypasses ARC-1.0 and runs local-only.
+            let models_json: serde_json::Value = client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let model_ids: Vec<&str> = models_json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert_eq!(model_ids, vec!["Qwen3.5-0.8B", "Qwen3.5-0.8B-router"]);
+
+            let direct_resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&serde_json::json!({
+                    "model": "Qwen3.5-0.8B",
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": "Hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(direct_resp.status(), 200);
+            assert!(
+                direct_resp.headers().get("x-warp34-route").is_none(),
+                "requests for the base local model name must bypass ARC-1.0"
+            );
+
             // 1. Headerless DP=1 `/v1/chat/completions`: Turn 0 cold -> Turn 1 warm_kv_stay_local.
             let t0_resp = client
                 .post(format!("{base}/v1/chat/completions"))
                 .json(&serde_json::json!({
-                    "model": "router",
+                    "model": "Qwen3.5-0.8B-router",
                     "max_tokens": 8,
                     "temperature": 0.0,
                     "messages": [

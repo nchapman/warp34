@@ -1026,4 +1026,53 @@ describe("Playground UI integration", () => {
     ) as HTMLTextAreaElement;
     expect(JSON.parse(rawEditor.value).model).toBe("sql-expert");
   });
+
+  it("lets users switch between direct local model and <model>-router in Playground when ARC router is enabled", async () => {
+    render(
+      <Dashboard
+        state={{
+          history: [
+            snapshot({
+              model: "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ",
+              arc_router: {
+                total_requests: 0,
+                local_requests: 0,
+                cloud_requests: 0,
+                pii_pinned_requests: 0,
+                warm_kv_stayed_local: 0,
+                effort_none: 0,
+                effort_low: 0,
+                effort_medium: 0,
+                effort_high: 0,
+                router_fallbacks: 0,
+                cloud_upstream_errors: 0,
+                mean_router_latency_ms: 0,
+                total_spend_usd: 0,
+                models: [],
+              },
+            }),
+          ],
+          connection: "live",
+          error: null,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Playground" }));
+    const modelSelect = screen.getByLabelText(
+      "MODEL / LORA",
+    ) as HTMLSelectElement;
+    expect(modelSelect.value).toBe("");
+
+    fireEvent.change(modelSelect, {
+      target: { value: "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ-router" },
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "JSON Body" }));
+    const rawEditor = screen.getByLabelText(
+      "Request JSON body",
+    ) as HTMLTextAreaElement;
+    expect(JSON.parse(rawEditor.value).model).toBe(
+      "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ-router",
+    );
+  });
 });

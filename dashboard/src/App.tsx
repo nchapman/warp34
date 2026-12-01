@@ -1210,6 +1210,7 @@ function DashboardShell({ state }: { state: MetricsState }) {
             element={
               <Playground
                 model={latest?.model ?? null}
+                routerEnabled={Boolean(latest?.arc_router)}
                 imageMode={isImageModel}
                 loraAdapters={latest?.config.lora_adapters}
                 maxContextTokens={
@@ -1226,6 +1227,7 @@ function DashboardShell({ state }: { state: MetricsState }) {
             element={
               <Playground
                 model={latest?.model ?? null}
+                routerEnabled={Boolean(latest?.arc_router)}
                 imageMode={isImageModel}
                 loraAdapters={latest?.config.lora_adapters}
                 maxContextTokens={
