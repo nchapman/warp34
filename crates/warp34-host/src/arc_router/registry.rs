@@ -116,6 +116,11 @@ pub struct ResolvedCloudSpec {
     pub canonical_id: String,
     /// Resolved provider endpoint + API key.
     pub endpoint: ProviderEndpoint,
+    /// Provider-level OpenAI-compat bridge kept when the per-model native endpoint uses a
+    /// different dialect (e.g. `opencode-go` Anthropic-npm models served natively at
+    /// `.../anthropic/v1` but also through the `.../openai/v1/chat/completions` bridge).
+    /// The router selects per request protocol: native when it matches, compat bridge otherwise.
+    pub fallback_endpoint: Option<ProviderEndpoint>,
     /// Live 4-tuple pricing `[input, cache_read, cache_write, output]` (USD/Mtok) if known.
     pub prices: Option<[f64; 4]>,
     /// Model capabilities from `models.dev` (or permissive defaults if unknown).
@@ -136,10 +141,22 @@ struct RawProvider {
     models: HashMap<String, RawModel>,
 }
 
+/// Per-model `provider` override from `models.dev` (e.g. `opencode-go` models declare their
+/// own `npm` SDK + `api` base URL, splitting one provider across OpenAI/Anthropic/Google APIs).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawModelProvider {
+    #[serde(default)]
+    npm: Option<String>,
+    #[serde(default)]
+    api: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawModel {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    provider: Option<RawModelProvider>,
     #[serde(default = "default_true")]
     tool_call: bool,
     #[serde(default)]
@@ -360,6 +377,46 @@ impl ModelsDevRegistry {
         Some((base_url, dialect, prov.env.clone()))
     }
 
+    /// Applies a model's `models.dev` per-model `provider.{npm, api}` override to its
+    /// provider-level endpoint, returning the effective endpoint plus an optional
+    /// compat-bridge fallback.
+    ///
+    /// - `@ai-sdk/openai` models resolve to `OpenAiNative` (a strict superset of ChatCompat
+    ///   for the same `/openai/v1` base URL: same `/chat/completions` path, plus `/responses`).
+    /// - `@ai-sdk/anthropic` models resolve to `AnthropicNative` at their native `.../anthropic`
+    ///   base URL, keeping the provider-level OpenAI-compat bridge as fallback so
+    ///   Chat/Responses ingress still routes (multi-dialect gateways serve those models through
+    ///   `/openai/v1/chat/completions` too).
+    /// - Anything else (including native Google GenAI `.../google/v1beta`, which has no warp34
+    ///   egress translator yet) keeps the provider-level endpoint unchanged.
+    fn apply_model_provider_override(
+        &self,
+        mut endpoint: ProviderEndpoint,
+        prov_npm: Option<&str>,
+        model_provider: Option<&RawModelProvider>,
+    ) -> (ProviderEndpoint, Option<ProviderEndpoint>) {
+        let Some(mp) = model_provider else {
+            return (endpoint, None);
+        };
+        let native_dialect = model_dialect(&endpoint.provider_id, prov_npm, mp.npm.as_deref());
+        let native_api = mp.api.as_deref().filter(|s| !s.is_empty());
+        match (native_dialect, native_api) {
+            (WireDialect::OpenAiNative, Some(api)) if api.contains("openai") => {
+                endpoint.base_url = api.trim_end_matches('/').to_string();
+                endpoint.dialect = WireDialect::OpenAiNative;
+                (endpoint, None)
+            }
+            (WireDialect::AnthropicNative, Some(api)) if api.contains("anthropic") => {
+                let fallback =
+                    (endpoint.dialect != WireDialect::AnthropicNative).then(|| endpoint.clone());
+                endpoint.base_url = api.trim_end_matches('/').to_string();
+                endpoint.dialect = WireDialect::AnthropicNative;
+                (endpoint, fallback)
+            }
+            _ => (endpoint, None),
+        }
+    }
+
     /// Resolves a single `--router-cloud-models` spec (e.g. `google/gemini-4-hydrogen`,
     /// `openrouter/anthropic/claude-sonnet-4-6`, `standard=deepseek/deepseek-chat`,
     /// `frontier=openai/gpt-5.4-pro`, or `https://gateway.example.com/v1#my-model`) using
@@ -508,17 +565,30 @@ impl ModelsDevRegistry {
         let prices = raw_model.and_then(extract_prices);
         let capabilities = raw_model.map(extract_capabilities).unwrap_or_default();
 
-        Ok(ResolvedCloudSpec {
-            explicit_tier,
-            wire_model,
-            canonical_id,
-            endpoint: ProviderEndpoint {
+        // Honor per-model `provider.{npm, api}` overrides from `models.dev`: multi-dialect
+        // gateways (e.g. `opencode-go`) pin each model to its native SDK + base URL.
+        // Dialects without a warp34 egress translator yet (native Google GenAI `.../google/v1beta`)
+        // keep the provider-level OpenAI-compat bridge, which serves those models via
+        // `/openai/v1/chat/completions`.
+        let prov_npm: Option<String> = self.providers.get(&provider_id).and_then(|p| p.npm.clone());
+        let (endpoint, fallback_endpoint) = self.apply_model_provider_override(
+            ProviderEndpoint {
                 provider_id,
                 base_url,
                 dialect,
                 api_key,
                 env_hint,
             },
+            prov_npm.as_deref(),
+            raw_model.and_then(|m| m.provider.as_ref()),
+        );
+
+        Ok(ResolvedCloudSpec {
+            explicit_tier,
+            wire_model,
+            canonical_id,
+            endpoint,
+            fallback_endpoint,
             prices,
             capabilities,
         })
@@ -615,6 +685,22 @@ pub fn infer_tier_from_prices(prices: [f64; 4]) -> &'static str {
         "frontier"
     } else {
         "standard"
+    }
+}
+
+/// Wire dialect for a single model from its `models.dev` per-model `provider.npm` override,
+/// falling back to the provider-level default. Unknown SDKs inherit the provider default so
+/// new `models.dev` `npm` values fail open to OpenAI-compat instead of breaking resolution.
+fn model_dialect(
+    provider_id: &str,
+    prov_npm: Option<&str>,
+    model_npm: Option<&str>,
+) -> WireDialect {
+    match model_npm.or(prov_npm) {
+        Some("@ai-sdk/anthropic") => WireDialect::AnthropicNative,
+        Some("@ai-sdk/openai") => WireDialect::OpenAiNative,
+        Some("@openrouter/ai-sdk-provider") => WireDialect::OpenRouter,
+        _ => provider_defaults(provider_id, prov_npm).1,
     }
 }
 
@@ -853,6 +939,73 @@ mod tests {
             forced.endpoint.api_key.as_deref(),
             Some("OPENROUTER_API_KEY-val")
         );
+    }
+
+    #[test]
+    fn per_model_provider_overrides_resolve_native_endpoints() {
+        let json = r#"{
+            "opencode-go": {
+                "id": "opencode-go",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "env": ["OPENCODE_API_KEY"],
+                "models": {
+                    "muse-spark-1.3-contributor": {
+                        "id": "muse-spark-1.3-contributor",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/openai", "api": "https://opencode.ai/inference/go/openai/v1"}
+                    },
+                    "gemini-4-argon": {
+                        "id": "gemini-4-argon",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/google", "api": "https://opencode.ai/inference/go/google/v1beta"}
+                    },
+                    "qwen3.8-max": {
+                        "id": "qwen3.8-max",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/anthropic", "api": "https://opencode.ai/inference/go/anthropic/v1"}
+                    }
+                }
+            }
+        }"#;
+        let reg = ModelsDevRegistry::from_json_bytes(json.as_bytes()).expect("parse");
+        let env = |k: &str| (k == "OPENCODE_API_KEY").then(|| "oc-key".to_string());
+
+        // Responses-capable model: native OpenAiNative, same bridge URL, no fallback needed.
+        let spark = reg
+            .resolve_spec("opencode-go/muse-spark-1.3-contributor", env)
+            .expect("spark");
+        assert_eq!(spark.endpoint.dialect, WireDialect::OpenAiNative);
+        assert_eq!(
+            spark.endpoint.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert!(spark.fallback_endpoint.is_none());
+
+        // Native Google GenAI has no egress translator: keep the compat bridge unchanged.
+        let gem = reg
+            .resolve_spec("opencode-go/gemini-4-argon", env)
+            .expect("gemini");
+        assert_eq!(gem.endpoint.dialect, WireDialect::OpenAiChatCompat);
+        assert_eq!(
+            gem.endpoint.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert!(gem.fallback_endpoint.is_none());
+
+        // Anthropic-native model: native endpoint + compat-bridge fallback for chat ingress.
+        let qwen = reg
+            .resolve_spec("opencode-go/qwen3.8-max", env)
+            .expect("qwen");
+        assert_eq!(qwen.endpoint.dialect, WireDialect::AnthropicNative);
+        assert_eq!(
+            qwen.endpoint.base_url,
+            "https://opencode.ai/inference/go/anthropic/v1"
+        );
+        let fb = qwen.fallback_endpoint.expect("compat fallback");
+        assert_eq!(fb.dialect, WireDialect::OpenAiChatCompat);
+        assert_eq!(fb.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(fb.api_key.as_deref(), Some("oc-key"));
     }
 
     #[test]

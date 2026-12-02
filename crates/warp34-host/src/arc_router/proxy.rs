@@ -215,6 +215,395 @@ impl Drop for UsageStreamTracker {
     }
 }
 
+/// Returns true when `id` is accepted verbatim by every target dialect (OpenAI Chat,
+/// OpenAI Responses, Anthropic Messages): `^[a-zA-Z0-9_-]{1,64}$`.
+fn is_valid_tool_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Per-request deterministic remapper for provider-specific tool-call IDs
+/// (e.g. OpenAI Responses `fc_...|item_...` blobs) that Anthropic and strict
+/// OpenAI gateways reject. The same source ID always maps to the same target
+/// ID within one request so `assistant.tool_calls[].id` and `tool.tool_call_id`
+/// (or their Anthropic/Responses equivalents) stay consistent.
+struct ToolIdNormalizer {
+    map: std::collections::HashMap<String, String>,
+    /// Every ID already present verbatim in the transcript (valid IDs) plus every generated
+    /// remap: generated `{stem}_r{n}` candidates must avoid all of them so a remap can never
+    /// collide with a valid ID appearing anywhere in the transcript (even later in order).
+    taken: std::collections::HashSet<String>,
+    counter: usize,
+}
+
+impl ToolIdNormalizer {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            taken: std::collections::HashSet::new(),
+            counter: 0,
+        }
+    }
+
+    /// Pre-registers an ID that must survive verbatim so later remaps avoid it.
+    /// Call for every transcript ID (in a pre-pass) before normalizing.
+    fn reserve(&mut self, id: &str) {
+        self.taken.insert(id.to_string());
+    }
+
+    fn normalize(&mut self, id: &str) -> String {
+        if is_valid_tool_id(id) {
+            return id.to_string();
+        }
+        if let Some(mapped) = self.map.get(id) {
+            return mapped.clone();
+        }
+        self.counter += 1;
+        let stem: String = id
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .take(48)
+            .map(|b| b as char)
+            .collect();
+        let stem = if stem.is_empty() {
+            "call".to_string()
+        } else {
+            stem
+        };
+        let mut candidate = format!("{stem}_r{}", self.counter);
+        // Guard against a stem that collides with any transcript ID or earlier remap.
+        while self.taken.contains(&candidate) {
+            self.counter += 1;
+            candidate = format!("{stem}_r{}", self.counter);
+        }
+        self.taken.insert(candidate.clone());
+        self.map.insert(id.to_string(), candidate.clone());
+        candidate
+    }
+}
+
+/// Collects every tool-call ID in `body` (all three ingress dialects) so the sanitizer can
+/// reserve valid IDs before remapping invalid ones (prevents remap collisions).
+fn collect_tool_ids(body: &Value, protocol: ApiProtocol, out: &mut Vec<String>) {
+    match protocol {
+        ApiProtocol::OpenAiChat => {
+            if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+                for msg in msgs {
+                    if let Some(role) = msg.get("role").and_then(Value::as_str) {
+                        if role == "assistant"
+                            && let Some(calls) = msg.get("tool_calls").and_then(Value::as_array)
+                        {
+                            for call in calls {
+                                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                                    out.push(id.to_string());
+                                }
+                            }
+                        }
+                        if role == "tool"
+                            && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
+                        {
+                            out.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+                for msg in msgs {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                            if btype == "tool_use"
+                                && let Some(id) = block.get("id").and_then(Value::as_str)
+                            {
+                                out.push(id.to_string());
+                            }
+                            if btype == "tool_result"
+                                && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                            {
+                                out.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ApiProtocol::OpenAiResponses => {
+            if let Some(items) = body.get("input").and_then(Value::as_array) {
+                for item in items {
+                    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if (itype == "function_call" || itype == "function_call_output")
+                        && let Some(id) = item.get("call_id").and_then(Value::as_str)
+                    {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns true when a `reasoning_details` entry carries model-bound encrypted reasoning
+/// that only the minting model/connection can decrypt (`openai-responses-v1`
+/// `reasoning.encrypted` blobs with `rs_...` continuation IDs). Forwarding such an entry to a
+/// different backend model makes OpenCode Go / OpenAI reject the turn with
+/// `400 "Responses continuation requires its original connection and model"`.
+fn is_encrypted_reasoning_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    if obj.contains_key("encrypted_content") {
+        return true;
+    }
+    if obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "reasoning.encrypted" || t == "reasoning" && obj.contains_key("data"))
+    {
+        return true;
+    }
+    if obj
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f == "openai-responses-v1")
+    {
+        return true;
+    }
+    if obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("rs_"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Strips model-bound encrypted reasoning / thinking signatures from historical
+/// `role: "assistant"` messages and normalizes cross-dialect tool-call IDs before a
+/// router turn is forwarded to a cloud model that may differ from the model that
+/// produced the history (mirrors `pi`'s `transformMessages` `if (!isSameModel)` rule
+/// and LiteLLM's `EncryptedContentAffinityCheck` fallback).
+///
+/// Readable history (`content`, `reasoning_content`, `tool_calls`, `tool` results) is
+/// preserved verbatim; only undecryptable cryptographic replay state is dropped.
+fn sanitize_cross_model_history(
+    body: &mut Value,
+    protocol: ApiProtocol,
+    capabilities: Option<&ModelCapabilities>,
+) {
+    let supports_image = capabilities.is_none_or(|c| c.supports_image);
+    let mut ids = ToolIdNormalizer::new();
+    // Pre-pass: reserve every transcript ID so remaps avoid valid IDs anywhere in order.
+    let mut pre = Vec::new();
+    collect_tool_ids(body, protocol, &mut pre);
+    for id in &pre {
+        if is_valid_tool_id(id) {
+            ids.reserve(id);
+        }
+    }
+    match protocol {
+        ApiProtocol::OpenAiChat => {
+            let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+                return;
+            };
+            for msg in msgs.iter_mut() {
+                let Some(m_obj) = msg.as_object_mut() else {
+                    continue;
+                };
+                let is_assistant = m_obj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r == "assistant");
+                if is_assistant {
+                    // Drop encrypted `reasoning_details` entries, keep readable ones.
+                    if let Some(details) = m_obj
+                        .get_mut("reasoning_details")
+                        .and_then(Value::as_array_mut)
+                    {
+                        details.retain(|e| !is_encrypted_reasoning_entry(e));
+                        if details.is_empty() {
+                            m_obj.remove("reasoning_details");
+                        }
+                    }
+                    // Drop foreign thinking-signature scalars; readable `reasoning_content` stays.
+                    for sig_key in [
+                        "signature",
+                        "thinking_signature",
+                        "thinkingSignature",
+                        "thoughtSignature",
+                        "thought_signature",
+                        "encrypted_content",
+                    ] {
+                        m_obj.remove(sig_key);
+                    }
+                    if let Some(calls) = m_obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                        for call in calls.iter_mut() {
+                            if let Some(id) = call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                                && !is_valid_tool_id(&id)
+                            {
+                                let mapped = ids.normalize(&id);
+                                if let Some(call_obj) = call.as_object_mut() {
+                                    call_obj.insert("id".to_string(), Value::String(mapped));
+                                }
+                            }
+                        }
+                    }
+                }
+                let is_tool = m_obj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r == "tool");
+                if is_tool
+                    && let Some(id) = m_obj
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                    && !is_valid_tool_id(&id)
+                {
+                    let mapped = ids.normalize(&id);
+                    m_obj.insert("tool_call_id".to_string(), Value::String(mapped));
+                }
+                if !supports_image
+                    && let Some(content) = m_obj.get_mut("content")
+                    && let Some(parts) = content.as_array_mut()
+                {
+                    for part in parts.iter_mut() {
+                        let is_image = part
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t == "image_url" || t == "image");
+                        if is_image {
+                            *part = serde_json::json!({
+                                "type": "text",
+                                "text": "[image omitted: target model does not support vision]"
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+                return;
+            };
+            for msg in msgs.iter_mut() {
+                let Some(m_obj) = msg.as_object_mut() else {
+                    continue;
+                };
+                let Some(blocks) = m_obj.get_mut("content").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                // Thinking / redacted-thinking blocks are bound to the minting model's
+                // signature. The router multiplexes models behind one model ID, so replaying
+                // them risks a foreign-signature 400; drop them and keep readable history.
+                blocks.retain(|b| {
+                    !b.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t == "thinking" || t == "redacted_thinking")
+                });
+                // An empty `content[]` is malformed upstream input; keep a readable marker
+                // so a thinking-only assistant turn still forwards instead of 400ing.
+                if blocks.is_empty() {
+                    blocks.push(serde_json::json!({
+                        "type": "text",
+                        "text": "[thinking omitted: cross-model continuation]"
+                    }));
+                }
+                for block in blocks.iter_mut() {
+                    let Some(b_obj) = block.as_object_mut() else {
+                        continue;
+                    };
+                    let btype = b_obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if btype == "tool_use"
+                        && let Some(id) = b_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                        && !is_valid_tool_id(&id)
+                    {
+                        let mapped = ids.normalize(&id);
+                        b_obj.insert("id".to_string(), Value::String(mapped));
+                    }
+                    if btype == "tool_result"
+                        && let Some(id) = b_obj
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                        && !is_valid_tool_id(&id)
+                    {
+                        let mapped = ids.normalize(&id);
+                        b_obj.insert("tool_use_id".to_string(), Value::String(mapped));
+                    }
+                    if !supports_image && btype == "image" {
+                        *block = serde_json::json!({
+                            "type": "text",
+                            "text": "[image omitted: target model does not support vision]"
+                        });
+                    }
+                }
+            }
+        }
+        ApiProtocol::OpenAiResponses => {
+            // `previous_response_id` chains server-side state bound to the minting model;
+            // the router may spill this turn elsewhere, so send stateless history instead.
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("previous_response_id");
+            }
+            let Some(items) = body
+                .get_mut("input")
+                .and_then(|v| if v.is_array() { v.as_array_mut() } else { None })
+            else {
+                return;
+            };
+            // `reasoning` items are replay-only (often carrying `encrypted_content` bound to
+            // the minting model); readable `message` / `function_call[_output]` items remain.
+            items.retain(|item| {
+                !item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "reasoning")
+            });
+            // An empty `input[]` is malformed upstream input; keep a readable marker.
+            if items.is_empty() {
+                items.push(serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": "[reasoning history omitted: cross-model continuation]"
+                }));
+            }
+            for item in items.iter_mut() {
+                let Some(i_obj) = item.as_object_mut() else {
+                    continue;
+                };
+                i_obj.remove("encrypted_content");
+                let itype = i_obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if (itype == "function_call" || itype == "function_call_output")
+                    && let Some(id) = i_obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                    && !is_valid_tool_id(&id)
+                {
+                    let mapped = ids.normalize(&id);
+                    i_obj.insert("call_id".to_string(), Value::String(mapped));
+                }
+            }
+        }
+    }
+}
+
 /// Rewrites `"model"`, strips warp34-local extension fields, forwards ARC's Stage-2
 /// `reasoning_effort` when the caller did not specify an explicit reasoning control, and enables
 /// `stream_options.include_usage` for streaming OpenAI-compatible Chat requests.
@@ -226,6 +615,7 @@ fn prepare_upstream_body(
     selected_effort: Option<&str>,
     capabilities: Option<&ModelCapabilities>,
 ) {
+    sanitize_cross_model_history(body, protocol, capabilities);
     let Some(obj) = body.as_object_mut() else {
         return;
     };
@@ -426,6 +816,36 @@ impl UpstreamProxy {
             .build()
             .map_err(|e| format!("build upstream HTTP client: {e}"))?;
         Ok(Self { client })
+    }
+
+    /// Selects the endpoint serving `protocol`: the per-model native endpoint when it matches,
+    /// otherwise the provider-level compat-bridge fallback (e.g. `opencode-go` Anthropic-npm
+    /// models served through `/openai/v1/chat/completions` for Chat/Responses ingress).
+    pub fn endpoint_for_protocol<'a>(
+        primary: &'a ProviderEndpoint,
+        fallback: Option<&'a ProviderEndpoint>,
+        protocol: ApiProtocol,
+    ) -> &'a ProviderEndpoint {
+        if Self::supports_protocol(primary, protocol) {
+            primary
+        } else if fallback.is_some_and(|f| Self::supports_protocol(f, protocol)) {
+            // `supports_protocol` just returned true for `fallback`, so this is `Some`.
+            fallback.unwrap_or(primary)
+        } else {
+            primary
+        }
+    }
+
+    /// Returns true if `protocol` can be forwarded natively to `primary` or its compat fallback.
+    pub fn is_routable(
+        primary: &ProviderEndpoint,
+        fallback: Option<&ProviderEndpoint>,
+        protocol: ApiProtocol,
+    ) -> bool {
+        Self::supports_protocol(
+            Self::endpoint_for_protocol(primary, fallback, protocol),
+            protocol,
+        )
     }
 
     /// Returns true if `protocol` can be forwarded natively to `endpoint` without schema mismatch.
@@ -987,6 +1407,259 @@ mod tests {
             Some(&anth_caps),
         );
         assert_eq!(anth_xhigh["output_config"]["effort"], "xhigh");
+    }
+
+    #[test]
+    fn sanitizer_strips_encrypted_reasoning_but_keeps_readable_history() {
+        // Muse Spark's `openai-responses-v1` encrypted blob must not reach Gemini.
+        let mut spark_to_gemini = serde_json::json!({
+            "model": "router",
+            "messages": [
+                {"role": "user", "content": "Call bash ls"},
+                {"role": "assistant", "content": null,
+                 "reasoning_content": "Thinking about calling ls.",
+                 "reasoning_details": [
+                     {"format": "openai-responses-v1", "id": "rs_abc123",
+                      "type": "reasoning.encrypted", "data": "Q-PaDgGoNJak..."}
+                 ],
+                 "tool_calls": [{"id": "call_abc_0", "type": "function",
+                     "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_abc_0", "content": "README\n"}
+            ]
+        });
+        prepare_upstream_body(
+            &mut spark_to_gemini,
+            "gemini-4-argon",
+            WireDialect::OpenAiChatCompat,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            None,
+        );
+        let asst = &spark_to_gemini["messages"][1];
+        assert!(asst.get("reasoning_details").is_none());
+        assert_eq!(asst["reasoning_content"], "Thinking about calling ls.");
+        assert_eq!(asst["tool_calls"][0]["id"], "call_abc_0");
+        assert_eq!(spark_to_gemini["messages"][2]["tool_call_id"], "call_abc_0");
+
+        // Non-encrypted reasoning entries survive the sanitizer.
+        let mut plain = serde_json::json!({
+            "model": "router",
+            "messages": [
+                {"role": "assistant", "content": "hi",
+                 "reasoning_details": [{"type": "reasoning.text", "text": "plain thought"}]}
+            ]
+        });
+        prepare_upstream_body(
+            &mut plain,
+            "gemini-4-argon",
+            WireDialect::OpenAiChatCompat,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            None,
+        );
+        assert_eq!(
+            plain["messages"][0]["reasoning_details"][0]["text"],
+            "plain thought"
+        );
+    }
+
+    #[test]
+    fn sanitizer_remap_avoids_valid_ids_anywhere_in_transcript() {
+        // `good_r1` is valid and appears AFTER the invalid ID; the remap must avoid it.
+        let mut body = serde_json::json!({
+            "model": "router",
+            "messages": [
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": "bad|id", "type": "function",
+                     "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": "bad_r1", "type": "function",
+                     "function": {"name": "bash", "arguments": "{}"}}]}
+            ]
+        });
+        prepare_upstream_body(
+            &mut body,
+            "claude-sonnet-4-6",
+            WireDialect::AnthropicNative,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            None,
+        );
+        let first = body["messages"][0]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(is_valid_tool_id(first));
+        assert_ne!(first, "bad_r1");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "bad_r1");
+    }
+
+    #[test]
+    fn sanitizer_keeps_thinking_only_turns_routable() {
+        let mut anth = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig123"}
+            ]}]
+        });
+        prepare_upstream_body(
+            &mut anth,
+            "claude-haiku-5-5",
+            WireDialect::AnthropicNative,
+            ApiProtocol::AnthropicMessages,
+            Some("medium"),
+            None,
+        );
+        let blocks = anth["messages"][0]["content"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+    }
+
+    #[test]
+    fn sanitizer_normalizes_foreign_tool_ids_consistently() {
+        let long_id = format!("fc_{}|item_{}", "a".repeat(200), "b".repeat(200));
+        let mut body = serde_json::json!({
+            "model": "router",
+            "messages": [
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": long_id, "type": "function",
+                     "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": long_id, "content": "out"}
+            ]
+        });
+        prepare_upstream_body(
+            &mut body,
+            "claude-sonnet-4-6",
+            WireDialect::AnthropicNative,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            None,
+        );
+        let new_id = body["messages"][0]["tool_calls"][0]["id"]
+            .as_str()
+            .expect("normalized id")
+            .to_string();
+        assert!(is_valid_tool_id(&new_id));
+        // Assistant + tool result IDs must agree after normalization.
+        assert_eq!(body["messages"][1]["tool_call_id"], new_id);
+    }
+
+    #[test]
+    fn sanitizer_downgrades_images_for_text_only_models() {
+        let text_only = ModelCapabilities {
+            supports_image: false,
+            ..ModelCapabilities::default()
+        };
+        let mut body = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ]}]
+        });
+        prepare_upstream_body(
+            &mut body,
+            "deepseek-v4-pro",
+            WireDialect::OpenAiChatCompat,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            Some(&text_only),
+        );
+        let parts = body["messages"][0]["content"].as_array().expect("parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "text");
+        assert!(parts[1]["text"].as_str().unwrap().contains("image omitted"));
+    }
+
+    #[test]
+    fn sanitizer_strips_anthropic_thinking_and_reasoning_items() {
+        // Anthropic ingress: thinking signatures must not replay across models.
+        let mut anth = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig123"},
+                {"type": "redacted_thinking", "data": "XYZ"},
+                {"type": "text", "text": "hello"}
+            ]}]
+        });
+        prepare_upstream_body(
+            &mut anth,
+            "claude-haiku-5-5",
+            WireDialect::AnthropicNative,
+            ApiProtocol::AnthropicMessages,
+            Some("medium"),
+            None,
+        );
+        let blocks = anth["messages"][0]["content"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+
+        // Responses ingress: reasoning replay items + previous_response_id go stateless.
+        let mut resp = serde_json::json!({
+            "model": "router",
+            "previous_response_id": "resp_123",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "id": "rs_abc", "encrypted_content": "ZZZ"}
+            ]
+        });
+        prepare_upstream_body(
+            &mut resp,
+            "gpt-5.4",
+            WireDialect::OpenAiNative,
+            ApiProtocol::OpenAiResponses,
+            Some("medium"),
+            None,
+        );
+        assert!(resp.get("previous_response_id").is_none());
+        let input = resp["input"].as_array().expect("input");
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
+    }
+
+    #[test]
+    fn endpoint_selection_prefers_native_then_compat_bridge() {
+        let native = ProviderEndpoint {
+            provider_id: "opencode-go".into(),
+            base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
+            dialect: WireDialect::AnthropicNative,
+            api_key: Some("k".into()),
+            env_hint: "OPENCODE_API_KEY".into(),
+        };
+        let bridge = ProviderEndpoint {
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            dialect: WireDialect::OpenAiChatCompat,
+            ..native.clone()
+        };
+        // Messages ingress uses the native Anthropic endpoint.
+        assert_eq!(
+            UpstreamProxy::endpoint_for_protocol(
+                &native,
+                Some(&bridge),
+                ApiProtocol::AnthropicMessages
+            )
+            .base_url,
+            native.base_url
+        );
+        // Chat ingress falls back to the compat bridge.
+        assert_eq!(
+            UpstreamProxy::endpoint_for_protocol(&native, Some(&bridge), ApiProtocol::OpenAiChat)
+                .base_url,
+            bridge.base_url
+        );
+        assert!(UpstreamProxy::is_routable(
+            &native,
+            Some(&bridge),
+            ApiProtocol::OpenAiChat
+        ));
+        assert!(UpstreamProxy::is_routable(
+            &native,
+            Some(&bridge),
+            ApiProtocol::AnthropicMessages
+        ));
+        // Without a fallback, chat to an Anthropic-only endpoint is unroutable (local fallback).
+        assert!(!UpstreamProxy::is_routable(
+            &native,
+            None,
+            ApiProtocol::OpenAiChat
+        ));
     }
 
     #[test]

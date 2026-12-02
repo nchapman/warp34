@@ -330,7 +330,9 @@ impl ArcRouter {
             .map(|proto| {
                 let filtered: Vec<CloudCandidate> = cloud_candidates
                     .iter()
-                    .filter(|c| UpstreamProxy::supports_protocol(&c.endpoint, proto))
+                    .filter(|c| {
+                        UpstreamProxy::is_routable(&c.endpoint, c.fallback_endpoint.as_ref(), proto)
+                    })
                     .cloned()
                     .collect();
                 Arc::from(filtered)

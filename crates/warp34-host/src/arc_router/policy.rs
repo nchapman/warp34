@@ -161,6 +161,9 @@ pub struct CloudCandidate {
     pub wire: String,
     /// Per-candidate upstream endpoint resolved via `models.dev`.
     pub endpoint: ProviderEndpoint,
+    /// Provider-level OpenAI-compat bridge kept when `endpoint` is a per-model native
+    /// dialect (e.g. `opencode-go` Anthropic-npm models); selected per request protocol.
+    pub fallback_endpoint: Option<ProviderEndpoint>,
     /// Live USD/Mtok `[input, cache_read, cache_write, output]` from `models.dev` (overrides slot price).
     pub price_override: Option<[f64; LEGS]>,
     /// Model capabilities & valid reasoning effort levels from `models.dev`.
@@ -283,6 +286,7 @@ where
             name: resolved.canonical_id,
             wire: resolved.wire_model,
             endpoint: resolved.endpoint,
+            fallback_endpoint: resolved.fallback_endpoint,
             price_override: resolved.prices,
             capabilities: resolved.capabilities,
         });
@@ -336,6 +340,8 @@ pub struct CloudRouteTarget {
     pub name: String,
     pub wire: String,
     pub endpoint: ProviderEndpoint,
+    /// Compat-bridge fallback selected per request protocol (see `ResolvedCloudSpec`).
+    pub fallback_endpoint: Option<ProviderEndpoint>,
     pub prices: [f64; LEGS],
     pub capabilities: ModelCapabilities,
 }
@@ -646,6 +652,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
                                 name: cand.name.clone(),
                                 wire: cand.wire.clone(),
                                 endpoint: cand.endpoint.clone(),
+                                fallback_endpoint: cand.fallback_endpoint.clone(),
                                 prices,
                                 capabilities: cand.capabilities.clone(),
                             })),
@@ -830,6 +837,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
             name: cand.name.clone(),
             wire: cand.wire.clone(),
             endpoint: cand.endpoint.clone(),
+            fallback_endpoint: cand.fallback_endpoint.clone(),
             prices,
             capabilities: cand.capabilities.clone(),
         })),

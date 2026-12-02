@@ -1582,12 +1582,21 @@ impl OpenAiServerState {
 
         if let crate::arc_router::policy::RouteTarget::Cloud(cloud) = &decision.target
             && let Some(proxy) = router.proxy()
-            && crate::arc_router::proxy::UpstreamProxy::supports_protocol(&cloud.endpoint, protocol)
+            && crate::arc_router::proxy::UpstreamProxy::is_routable(
+                &cloud.endpoint,
+                cloud.fallback_endpoint.as_ref(),
+                protocol,
+            )
         {
             let taken_body = std::mem::take(body);
+            let endpoint = crate::arc_router::proxy::UpstreamProxy::endpoint_for_protocol(
+                &cloud.endpoint,
+                cloud.fallback_endpoint.as_ref(),
+                protocol,
+            );
             let (resp, is_err) = proxy
                 .forward(
-                    &cloud.endpoint,
+                    endpoint,
                     protocol,
                     taken_body,
                     &cloud.wire,
