@@ -445,9 +445,16 @@ impl UpstreamProxy {
     /// Returns the `x-opencode-session` header value required by `opencode-go` endpoints,
     /// reusing the ARC router's stable conversation `session_key` when available so multi-turn
     /// spillover requests retain upstream session affinity and prompt caching.
+    ///
+    /// The key is scoped per upstream `wire_model`: OpenCode Go binds a session to the model (and
+    /// connection) that first used it and rejects reuse across models with `400 "Responses
+    /// continuation requires its original connection and model"`. ARC-1.0 may spill different turns
+    /// of one conversation to different cloud tiers (`standard` vs `frontier`), so the same
+    /// conversation must present a distinct upstream session per cloud model.
     fn opencode_session_header(
         endpoint: &ProviderEndpoint,
         session_key: Option<&str>,
+        wire_model: &str,
     ) -> Option<String> {
         let is_opencode_go = endpoint.provider_id.eq_ignore_ascii_case("opencode-go")
             || endpoint.base_url.contains("opencode.ai/inference/go");
@@ -455,7 +462,7 @@ impl UpstreamProxy {
             return None;
         }
         if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(key.to_string());
+            return Some(format!("{key}#{}", wire_model.trim()));
         }
         static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -529,7 +536,7 @@ impl UpstreamProxy {
                     .header("X-Title", "warp34");
             }
         }
-        if let Some(oc_session) = Self::opencode_session_header(endpoint, session_key) {
+        if let Some(oc_session) = Self::opencode_session_header(endpoint, session_key, wire_model) {
             req = req.header("x-opencode-session", oc_session);
         }
 
@@ -937,12 +944,19 @@ mod tests {
             env_hint: "OPENCODE_API_KEY".into(),
         };
         assert_eq!(
-            UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42")).as_deref(),
-            Some("sess-42")
+            UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42"), "muse-spark-1.3")
+                .as_deref(),
+            Some("sess-42#muse-spark-1.3")
         );
-        let fallback = UpstreamProxy::opencode_session_header(&go_ep, None).unwrap();
+        // The same conversation spilling to a different cloud tier must not reuse the upstream
+        // session id: OpenCode Go rejects cross-model session reuse with a 400.
+        assert_ne!(
+            UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42"), "muse-spark-1.3"),
+            UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42"), "gemini-4-argon")
+        );
+        let fallback = UpstreamProxy::opencode_session_header(&go_ep, None, "m").unwrap();
         assert!(fallback.starts_with("warp34-"));
-        let fallback2 = UpstreamProxy::opencode_session_header(&go_ep, Some("  ")).unwrap();
+        let fallback2 = UpstreamProxy::opencode_session_header(&go_ep, Some("  "), "m").unwrap();
         assert_ne!(fallback, fallback2);
 
         let zen_ep = ProviderEndpoint {
@@ -953,7 +967,7 @@ mod tests {
             env_hint: "OPENCODE_API_KEY".into(),
         };
         assert_eq!(
-            UpstreamProxy::opencode_session_header(&zen_ep, Some("sess-42")),
+            UpstreamProxy::opencode_session_header(&zen_ep, Some("sess-42"), "m"),
             None
         );
     }
