@@ -167,6 +167,18 @@ def build_preset_suites(
                     "max_batch_size": 2 if preset == "router-smoke" else 4,
                 }
             )
+        if "swe_bench_pro" in wanted and all(s["dataset"] != "swe_bench_pro" for s in specs):
+            specs.append(
+                {
+                    "dataset": "swe_bench_pro",
+                    "limit": 5,
+                    "dataset_args": {},
+                    "use_sandbox": False,
+                    "omit_max_tokens": True,
+                    "ignore_errors": True,
+                    "max_batch_size": 2,
+                }
+            )
     if limit_override is not None:
         for s in specs:
             s["limit"] = limit_override
