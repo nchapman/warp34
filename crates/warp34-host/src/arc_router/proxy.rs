@@ -348,9 +348,14 @@ fn is_encrypted_reasoning_entry(entry: &Value) -> bool {
 
 /// Strips model-bound encrypted reasoning / thinking signatures from historical
 /// `role: "assistant"` messages and normalizes cross-dialect tool-call IDs before a
-/// router turn is forwarded to a cloud model that may differ from the model that
-/// produced the history (mirrors `pi`'s `transformMessages` `if (!isSameModel)` rule
-/// and LiteLLM's `EncryptedContentAffinityCheck` fallback).
+/// router turn is forwarded to a cloud model.
+///
+/// Applied unconditionally (conservative): behind one `<alias>-router` name the router
+/// cannot guarantee the target cloud model matches the one that minted the history, so
+/// it always drops undecryptable cryptographic replay state rather than risk a
+/// foreign-signature 400. This is stricter than `pi`'s `transformMessages`
+/// `if (!isSameModel)` rule — same-model reasoning replay is not preserved — and mirrors
+/// the safe direction of LiteLLM's `EncryptedContentAffinityCheck` fallback.
 ///
 /// Readable history (`content`, `reasoning_content`, `tool_calls`, `tool` results) is
 /// preserved verbatim; only undecryptable cryptographic replay state is dropped.

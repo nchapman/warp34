@@ -247,7 +247,8 @@ where
     if is_local_only_cloud_filter(filter) {
         return Ok(Vec::new());
     }
-    let specs: Vec<String> = if filter.len() == 1 && filter[0].trim().eq_ignore_ascii_case("auto") {
+    let auto_expanded = filter.len() == 1 && filter[0].trim().eq_ignore_ascii_case("auto");
+    let specs: Vec<String> = if auto_expanded {
         registry.default_models_for_env(&env_lookup)
     } else {
         filter
@@ -273,6 +274,17 @@ where
                 .as_ref()
                 .is_some_and(|f| f.dialect != WireDialect::AnthropicNative)
         {
+            // `auto` is best-effort env-derived selection: skip defaults that cannot
+            // spill under the Chat-only lock (e.g. ANTHROPIC_API_KEY alone) instead of
+            // refusing to start. Explicit specs still fail fast below.
+            if auto_expanded {
+                eprintln!(
+                    "[warp34-arc] skipping auto-selected `{raw}`: Anthropic-native endpoint ({}) \
+                     cannot spill — cloud spillover is OpenAI Chat Completions only",
+                    resolved.endpoint.base_url
+                );
+                continue;
+            }
             return Err(format!(
                 "cloud model `{raw}` resolves to an Anthropic-native endpoint ({}); ARC cloud spillover supports OpenAI Chat Completions APIs only — configure an OpenAI-compatible endpoint for this model",
                 resolved.endpoint.base_url
@@ -1183,5 +1195,16 @@ mod tests {
             .base_url,
             bridge.base_url
         );
+
+        // `auto` with only an ANTHROPIC key expands to native-only defaults that cannot
+        // spill: skip them (local-only router) instead of refusing to start.
+        let auto = resolve_cloud_candidates_from_registry(
+            &ModelsDevRegistry::builtin_fallback(),
+            &catalog,
+            &["auto".to_string()],
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_string()),
+        )
+        .expect("auto must not fatal on non-spillable env defaults");
+        assert!(auto.is_empty());
     }
 }

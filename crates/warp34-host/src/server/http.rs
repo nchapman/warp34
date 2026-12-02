@@ -1598,11 +1598,12 @@ impl OpenAiServerState {
                 log_has_images,
                 warm_local_kv,
                 session_key,
-                Some(503),
-                true,
+                None,
+                false,
             );
-            // Nothing was sent upstream: this is a local lockdown rejection, not a
-            // provider failure, so it must not inflate `cloud_upstream_errors`.
+            // Nothing was sent upstream: this is a local lockdown rejection, not a provider
+            // failure. Keep it out of `cloud_upstream_errors` and out of the upstream-error
+            // log stream (no upstream status/error flag) so dashboards don't read it as a 5xx.
             return Ok((Some(ArcRouteOutcome::Proxied(resp)), affinity));
         }
 

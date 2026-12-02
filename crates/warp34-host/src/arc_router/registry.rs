@@ -381,14 +381,19 @@ impl ModelsDevRegistry {
     /// provider-level endpoint, returning the effective endpoint plus an optional
     /// compat-bridge fallback.
     ///
+    /// The decision branches on the declared SDK (the operator's stated wire protocol),
+    /// not on URL substrings: a Chat-compatible gateway need not contain "openai" in its
+    /// host/path. SDKs without a warp34 egress translator (native Google GenAI
+    /// `@ai-sdk/google`, unknown SDKs) keep the provider-level endpoint rather than
+    /// posting to a native path we cannot speak.
+    ///
     /// - `@ai-sdk/openai` models resolve to `OpenAiNative` (a strict superset of ChatCompat
     ///   for the same `/openai/v1` base URL: same `/chat/completions` path, plus `/responses`).
-    /// - `@ai-sdk/anthropic` models resolve to `AnthropicNative` at their native `.../anthropic`
-    ///   base URL, keeping the provider-level OpenAI-compat bridge as fallback so
-    ///   Chat ingress still routes (multi-dialect gateways serve those models through
-    ///   `/openai/v1/chat/completions` too; spillover is Chat-only).
-    /// - Anything else (including native Google GenAI `.../google/v1beta`, which has no warp34
-    ///   egress translator yet) keeps the provider-level endpoint unchanged.
+    /// - `@ai-sdk/anthropic` models resolve to `AnthropicNative` at their declared base URL,
+    ///   keeping the provider-level OpenAI-compat bridge as fallback so Chat ingress still
+    ///   routes (spillover is Chat-only).
+    /// - `@ai-sdk/openai-compatible` and `@openrouter/ai-sdk-provider` honor the declared
+    ///   base URL as ChatCompat / OpenRouter egress respectively.
     fn apply_model_provider_override(
         &self,
         mut endpoint: ProviderEndpoint,
@@ -398,23 +403,23 @@ impl ModelsDevRegistry {
         let Some(mp) = model_provider else {
             return (endpoint, None);
         };
-        let native_dialect = model_dialect(&endpoint.provider_id, prov_npm, mp.npm.as_deref());
-        let native_api = mp.api.as_deref().filter(|s| !s.is_empty());
-        match (native_dialect, native_api) {
-            (WireDialect::OpenAiNative, Some(api)) if api.contains("openai") => {
-                endpoint.base_url = api.trim_end_matches('/').to_string();
-                endpoint.dialect = WireDialect::OpenAiNative;
-                (endpoint, None)
-            }
-            (WireDialect::AnthropicNative, Some(api)) if api.contains("anthropic") => {
-                let fallback =
-                    (endpoint.dialect != WireDialect::AnthropicNative).then(|| endpoint.clone());
-                endpoint.base_url = api.trim_end_matches('/').to_string();
-                endpoint.dialect = WireDialect::AnthropicNative;
-                (endpoint, fallback)
-            }
-            _ => (endpoint, None),
-        }
+        let Some(api) = mp.api.as_deref().filter(|s| !s.is_empty()) else {
+            return (endpoint, None);
+        };
+        let declared_npm = mp.npm.as_deref().or(prov_npm);
+        let native_dialect = match declared_npm {
+            Some("@ai-sdk/openai") => WireDialect::OpenAiNative,
+            Some("@ai-sdk/anthropic") => WireDialect::AnthropicNative,
+            Some("@openrouter/ai-sdk-provider") => WireDialect::OpenRouter,
+            Some("@ai-sdk/openai-compatible") => WireDialect::OpenAiChatCompat,
+            _ => return (endpoint, None),
+        };
+        let fallback = (native_dialect == WireDialect::AnthropicNative
+            && endpoint.dialect != WireDialect::AnthropicNative)
+            .then(|| endpoint.clone());
+        endpoint.base_url = api.trim_end_matches('/').to_string();
+        endpoint.dialect = native_dialect;
+        (endpoint, fallback)
     }
 
     /// Resolves a single `--router-cloud-models` spec (e.g. `google/gemini-4-hydrogen`,
@@ -685,22 +690,6 @@ pub fn infer_tier_from_prices(prices: [f64; 4]) -> &'static str {
         "frontier"
     } else {
         "standard"
-    }
-}
-
-/// Wire dialect for a single model from its `models.dev` per-model `provider.npm` override,
-/// falling back to the provider-level default. Unknown SDKs inherit the provider default so
-/// new `models.dev` `npm` values fail open to OpenAI-compat instead of breaking resolution.
-fn model_dialect(
-    provider_id: &str,
-    prov_npm: Option<&str>,
-    model_npm: Option<&str>,
-) -> WireDialect {
-    match model_npm.or(prov_npm) {
-        Some("@ai-sdk/anthropic") => WireDialect::AnthropicNative,
-        Some("@ai-sdk/openai") => WireDialect::OpenAiNative,
-        Some("@openrouter/ai-sdk-provider") => WireDialect::OpenRouter,
-        _ => provider_defaults(provider_id, prov_npm).1,
     }
 }
 
@@ -1006,6 +995,55 @@ mod tests {
         assert_eq!(fb.dialect, WireDialect::OpenAiChatCompat);
         assert_eq!(fb.base_url, "https://opencode.ai/inference/go/openai/v1");
         assert_eq!(fb.api_key.as_deref(), Some("oc-key"));
+    }
+
+    #[test]
+    fn per_model_override_honors_declared_api_without_url_substring() {
+        // A Chat-compatible gateway need not contain "openai"/"anthropic" in its URL.
+        // The declared SDK, not a URL substring, decides the egress dialect.
+        let json = r#"{
+            "deepseek": {
+                "id": "deepseek",
+                "api": "https://api.deepseek.com/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "env": ["DEEPSEEK_API_KEY"],
+                "models": {
+                    "deepseek-v4-pro": {
+                        "id": "deepseek-v4-pro",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/openai", "api": "https://api.deepseek.com/v1"}
+                    }
+                }
+            },
+            "custom-gw": {
+                "id": "custom-gw",
+                "api": "https://gw.example.com/v1",
+                "npm": "@ai-sdk/anthropic",
+                "env": ["CUSTOM_GW_KEY"],
+                "models": {
+                    "chat-model": {
+                        "id": "chat-model",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/openai-compatible", "api": "https://gw.example.com/v1"}
+                    }
+                }
+            }
+        }"#;
+        let reg = ModelsDevRegistry::from_json_bytes(json.as_bytes()).expect("parse");
+        let env = |_: &str| Some("k".to_string());
+
+        // `@ai-sdk/openai` at a non-"openai" URL is honored as OpenAiNative.
+        let ds = reg
+            .resolve_spec("deepseek/deepseek-v4-pro", env)
+            .expect("ds");
+        assert_eq!(ds.endpoint.dialect, WireDialect::OpenAiNative);
+        assert_eq!(ds.endpoint.base_url, "https://api.deepseek.com/v1");
+
+        // An OpenAI-compat override on an Anthropic-native provider is honored (not
+        // silently dropped), so the Chat-only startup guard accepts it.
+        let gw = reg.resolve_spec("custom-gw/chat-model", env).expect("gw");
+        assert_eq!(gw.endpoint.dialect, WireDialect::OpenAiChatCompat);
+        assert_eq!(gw.endpoint.base_url, "https://gw.example.com/v1");
     }
 
     #[test]
