@@ -1029,6 +1029,10 @@ impl Qwen3Parser {
     pub const TOOL_END: &'static str = "</tool_call>";
 
     pub fn new(enable_thinking: bool) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let full = crate::responses_api::generate_unguessable_prefixed_id("call_", seq);
+        let short = &full[..full.len().min(21)];
         Self {
             enable_thinking,
             in_reasoning: enable_thinking,
@@ -1039,22 +1043,11 @@ impl Qwen3Parser {
             content_accum: String::new(),
             tool_calls: Vec::new(),
             next_tool_idx: 0,
-            tool_id_prefix: "call_warp34_".to_string(),
+            tool_id_prefix: format!("{short}_"),
             tools: None,
             value_grammars: ToolGrammars::new(),
             tool_stream: ToolStreamState::default(),
         }
-    }
-
-    /// Assigns a freshly generated per-turn prefix (`call_<16 hex>_`) so tool-call IDs produced
-    /// across separate assistant turns in a multi-turn conversation never collide.
-    pub fn with_random_tool_id_prefix(mut self) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let full = crate::responses_api::generate_unguessable_prefixed_id("call_", seq);
-        let short = &full[..full.len().min(21)];
-        self.tool_id_prefix = format!("{short}_");
-        self
     }
 
     #[inline]
@@ -3219,7 +3212,10 @@ mod tests {
                         .chain(d3.tool_call_deltas)
                         .chain(df.tool_call_deltas)
                         .collect();
-                    assert_eq!(all_deltas[0].id.as_deref(), Some("call_warp34_0"));
+                    assert_eq!(
+                        all_deltas[0].id.as_deref(),
+                        Some(turn.tool_calls[0].id.as_str())
+                    );
                     assert_eq!(all_deltas[0].name.as_deref(), Some("echo"));
                     let joined: String = all_deltas
                         .iter()
@@ -3232,17 +3228,13 @@ mod tests {
     }
 
     #[test]
-    fn random_tool_id_prefix_generates_unique_ids_across_turns() {
+    fn parser_generates_unique_tool_call_ids_across_turns() {
         let tools = [serde_json::json!({"function":{"name":"echo","parameters":{
             "type":"object","properties":{"v":{"type":"string"}}
         }}})];
         let text = "<tool_call>\n<function=echo>\n<parameter=v>\nhi\n</parameter>\n</function>\n</tool_call>";
-        let mut p1 = Qwen3Parser::with_tools(false, &tools)
-            .unwrap()
-            .with_random_tool_id_prefix();
-        let mut p2 = Qwen3Parser::with_tools(false, &tools)
-            .unwrap()
-            .with_random_tool_id_prefix();
+        let mut p1 = Qwen3Parser::with_tools(false, &tools).unwrap();
+        let mut p2 = Qwen3Parser::with_tools(false, &tools).unwrap();
         let d1 = p1.push_str(text);
         let (_, t1) = p1.finish();
         let d2 = p2.push_str(text);

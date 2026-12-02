@@ -1367,8 +1367,7 @@ fn prepare(
         parser: Qwen3Parser::with_tools(
             thinking,
             &crate::request_constraints::parser_tools(&request)?,
-        )?
-        .with_random_tool_id_prefix(),
+        )?,
         prompt,
         images,
         params,
@@ -3598,7 +3597,10 @@ mod tests {
         assert_eq!(tool_index, 1);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0]["tool_calls"][0]["index"], 0);
-        assert_eq!(chunks[0]["tool_calls"][0]["id"], "call_warp34_0");
+        assert_eq!(
+            chunks[0]["tool_calls"][0]["id"].as_str(),
+            Some(turn.tool_calls[0].id.as_str())
+        );
         assert_eq!(chunks[0]["tool_calls"][0]["type"], "function");
         assert_eq!(chunks[0]["tool_calls"][0]["function"]["name"], "write");
         for later in &chunks[1..] {
