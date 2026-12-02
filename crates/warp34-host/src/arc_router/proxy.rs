@@ -586,6 +586,61 @@ impl UpstreamProxy {
             .as_deref()
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
+        // Buffer upstream error bodies (small JSON error objects) so relayed 4xx/5xx are
+        // diagnosable from `docker logs`; success bodies keep streaming untouched. The preview
+        // is truncated to 500 chars and is the upstream's error message, never request content.
+        if is_err && !is_sse {
+            let mut buf = Vec::new();
+            let mut stream = upstream_resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        buf.extend_from_slice(&bytes);
+                        if buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let preview: String = String::from_utf8_lossy(&buf).chars().take(500).collect();
+            let truncated = buf.len() > 8192 || preview.len() >= 500;
+            let record = serde_json::json!({
+                "event": "arc.upstream_error",
+                "level": if status.as_u16() >= 500 { "error" } else { "warn" },
+                "timestamp_unix_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                "provider": endpoint.provider_id,
+                "wire_model": wire_model,
+                "upstream_status": status.as_u16(),
+                "session_key": session_key,
+                "upstream_body_preview": preview,
+                "truncated": truncated,
+            });
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr().lock(),
+                format_args!("{record}\n"),
+            );
+            let mut resp = Response::new(Body::from(buf));
+            *resp.status_mut() = status;
+            if let Some(ct) = content_type
+                && let Ok(val) = HeaderValue::from_str(&ct)
+            {
+                resp.headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, val);
+            }
+            if let Some(ra) = retry_after
+                && let Ok(val) = HeaderValue::from_str(&ra)
+            {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+            super::apply_routing_headers(resp.headers_mut(), decision);
+            return (resp, true);
+        }
+
         let is_anthropic = endpoint.dialect == WireDialect::AnthropicNative;
         let mut tracker = if status.is_success() {
             Some(UsageStreamTracker::new(
