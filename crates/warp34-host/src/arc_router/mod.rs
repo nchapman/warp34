@@ -48,6 +48,8 @@ pub struct ArcRouterConfig {
     pub local_logit_bias: Option<f64>,
     pub cloud_model_filter: Vec<String>,
     pub policy: RoutingPolicy,
+    /// User-configured base reasoning effort honored for local turns under `LocalFirst`.
+    pub local_base_effort: String,
     pub pin_pii_classes: HashSet<String>,
     pub offline: bool,
 }
@@ -284,6 +286,7 @@ pub struct ArcRouter {
     cloud_candidates_by_proto: [Arc<[CloudCandidate]>; 3],
     empty_candidates: Arc<[CloudCandidate]>,
     policy: RoutingPolicy,
+    local_base_effort: String,
     pin_pii_classes: Arc<HashSet<String>>,
     session_holds: Mutex<SessionHoldMap>,
     proxy: Option<UpstreamProxy>,
@@ -300,6 +303,15 @@ fn proto_index(protocol: ApiProtocol) -> usize {
 
 impl ArcRouter {
     pub fn load(cfg: ArcRouterConfig) -> Result<Self, String> {
+        // Fail fast on an invalid local effort: under LocalFirst it is forwarded verbatim into
+        // every local turn, so a bad value would otherwise 400 each request at run time.
+        let local_base_effort = if cfg.local_base_effort.trim().eq_ignore_ascii_case("off") {
+            "none".to_string()
+        } else {
+            cfg.local_base_effort.clone()
+        };
+        crate::server::validate_reasoning_effort(&local_base_effort)
+            .map_err(|e| format!("invalid router local_base_effort: {e}"))?;
         let heads = ArcHeads::load(&cfg.model_dir)?;
         let local_profile = infer_local_profile(&cfg.local_model_name, &heads.catalog);
         let local_slot = local_profile.slot;
@@ -360,6 +372,7 @@ impl ArcRouter {
             cloud_candidates_by_proto,
             empty_candidates,
             policy: cfg.policy,
+            local_base_effort,
             pin_pii_classes: Arc::new(cfg.pin_pii_classes),
             session_holds: Mutex::new(SessionHoldMap::default()),
             proxy,
@@ -454,6 +467,7 @@ impl ArcRouter {
             Arc::clone(&self.empty_candidates)
         };
         let policy = self.policy;
+        let local_base_effort = self.local_base_effort.clone();
         let pin_pii_classes = Arc::clone(&self.pin_pii_classes);
         let has_tools = canonical.has_tools;
         let has_images = canonical.has_images;
@@ -471,6 +485,7 @@ impl ArcRouter {
                     held_target: held_target.as_ref(),
                     local_slot,
                     local_logit_bias,
+                    local_base_effort,
                     cloud_candidates: &cloud_candidates,
                     policy,
                     pin_pii_classes: &pin_pii_classes,

@@ -250,6 +250,7 @@ fn heads_catalog_slot_inference_and_policy_invariants() {
             held_target: Some(&HeldTarget::Local),
             local_slot: 54,
             local_logit_bias: 0.0,
+            local_base_effort: "high".to_string(),
             cloud_candidates: &auto_slots,
             policy: RoutingPolicy::PreferLocal {
                 min_p_pass: 0.65,
@@ -297,6 +298,7 @@ fn symmetric_tool_loop_hold_and_warm_kv_escape() {
             held_target: Some(&held_opus),
             local_slot: 54,
             local_logit_bias: 4.0,
+            local_base_effort: "high".to_string(),
             cloud_candidates: &auto_slots,
             policy: RoutingPolicy::PreferLocal {
                 min_p_pass: 0.65,
@@ -327,6 +329,7 @@ fn symmetric_tool_loop_hold_and_warm_kv_escape() {
             held_target: Some(&HeldTarget::Local),
             local_slot: 54,
             local_logit_bias: -4.0,
+            local_base_effort: "high".to_string(),
             cloud_candidates: &auto_slots,
             policy: RoutingPolicy::PreferLocal {
                 min_p_pass: 0.65,
@@ -354,6 +357,7 @@ fn symmetric_tool_loop_hold_and_warm_kv_escape() {
             held_target: Some(&held_opus),
             local_slot: 54,
             local_logit_bias: -4.0,
+            local_base_effort: "high".to_string(),
             cloud_candidates: &auto_slots,
             policy: RoutingPolicy::PreferLocal {
                 min_p_pass: 0.99,
@@ -607,6 +611,7 @@ fn arc_encoder_and_heads_match_goldens() {
                     held_target: None,
                     local_slot,
                     local_logit_bias: 0.0,
+                    local_base_effort: "high".to_string(),
                     cloud_candidates: &[],
                     policy: RoutingPolicy::PreferLocal {
                         min_p_pass:
@@ -735,6 +740,7 @@ fn dp1_warm_kv_and_stateful_responses_routing() {
                 min_p_pass: warp34_host::arc_router::policy::DEFAULT_PREFER_LOCAL_MIN_P_PASS,
                 value_usd: 1.0,
             },
+            local_base_effort: "high".to_string(),
             pin_pii_classes: HashSet::new(),
             offline: true,
         })

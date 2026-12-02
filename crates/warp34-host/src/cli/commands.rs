@@ -1739,10 +1739,13 @@ pub(crate) fn run_serve(
             crate::hub::ModelRole::Target,
         )
         .map_err(|e| format!("resolve ARC router model `{spec}`: {e}"))?;
-        let policy_label = serve.router_policy.as_deref().unwrap_or("prefer-local");
-        let min_p = serve
-            .router_min_p_pass
-            .unwrap_or(crate::arc_router::policy::DEFAULT_PREFER_LOCAL_MIN_P_PASS);
+        let policy_label = serve.router_policy.as_deref().unwrap_or("local-first");
+        let min_p =
+            serve
+                .router_min_p_pass
+                .unwrap_or(crate::arc_router::policy::default_min_p_pass_for(
+                    policy_label,
+                ));
         let policy = crate::arc_router::policy::RoutingPolicy::from_args(
             policy_label,
             min_p,
@@ -1779,6 +1782,11 @@ pub(crate) fn run_serve(
             local_logit_bias: serve.router_local_bias,
             cloud_model_filter: serve.router_cloud_models.clone(),
             policy,
+            local_base_effort: serve
+                .options
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| "high".to_string()),
             pin_pii_classes,
             offline,
         })?;

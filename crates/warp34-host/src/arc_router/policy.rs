@@ -12,6 +12,15 @@ use std::collections::HashSet;
 /// Default `prefer-local` threshold on the local model's `P(pass)` (`rayline-arc-decide` parity).
 pub const DEFAULT_PREFER_LOCAL_MIN_P_PASS: f64 = 0.65;
 
+/// Default `local-first` return bar: a cloud-held session returns to local once the local
+/// model's biased `P(pass)` climbs back to this value.
+pub const DEFAULT_LOCAL_FIRST_MIN_P_PASS: f64 = 0.40;
+/// Hysteresis gap below the `local-first` return bar. Local is sticky: a local session only
+/// spills to cloud when `P(pass)` drops below `min_p_pass - LOCAL_FIRST_HYSTERESIS` (a clear
+/// failure), so noisy mid-session dips in the head's prediction do not eject a capable local
+/// model. Cloud is leaky: it returns to local as soon as `P(pass)` recovers to the return bar.
+pub const LOCAL_FIRST_HYSTERESIS: f64 = 0.15;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RoutingPolicy {
     /// Stay local whenever the local model clears `min_p_pass`; otherwise pick the best
@@ -19,6 +28,12 @@ pub enum RoutingPolicy {
     PreferLocal { min_p_pass: f64, value_usd: f64 },
     /// Pure utility maximization across local ($0) + cloud models with `value_usd`.
     Utility { value_usd: f64 },
+    /// Local-first application focused on warp34's local-inference use case: local is the
+    /// default and is sticky (spills only on a clear `P(pass)` failure), cloud is leaky
+    /// (returns to local once `P(pass)` recovers to `min_p_pass`), and local reasoning effort
+    /// honors the user's configured base effort rather than being cost-steered downward. The
+    /// ARC head's `P(pass)` is a soft signal, not a cost-optimized gate. No `value_usd`.
+    LocalFirst { min_p_pass: f64 },
 }
 
 impl RoutingPolicy {
@@ -33,6 +48,7 @@ impl RoutingPolicy {
             ));
         }
         match policy.trim().to_ascii_lowercase().as_str() {
+            "local-first" | "local_first" => Ok(Self::LocalFirst { min_p_pass }),
             "prefer-local" | "prefer_local" => Ok(Self::PreferLocal {
                 min_p_pass,
                 value_usd: value_usd_override.unwrap_or(1.5),
@@ -44,9 +60,21 @@ impl RoutingPolicy {
                 value_usd: value_usd_override.unwrap_or(0.1),
             }),
             other => Err(format!(
-                "invalid --router-policy `{other}` (expected prefer-local, sage, or swift)"
+                "invalid --router-policy `{other}` (expected local-first, prefer-local, sage, or swift)"
             )),
         }
+    }
+}
+
+/// Default `--router-min-p-pass` for a policy label: `prefer-local` keeps the rayline-parity
+/// 0.65 bar; the local-first default (and other labels) use the lower local-first return bar.
+pub fn default_min_p_pass_for(policy_label: &str) -> f64 {
+    if policy_label.eq_ignore_ascii_case("prefer-local")
+        || policy_label.eq_ignore_ascii_case("prefer_local")
+    {
+        DEFAULT_PREFER_LOCAL_MIN_P_PASS
+    } else {
+        DEFAULT_LOCAL_FIRST_MIN_P_PASS
     }
 }
 
@@ -343,6 +371,8 @@ pub enum RoutingBasis {
     SessionHeld,
     /// Local model cleared `prefer-local` `min_p_pass` threshold.
     PreferLocal,
+    /// Local-first policy chose local (default lane, or returned from a cloud hold).
+    LocalFirst,
     /// Local model won utility maximization `V * P(pass) - expected_cost`.
     UtilityLocal,
     /// Spilled over to best cloud model under `V * P(pass) - expected_cost`.
@@ -357,6 +387,7 @@ impl RoutingBasis {
             Self::WarmKvStayLocal => "warm_kv_stay_local",
             Self::SessionHeld => "session_held",
             Self::PreferLocal => "prefer_local",
+            Self::LocalFirst => "local_first",
             Self::UtilityLocal => "utility_local",
             Self::CloudSpillover => "cloud_spillover",
         }
@@ -522,9 +553,240 @@ pub struct DecideInput<'a> {
     pub held_target: Option<&'a HeldTarget>,
     pub local_slot: usize,
     pub local_logit_bias: f64,
+    /// User-configured base reasoning effort honored for local turns under `LocalFirst`
+    /// (no cost-aware down-steering of free local tokens).
+    pub local_base_effort: String,
     pub cloud_candidates: &'a [CloudCandidate],
     pub policy: RoutingPolicy,
     pub pin_pii_classes: &'a HashSet<String>,
+}
+
+/// Which lane the `local-first` policy selects for a turn. Pure decision core (no heads / IO)
+/// so the asymmetric hysteresis is exhaustively unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalFirstLane {
+    /// Serve locally: the default lane, a sticky local hold, or a return from cloud.
+    Local,
+    /// Keep the session's current cloud model (cloud holds only while local is clearly below
+    /// the return bar).
+    HoldCloud,
+    /// Spill to the best capable cloud model (clear local failure with no cloud hold).
+    SpillCloud,
+}
+
+/// Asymmetric local-first hysteresis: local is sticky (spills only below the clear-fail floor
+/// `min_p_pass - LOCAL_FIRST_HYSTERESIS`), cloud is leaky (returns to local at `min_p_pass`).
+/// A fresh `TaskStart`/`UserMessage` turn re-decides from the local-first default.
+pub(crate) fn local_first_lane(
+    local_p: f64,
+    min_p_pass: f64,
+    event: TurnEvent,
+    held: Option<&HeldTarget>,
+    warm_local_kv: bool,
+) -> (LocalFirstLane, RoutingBasis) {
+    let return_bar = min_p_pass;
+    let spill_floor = (min_p_pass - LOCAL_FIRST_HYSTERESIS).clamp(0.0, min_p_pass);
+    let escape = matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage);
+    let held_cloud = matches!(held, Some(HeldTarget::Cloud(_)));
+    let held_local = matches!(held, Some(HeldTarget::Local));
+
+    // Cloud is leaky: on a continuing tool turn, return to local once P(pass) recovers.
+    if held_cloud && !escape {
+        return if local_p >= return_bar {
+            (LocalFirstLane::Local, RoutingBasis::LocalFirst)
+        } else {
+            (LocalFirstLane::HoldCloud, RoutingBasis::SessionHeld)
+        };
+    }
+
+    // Local is sticky and the default: only a clear failure below the spill floor ejects to
+    // cloud; noisy mid-session dips above the floor keep a capable local model.
+    if local_p >= spill_floor {
+        let basis = if escape || held_cloud {
+            RoutingBasis::LocalFirst
+        } else if warm_local_kv {
+            RoutingBasis::WarmKvStayLocal
+        } else if held_local {
+            RoutingBasis::SessionHeld
+        } else {
+            RoutingBasis::LocalFirst
+        };
+        (LocalFirstLane::Local, basis)
+    } else {
+        (LocalFirstLane::SpillCloud, RoutingBasis::CloudSpillover)
+    }
+}
+
+/// Capability gate for a cloud candidate (tool calls, images, context limit).
+fn cloud_eligible_for(input: &DecideInput<'_>, cand: &CloudCandidate) -> bool {
+    (!input.has_tools || cand.capabilities.tool_call)
+        && (!input.has_images || cand.capabilities.supports_image)
+        && cand
+            .capabilities
+            .context_limit
+            .is_none_or(|lim| input.prompt_tokens <= lim)
+}
+
+/// Build a cloud `RoutingDecision` for `cand`, steering only the cloud effort (cloud pays).
+#[allow(clippy::too_many_arguments)]
+fn cloud_decision(
+    heads: &ArcHeads,
+    input: &DecideInput<'_>,
+    cand: &CloudCandidate,
+    preds: &[StageOnePrediction],
+    local_p: f64,
+    pii_triggered: Vec<String>,
+    basis: RoutingBasis,
+    t0: std::time::Instant,
+) -> RoutingDecision {
+    let cloud_p = heads
+        .catalog
+        .stage_one_candidate_for_model(cand.slot)
+        .and_then(|idx| preds.get(idx))
+        .map(|p| p.p_pass)
+        .filter(|p| p.is_finite())
+        .unwrap_or(local_p);
+    let rates = cand
+        .price_override
+        .or(heads.catalog.model_prices[cand.slot])
+        .unwrap_or([0.0; LEGS]);
+    let raw_effort = choose_effort_for_slot(
+        heads,
+        input.block_readouts,
+        input.block_roles,
+        cand.slot,
+        cand.price_override,
+        None,
+    );
+    let effort = cand.capabilities.clamp_effort(&raw_effort);
+    RoutingDecision {
+        target: RouteTarget::Cloud(Box::new(CloudRouteTarget {
+            slot: cand.slot,
+            name: cand.name.clone(),
+            wire: cand.wire.clone(),
+            endpoint: cand.endpoint.clone(),
+            fallback_endpoint: cand.fallback_endpoint.clone(),
+            prices: rates,
+            capabilities: cand.capabilities.clone(),
+        })),
+        p_pass: cloud_p,
+        local_p_pass: local_p,
+        reasoning_effort: effort,
+        basis,
+        pii_triggered,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Spill to the most capable eligible cloud model that strictly beats local `P(pass)`; if none
+/// qualifies, stay local (local-first fallback). Shared by the `SpillCloud` lane and the
+/// `HoldCloud` fallback when the held cloud model is missing or no longer eligible.
+fn local_first_spill(
+    heads: &ArcHeads,
+    input: &DecideInput<'_>,
+    preds: &[StageOnePrediction],
+    local_p: f64,
+    pii_triggered: Vec<String>,
+    t0: std::time::Instant,
+) -> RoutingDecision {
+    let mut best: Option<(&CloudCandidate, f64)> = None;
+    for cand in input.cloud_candidates {
+        if !cloud_eligible_for(input, cand) {
+            continue;
+        }
+        let Some(idx) = heads.catalog.stage_one_candidate_for_model(cand.slot) else {
+            continue;
+        };
+        let Some(pred) = preds.get(idx) else {
+            continue;
+        };
+        if !pred.p_pass.is_finite() || pred.p_pass <= local_p {
+            continue;
+        }
+        if best.is_none_or(|(_, best_p)| pred.p_pass > best_p) {
+            best = Some((cand, pred.p_pass));
+        }
+    }
+    match best {
+        Some((cand, _)) => cloud_decision(
+            heads,
+            input,
+            cand,
+            preds,
+            local_p,
+            pii_triggered,
+            RoutingBasis::CloudSpillover,
+            t0,
+        ),
+        None => RoutingDecision {
+            target: RouteTarget::Local,
+            p_pass: local_p,
+            local_p_pass: local_p,
+            reasoning_effort: input.local_base_effort.clone(),
+            basis: RoutingBasis::LocalFirst,
+            pii_triggered,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        },
+    }
+}
+
+/// Local-first application: local by default and sticky, cloud leaky, local effort honored
+/// from the user's configuration. The head's `P(pass)` is a soft lane signal, not a cost gate.
+fn local_first_decision(
+    heads: &ArcHeads,
+    input: &DecideInput<'_>,
+    local_p: f64,
+    preds: &[StageOnePrediction],
+    pii_triggered: Vec<String>,
+    t0: std::time::Instant,
+) -> RoutingDecision {
+    let RoutingPolicy::LocalFirst { min_p_pass } = input.policy else {
+        unreachable!("local_first_decision requires the LocalFirst policy");
+    };
+    let (lane, basis) = local_first_lane(
+        local_p,
+        min_p_pass,
+        input.event,
+        input.held_target,
+        input.warm_local_kv,
+    );
+    let local = |basis: RoutingBasis| RoutingDecision {
+        target: RouteTarget::Local,
+        p_pass: local_p,
+        local_p_pass: local_p,
+        reasoning_effort: input.local_base_effort.clone(),
+        basis,
+        pii_triggered: pii_triggered.clone(),
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+    match lane {
+        LocalFirstLane::Local => local(basis),
+        LocalFirstLane::HoldCloud => {
+            if let Some(HeldTarget::Cloud(wire)) = input.held_target
+                && let Some(cand) = input
+                    .cloud_candidates
+                    .iter()
+                    .find(|c| &c.wire == wire && cloud_eligible_for(input, c))
+            {
+                return cloud_decision(
+                    heads,
+                    input,
+                    cand,
+                    preds,
+                    local_p,
+                    pii_triggered,
+                    RoutingBasis::SessionHeld,
+                    t0,
+                );
+            }
+            // Held cloud missing or ineligible (e.g. context grew past its limit, or new
+            // tools/images): re-run the spill selection rather than serve a failing local turn.
+            local_first_spill(heads, input, preds, local_p, pii_triggered, t0)
+        }
+        LocalFirstLane::SpillCloud => {
+            local_first_spill(heads, input, preds, local_p, pii_triggered, t0)
+        }
+    }
 }
 
 pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecision, String> {
@@ -576,6 +838,8 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
         RoutingPolicy::PreferLocal { value_usd, .. } | RoutingPolicy::Utility { value_usd } => {
             value_usd
         }
+        // Local-first dispatches before cloud utility scoring; no task-value term.
+        RoutingPolicy::LocalFirst { .. } => 0.0,
     };
     let cloud_stage_two_cost_weight =
         (value_usd.is_finite() && value_usd > 0.0).then_some((1.0 / value_usd) as f32);
@@ -591,14 +855,18 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
         } else {
             RoutingBasis::LocalOnlyEffort
         };
-        let effort = choose_effort_for_slot(
-            heads,
-            input.block_readouts,
-            input.block_roles,
-            input.local_slot,
-            None,
-            None,
-        );
+        let effort = if matches!(input.policy, RoutingPolicy::LocalFirst { .. }) {
+            input.local_base_effort.clone()
+        } else {
+            choose_effort_for_slot(
+                heads,
+                input.block_readouts,
+                input.block_roles,
+                input.local_slot,
+                None,
+                None,
+            )
+        };
         return Ok(RoutingDecision {
             target: RouteTarget::Local,
             p_pass: local_p,
@@ -608,6 +876,18 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
             pii_triggered: pii.triggered_classes,
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
+    }
+
+    // Local-first application: a focused asymmetric local-first policy (see `local_first_lane`).
+    if matches!(input.policy, RoutingPolicy::LocalFirst { .. }) {
+        return Ok(local_first_decision(
+            heads,
+            input,
+            local_p,
+            &preds,
+            pii.triggered_classes.clone(),
+            t0,
+        ));
     }
 
     let cloud_eligible = |cand: &CloudCandidate| -> bool {
@@ -815,6 +1095,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
     let Some((cand, _, cloud_p)) = best_cloud.filter(|&(_, best_u, _)| match input.policy {
         RoutingPolicy::Utility { .. } => best_u > local_utility,
         RoutingPolicy::PreferLocal { .. } => true,
+        RoutingPolicy::LocalFirst { .. } => true,
     }) else {
         let effort = choose_effort_for_slot(
             heads,
@@ -826,6 +1107,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
         );
         let basis = match input.policy {
             RoutingPolicy::PreferLocal { .. } => RoutingBasis::PreferLocal,
+            RoutingPolicy::LocalFirst { .. } => RoutingBasis::LocalFirst,
             RoutingPolicy::Utility { .. } => {
                 if eligible_warm_local
                     && best_cloud.is_some_and(|(_, best_u, _)| best_u > value_usd * local_p)
@@ -900,6 +1182,76 @@ mod tests {
         assert_eq!(map_arc_effort_to_warp34("low", None), "low");
         assert_eq!(map_arc_effort_to_warp34("medium", None), "medium");
         assert_eq!(map_arc_effort_to_warp34("none", None), "none");
+    }
+
+    #[test]
+    fn local_first_policy_parses_with_its_own_default_bar() {
+        assert_eq!(
+            RoutingPolicy::from_args("local-first", 0.40, None).unwrap(),
+            RoutingPolicy::LocalFirst { min_p_pass: 0.40 }
+        );
+        assert_eq!(
+            RoutingPolicy::from_args("local_first", 0.5, None).unwrap(),
+            RoutingPolicy::LocalFirst { min_p_pass: 0.5 }
+        );
+        assert!((DEFAULT_LOCAL_FIRST_MIN_P_PASS - 0.40).abs() < 1e-12);
+        assert!((LOCAL_FIRST_HYSTERESIS - 0.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn local_first_lane_is_sticky_local_and_leaky_cloud() {
+        let bar = 0.40; // return bar; clear-fail spill floor = 0.25
+        let cloud = HeldTarget::Cloud("wire".to_string());
+        let local = HeldTarget::Local;
+        // Fresh turn defaults local unless a clear failure below the spill floor.
+        assert_eq!(
+            local_first_lane(0.50, bar, TurnEvent::TaskStart, None, false).0,
+            LocalFirstLane::Local
+        );
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::TaskStart, None, false).0,
+            LocalFirstLane::Local
+        );
+        assert_eq!(
+            local_first_lane(0.20, bar, TurnEvent::TaskStart, None, false).0,
+            LocalFirstLane::SpillCloud
+        );
+        // Sticky local: a mid-session dip above the floor keeps local; only a clear failure spills.
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::ToolResult, Some(&local), false).0,
+            LocalFirstLane::Local
+        );
+        assert_eq!(
+            local_first_lane(0.20, bar, TurnEvent::ToolResult, Some(&local), false).0,
+            LocalFirstLane::SpillCloud
+        );
+        // Leaky cloud: return to local once P(pass) recovers to the return bar; else hold cloud.
+        assert_eq!(
+            local_first_lane(0.45, bar, TurnEvent::ToolResult, Some(&cloud), false).0,
+            LocalFirstLane::Local
+        );
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::ToolResult, Some(&cloud), false).0,
+            LocalFirstLane::HoldCloud
+        );
+        // Hysteresis band [0.25, 0.40): local holds (warm KV), cloud holds — no ping-pong.
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::ToolResult, Some(&local), true).1,
+            RoutingBasis::WarmKvStayLocal
+        );
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::ToolResult, Some(&cloud), false).1,
+            RoutingBasis::SessionHeld
+        );
+        // A new user message escapes a cloud hold and re-decides from the local-first default.
+        assert_eq!(
+            local_first_lane(0.30, bar, TurnEvent::UserMessage, Some(&cloud), false).0,
+            LocalFirstLane::Local
+        );
+        assert_eq!(
+            local_first_lane(0.50, bar, TurnEvent::ToolResult, Some(&cloud), false).1,
+            RoutingBasis::LocalFirst
+        );
     }
 
     fn synthetic_catalog() -> super::super::heads::ArcRuntimeCatalog {
