@@ -412,6 +412,122 @@ fn prepare_upstream_body(
                 .or_insert(Value::Bool(true));
         }
     }
+
+    deduplicate_tool_call_ids(obj);
+}
+
+/// Ensures every tool call ID in `messages` / `input` is unique across the conversation,
+/// rewriting any duplicate assistant tool-call ID and its matching subsequent tool-result
+/// reference in lockstep. This heals sessions whose earlier turns emitted colliding IDs
+/// (such as legacy `call_warp34_0` across multiple local turns) so strict cloud upstreams
+/// never reject with `duplicate tool call ID`.
+fn deduplicate_tool_call_ids(obj: &mut serde_json::Map<String, Value>) {
+    use std::collections::{HashMap, HashSet};
+
+    let fresh_id = |orig: &str, seen: &mut HashSet<String>, counter: &mut usize| -> String {
+        loop {
+            *counter += 1;
+            let candidate = format!("{orig}_d{}", *counter);
+            if seen.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    };
+
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut active_remap: HashMap<String, String> = HashMap::new();
+        let mut counter = 0usize;
+
+        for msg in messages.iter_mut() {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if role == "assistant" {
+                if let Some(tcs) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for tc in tcs.iter_mut() {
+                        if let Some(id_val) = tc.get_mut("id")
+                            && let Some(orig) = id_val.as_str().map(str::to_string)
+                            && !orig.is_empty()
+                        {
+                            if !seen.insert(orig.clone()) {
+                                let new_id = fresh_id(&orig, &mut seen, &mut counter);
+                                active_remap.insert(orig, new_id.clone());
+                                *id_val = Value::String(new_id);
+                            } else {
+                                active_remap.remove(&orig);
+                            }
+                        }
+                    }
+                }
+            } else if role == "tool"
+                && let Some(id_val) = msg.get_mut("tool_call_id")
+                && let Some(orig) = id_val.as_str()
+                && let Some(mapped) = active_remap.get(orig)
+            {
+                *id_val = Value::String(mapped.clone());
+            }
+
+            // Anthropic-style `content` blocks (`tool_use` / `tool_result`).
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks.iter_mut() {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "tool_use" {
+                        if let Some(id_val) = block.get_mut("id")
+                            && let Some(orig) = id_val.as_str().map(str::to_string)
+                            && !orig.is_empty()
+                        {
+                            if !seen.insert(orig.clone()) {
+                                let new_id = fresh_id(&orig, &mut seen, &mut counter);
+                                active_remap.insert(orig, new_id.clone());
+                                *id_val = Value::String(new_id);
+                            } else {
+                                active_remap.remove(&orig);
+                            }
+                        }
+                    } else if btype == "tool_result"
+                        && let Some(id_val) = block.get_mut("tool_use_id")
+                        && let Some(orig) = id_val.as_str()
+                        && let Some(mapped) = active_remap.get(orig)
+                    {
+                        *id_val = Value::String(mapped.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(input) = obj.get_mut("input").and_then(Value::as_array_mut) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut active_remap: HashMap<String, String> = HashMap::new();
+        let mut counter = 0usize;
+
+        for item in input.iter_mut() {
+            let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if itype == "function_call" {
+                if let Some(id_val) = item.get_mut("call_id")
+                    && let Some(orig) = id_val.as_str().map(str::to_string)
+                    && !orig.is_empty()
+                {
+                    if !seen.insert(orig.clone()) {
+                        let new_id = fresh_id(&orig, &mut seen, &mut counter);
+                        active_remap.insert(orig, new_id.clone());
+                        *id_val = Value::String(new_id);
+                    } else {
+                        active_remap.remove(&orig);
+                    }
+                }
+            } else if itype == "function_call_output"
+                && let Some(id_val) = item.get_mut("call_id")
+                && let Some(orig) = id_val.as_str()
+                && let Some(mapped) = active_remap.get(orig)
+            {
+                *id_val = Value::String(mapped.clone());
+            }
+        }
+    }
 }
 
 pub struct UpstreamProxy {
@@ -1025,5 +1141,43 @@ mod tests {
             UpstreamProxy::opencode_session_header(&zen_ep, Some("sess-42"), "m"),
             None
         );
+    }
+
+    #[test]
+    fn prepare_upstream_body_deduplicates_colliding_tool_call_ids() {
+        let mut body = serde_json::json!({
+            "model": "router",
+            "messages": [
+                {"role": "user", "content": "step 1"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_warp34_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_warp34_0", "content": "ok 1"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_warp34_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                    {"id": "call_warp34_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_warp34_0", "content": "ok 2a"},
+                {"role": "tool", "tool_call_id": "call_warp34_1", "content": "ok 2b"}
+            ]
+        });
+        prepare_upstream_body(
+            &mut body,
+            "muse-spark-1.3-contributor",
+            WireDialect::OpenAiChatCompat,
+            ApiProtocol::OpenAiChat,
+            Some("medium"),
+            None,
+        );
+        let msgs = body["messages"].as_array().unwrap();
+        let first_id = msgs[1]["tool_calls"][0]["id"].as_str().unwrap();
+        let second_id = msgs[3]["tool_calls"][0]["id"].as_str().unwrap();
+        let second_b_id = msgs[3]["tool_calls"][1]["id"].as_str().unwrap();
+        assert_eq!(first_id, "call_warp34_0");
+        assert_eq!(msgs[2]["tool_call_id"], "call_warp34_0");
+        assert_ne!(second_id, first_id);
+        assert_eq!(msgs[4]["tool_call_id"], second_id);
+        assert_eq!(second_b_id, "call_warp34_1");
+        assert_eq!(msgs[5]["tool_call_id"], "call_warp34_1");
     }
 }

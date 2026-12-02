@@ -1367,7 +1367,8 @@ fn prepare(
         parser: Qwen3Parser::with_tools(
             thinking,
             &crate::request_constraints::parser_tools(&request)?,
-        )?,
+        )?
+        .with_random_tool_id_prefix(),
         prompt,
         images,
         params,

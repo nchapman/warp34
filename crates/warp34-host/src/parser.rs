@@ -1016,6 +1016,7 @@ pub struct Qwen3Parser {
     content_accum: String,
     tool_calls: Vec<ParsedToolCall>,
     next_tool_idx: usize,
+    tool_id_prefix: String,
     tools: Option<Vec<serde_json::Value>>,
     value_grammars: ToolGrammars,
     tool_stream: ToolStreamState,
@@ -1038,10 +1039,27 @@ impl Qwen3Parser {
             content_accum: String::new(),
             tool_calls: Vec::new(),
             next_tool_idx: 0,
+            tool_id_prefix: "call_warp34_".to_string(),
             tools: None,
             value_grammars: ToolGrammars::new(),
             tool_stream: ToolStreamState::default(),
         }
+    }
+
+    /// Assigns a freshly generated per-turn prefix (`call_<16 hex>_`) so tool-call IDs produced
+    /// across separate assistant turns in a multi-turn conversation never collide.
+    pub fn with_random_tool_id_prefix(mut self) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let full = crate::responses_api::generate_unguessable_prefixed_id("call_", seq);
+        let short = &full[..full.len().min(21)];
+        self.tool_id_prefix = format!("{short}_");
+        self
+    }
+
+    #[inline]
+    fn format_tool_call_id(&self, call_idx: usize) -> String {
+        format!("{}{call_idx}", self.tool_id_prefix)
     }
 
     /// Parse native Qwen XML using canonical OpenAI function tool schemas.
@@ -1638,7 +1656,7 @@ impl Qwen3Parser {
             self.tool_stream.header_emitted = true;
             Self::push_tool_header_delta(
                 self.next_tool_idx,
-                format!("call_warp34_{}", self.next_tool_idx),
+                self.format_tool_call_id(self.next_tool_idx),
                 name,
                 out,
             );
@@ -2206,7 +2224,7 @@ impl Qwen3Parser {
                         NativeToolStep::InProgress => break,
                         NativeToolStep::Completed(drain_end) => {
                             let tc = ParsedToolCall {
-                                id: format!("call_warp34_{}", self.next_tool_idx),
+                                id: self.format_tool_call_id(self.next_tool_idx),
                                 call_type: "function".to_string(),
                                 function: ParsedFunctionCall {
                                     name: self.tool_stream.func_name.take().unwrap_or_default(),
@@ -2250,13 +2268,14 @@ impl Qwen3Parser {
                         Some(gt) => end_pos + gt + 1,
                         None => end_pos + Self::TOOL_END.len(),
                     };
-                    if let Some(tc) = Self::parse_tool_body_with_tools(
+                    if let Some(mut tc) = Self::parse_tool_body_with_tools(
                         &body,
                         self.next_tool_idx,
                         self.tools.as_deref(),
                         &self.value_grammars,
                         self.finishing,
                     ) {
+                        tc.id = self.format_tool_call_id(self.next_tool_idx);
                         if !self.tool_stream.header_emitted {
                             Self::push_tool_header_delta(
                                 self.next_tool_idx,
@@ -3210,6 +3229,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn random_tool_id_prefix_generates_unique_ids_across_turns() {
+        let tools = [serde_json::json!({"function":{"name":"echo","parameters":{
+            "type":"object","properties":{"v":{"type":"string"}}
+        }}})];
+        let text = "<tool_call>\n<function=echo>\n<parameter=v>\nhi\n</parameter>\n</function>\n</tool_call>";
+        let mut p1 = Qwen3Parser::with_tools(false, &tools)
+            .unwrap()
+            .with_random_tool_id_prefix();
+        let mut p2 = Qwen3Parser::with_tools(false, &tools)
+            .unwrap()
+            .with_random_tool_id_prefix();
+        let d1 = p1.push_str(text);
+        let (_, t1) = p1.finish();
+        let d2 = p2.push_str(text);
+        let (_, t2) = p2.finish();
+        assert_eq!(t1.tool_calls.len(), 1);
+        assert_eq!(t2.tool_calls.len(), 1);
+        assert_eq!(
+            d1.tool_call_deltas[0].id.as_deref(),
+            Some(t1.tool_calls[0].id.as_str())
+        );
+        assert_eq!(
+            d2.tool_call_deltas[0].id.as_deref(),
+            Some(t2.tool_calls[0].id.as_str())
+        );
+        assert_ne!(t1.tool_calls[0].id, t2.tool_calls[0].id);
+        assert!(t1.tool_calls[0].id.starts_with("call_"));
+        assert!(t1.tool_calls[0].id.ends_with("_0"));
     }
 
     #[test]
