@@ -285,62 +285,25 @@ impl ToolIdNormalizer {
     }
 }
 
-/// Collects every tool-call ID in `body` (all three ingress dialects) so the sanitizer can
-/// reserve valid IDs before remapping invalid ones (prevents remap collisions).
-fn collect_tool_ids(body: &Value, protocol: ApiProtocol, out: &mut Vec<String>) {
-    match protocol {
-        ApiProtocol::OpenAiChat => {
-            if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-                for msg in msgs {
-                    if let Some(role) = msg.get("role").and_then(Value::as_str) {
-                        if role == "assistant"
-                            && let Some(calls) = msg.get("tool_calls").and_then(Value::as_array)
-                        {
-                            for call in calls {
-                                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                                    out.push(id.to_string());
-                                }
-                            }
-                        }
-                        if role == "tool"
-                            && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
-                        {
+/// Collects every tool-call ID in a Chat body so the sanitizer can reserve valid IDs
+/// before remapping invalid ones (prevents remap collisions).
+fn collect_tool_ids(body: &Value, out: &mut Vec<String>) {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if let Some(role) = msg.get("role").and_then(Value::as_str) {
+                if role == "assistant"
+                    && let Some(calls) = msg.get("tool_calls").and_then(Value::as_array)
+                {
+                    for call in calls {
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
                             out.push(id.to_string());
                         }
                     }
                 }
-            }
-        }
-        ApiProtocol::AnthropicMessages => {
-            if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-                for msg in msgs {
-                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                        for block in blocks {
-                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
-                            if btype == "tool_use"
-                                && let Some(id) = block.get("id").and_then(Value::as_str)
-                            {
-                                out.push(id.to_string());
-                            }
-                            if btype == "tool_result"
-                                && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
-                            {
-                                out.push(id.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ApiProtocol::OpenAiResponses => {
-            if let Some(items) = body.get("input").and_then(Value::as_array) {
-                for item in items {
-                    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
-                    if (itype == "function_call" || itype == "function_call_output")
-                        && let Some(id) = item.get("call_id").and_then(Value::as_str)
-                    {
-                        out.push(id.to_string());
-                    }
+                if role == "tool"
+                    && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
+                {
+                    out.push(id.to_string());
                 }
             }
         }
@@ -391,213 +354,94 @@ fn is_encrypted_reasoning_entry(entry: &Value) -> bool {
 ///
 /// Readable history (`content`, `reasoning_content`, `tool_calls`, `tool` results) is
 /// preserved verbatim; only undecryptable cryptographic replay state is dropped.
-fn sanitize_cross_model_history(
-    body: &mut Value,
-    protocol: ApiProtocol,
-    capabilities: Option<&ModelCapabilities>,
-) {
+fn sanitize_cross_model_history(body: &mut Value, capabilities: Option<&ModelCapabilities>) {
     let supports_image = capabilities.is_none_or(|c| c.supports_image);
     let mut ids = ToolIdNormalizer::new();
     // Pre-pass: reserve every transcript ID so remaps avoid valid IDs anywhere in order.
     let mut pre = Vec::new();
-    collect_tool_ids(body, protocol, &mut pre);
+    collect_tool_ids(body, &mut pre);
     for id in &pre {
         if is_valid_tool_id(id) {
             ids.reserve(id);
         }
     }
-    match protocol {
-        ApiProtocol::OpenAiChat => {
-            let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-                return;
-            };
-            for msg in msgs.iter_mut() {
-                let Some(m_obj) = msg.as_object_mut() else {
-                    continue;
-                };
-                let is_assistant = m_obj
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| r == "assistant");
-                if is_assistant {
-                    // Drop encrypted `reasoning_details` entries, keep readable ones.
-                    if let Some(details) = m_obj
-                        .get_mut("reasoning_details")
-                        .and_then(Value::as_array_mut)
-                    {
-                        details.retain(|e| !is_encrypted_reasoning_entry(e));
-                        if details.is_empty() {
-                            m_obj.remove("reasoning_details");
-                        }
-                    }
-                    // Drop foreign thinking-signature scalars; readable `reasoning_content` stays.
-                    for sig_key in [
-                        "signature",
-                        "thinking_signature",
-                        "thinkingSignature",
-                        "thoughtSignature",
-                        "thought_signature",
-                        "encrypted_content",
-                    ] {
-                        m_obj.remove(sig_key);
-                    }
-                    if let Some(calls) = m_obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                        for call in calls.iter_mut() {
-                            if let Some(id) = call
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                                && !is_valid_tool_id(&id)
-                            {
-                                let mapped = ids.normalize(&id);
-                                if let Some(call_obj) = call.as_object_mut() {
-                                    call_obj.insert("id".to_string(), Value::String(mapped));
-                                }
-                            }
-                        }
-                    }
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in msgs.iter_mut() {
+        let Some(m_obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let is_assistant = m_obj
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r == "assistant");
+        if is_assistant {
+            // Drop encrypted `reasoning_details` entries, keep readable ones.
+            if let Some(details) = m_obj
+                .get_mut("reasoning_details")
+                .and_then(Value::as_array_mut)
+            {
+                details.retain(|e| !is_encrypted_reasoning_entry(e));
+                if details.is_empty() {
+                    m_obj.remove("reasoning_details");
                 }
-                let is_tool = m_obj
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| r == "tool");
-                if is_tool
-                    && let Some(id) = m_obj
-                        .get("tool_call_id")
+            }
+            // Drop foreign thinking-signature scalars; readable `reasoning_content` stays.
+            for sig_key in [
+                "signature",
+                "thinking_signature",
+                "thinkingSignature",
+                "thoughtSignature",
+                "thought_signature",
+                "encrypted_content",
+            ] {
+                m_obj.remove(sig_key);
+            }
+            if let Some(calls) = m_obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls.iter_mut() {
+                    if let Some(id) = call
+                        .get("id")
                         .and_then(Value::as_str)
                         .map(ToString::to_string)
-                    && !is_valid_tool_id(&id)
-                {
-                    let mapped = ids.normalize(&id);
-                    m_obj.insert("tool_call_id".to_string(), Value::String(mapped));
-                }
-                if !supports_image
-                    && let Some(content) = m_obj.get_mut("content")
-                    && let Some(parts) = content.as_array_mut()
-                {
-                    for part in parts.iter_mut() {
-                        let is_image = part
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| t == "image_url" || t == "image");
-                        if is_image {
-                            *part = serde_json::json!({
-                                "type": "text",
-                                "text": "[image omitted: target model does not support vision]"
-                            });
+                        && !is_valid_tool_id(&id)
+                    {
+                        let mapped = ids.normalize(&id);
+                        if let Some(call_obj) = call.as_object_mut() {
+                            call_obj.insert("id".to_string(), Value::String(mapped));
                         }
                     }
                 }
             }
         }
-        ApiProtocol::AnthropicMessages => {
-            let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-                return;
-            };
-            for msg in msgs.iter_mut() {
-                let Some(m_obj) = msg.as_object_mut() else {
-                    continue;
-                };
-                let Some(blocks) = m_obj.get_mut("content").and_then(Value::as_array_mut) else {
-                    continue;
-                };
-                // Thinking / redacted-thinking blocks are bound to the minting model's
-                // signature. The router multiplexes models behind one model ID, so replaying
-                // them risks a foreign-signature 400; drop them and keep readable history.
-                blocks.retain(|b| {
-                    !b.get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t == "thinking" || t == "redacted_thinking")
-                });
-                // An empty `content[]` is malformed upstream input; keep a readable marker
-                // so a thinking-only assistant turn still forwards instead of 400ing.
-                if blocks.is_empty() {
-                    blocks.push(serde_json::json!({
-                        "type": "text",
-                        "text": "[thinking omitted: cross-model continuation]"
-                    }));
-                }
-                for block in blocks.iter_mut() {
-                    let Some(b_obj) = block.as_object_mut() else {
-                        continue;
-                    };
-                    let btype = b_obj
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if btype == "tool_use"
-                        && let Some(id) = b_obj
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                        && !is_valid_tool_id(&id)
-                    {
-                        let mapped = ids.normalize(&id);
-                        b_obj.insert("id".to_string(), Value::String(mapped));
-                    }
-                    if btype == "tool_result"
-                        && let Some(id) = b_obj
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                        && !is_valid_tool_id(&id)
-                    {
-                        let mapped = ids.normalize(&id);
-                        b_obj.insert("tool_use_id".to_string(), Value::String(mapped));
-                    }
-                    if !supports_image && btype == "image" {
-                        *block = serde_json::json!({
-                            "type": "text",
-                            "text": "[image omitted: target model does not support vision]"
-                        });
-                    }
-                }
-            }
+        let is_tool = m_obj
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r == "tool");
+        if is_tool
+            && let Some(id) = m_obj
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            && !is_valid_tool_id(&id)
+        {
+            let mapped = ids.normalize(&id);
+            m_obj.insert("tool_call_id".to_string(), Value::String(mapped));
         }
-        ApiProtocol::OpenAiResponses => {
-            // `previous_response_id` chains server-side state bound to the minting model;
-            // the router may spill this turn elsewhere, so send stateless history instead.
-            if let Some(obj) = body.as_object_mut() {
-                obj.remove("previous_response_id");
-            }
-            let Some(items) = body
-                .get_mut("input")
-                .and_then(|v| if v.is_array() { v.as_array_mut() } else { None })
-            else {
-                return;
-            };
-            // `reasoning` items are replay-only (often carrying `encrypted_content` bound to
-            // the minting model); readable `message` / `function_call[_output]` items remain.
-            items.retain(|item| {
-                !item
+        if !supports_image
+            && let Some(content) = m_obj.get_mut("content")
+            && let Some(parts) = content.as_array_mut()
+        {
+            for part in parts.iter_mut() {
+                let is_image = part
                     .get("type")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| t == "reasoning")
-            });
-            // An empty `input[]` is malformed upstream input; keep a readable marker.
-            if items.is_empty() {
-                items.push(serde_json::json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": "[reasoning history omitted: cross-model continuation]"
-                }));
-            }
-            for item in items.iter_mut() {
-                let Some(i_obj) = item.as_object_mut() else {
-                    continue;
-                };
-                i_obj.remove("encrypted_content");
-                let itype = i_obj.get("type").and_then(Value::as_str).unwrap_or("");
-                if (itype == "function_call" || itype == "function_call_output")
-                    && let Some(id) = i_obj
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                    && !is_valid_tool_id(&id)
-                {
-                    let mapped = ids.normalize(&id);
-                    i_obj.insert("call_id".to_string(), Value::String(mapped));
+                    .is_some_and(|t| t == "image_url" || t == "image");
+                if is_image {
+                    *part = serde_json::json!({
+                        "type": "text",
+                        "text": "[image omitted: target model does not support vision]"
+                    });
                 }
             }
         }
@@ -611,11 +455,10 @@ fn prepare_upstream_body(
     body: &mut Value,
     wire_model: &str,
     dialect: WireDialect,
-    protocol: ApiProtocol,
     selected_effort: Option<&str>,
     capabilities: Option<&ModelCapabilities>,
 ) {
-    sanitize_cross_model_history(body, protocol, capabilities);
+    sanitize_cross_model_history(body, capabilities);
     let Some(obj) = body.as_object_mut() else {
         return;
     };
@@ -638,36 +481,11 @@ fn prepare_upstream_body(
     if dialect == WireDialect::OpenAiNative {
         obj.remove("top_k");
     }
-    // `warp34` treats omitted `store` on `/v1/responses` as `false` (stateless), whereas native
-    // OpenAI defaults omitted `store` to `true`. Make statelessness explicit upstream.
-    if protocol == ApiProtocol::OpenAiResponses
-        && matches!(dialect, WireDialect::OpenAiNative | WireDialect::OpenRouter)
-        && !obj.contains_key("store")
-    {
-        obj.insert("store".to_string(), Value::Bool(false));
-    }
 
-    // Forward ARC's Stage-2 reasoning effort when the caller omitted explicit reasoning controls
-    // and the target cloud model supports reasoning. Note that OpenAI Responses callers often pass
-    // `"reasoning": {"summary": "auto"}` without an `"effort"`, so inspect concrete control keys
-    // rather than treating any `"reasoning"` object as an explicit effort override.
-    let is_forced_anthropic_tool = protocol == ApiProtocol::AnthropicMessages
-        && obj
-            .get("tool_choice")
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|t| matches!(t, "any" | "tool"));
-    let is_adaptive_anthropic = protocol == ApiProtocol::AnthropicMessages
-        && !is_forced_anthropic_tool
-        && obj
-            .get("thinking")
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            == Some("adaptive")
-        && obj
-            .get("output_config")
-            .and_then(|v| v.get("effort"))
-            .is_none_or(Value::is_null);
+    // Forward ARC's Stage-2 reasoning effort when the caller omitted explicit reasoning
+    // controls and the target cloud model supports reasoning. OpenRouter-style callers may
+    // pass `"reasoning": {"summary": "auto"}` without an `"effort"`, so inspect concrete
+    // control keys rather than treating any `"reasoning"` object as an explicit override.
     let caller_set_reasoning = obj.get("reasoning_effort").is_some_and(|v| !v.is_null())
         || obj
             .get("reasoning")
@@ -680,17 +498,11 @@ fn prepare_upstream_body(
         || obj
             .get("reasoning")
             .and_then(|r| r.get("max_tokens"))
-            .is_some_and(|v| !v.is_null())
-        || obj
-            .get("output_config")
-            .and_then(|o| o.get("effort"))
-            .is_some_and(|v| !v.is_null())
-        || (obj.get("thinking").is_some_and(|v| !v.is_null()) && !is_adaptive_anthropic);
+            .is_some_and(|v| !v.is_null());
     // Native OpenAI `/v1/chat/completions` rejects OpenRouter's nested `"reasoning"` object;
     // translate `"reasoning": {"effort": ...}` to `"reasoning_effort"` after checking
     // `caller_set_reasoning`, so `{"enabled": false}` isn't overwritten by Stage 2.
     if dialect == WireDialect::OpenAiNative
-        && protocol == ApiProtocol::OpenAiChat
         && obj.get("reasoning").is_some_and(Value::is_object)
         && let Some(reasoning_val) = obj.remove("reasoning")
         && obj.get("reasoning_effort").is_none_or(Value::is_null)
@@ -714,8 +526,8 @@ fn prepare_upstream_body(
         let toggle_off = effort == "none"
             && capabilities
                 .is_some_and(|c| c.supports_toggle && !c.effort_values.iter().any(|v| v == "none"));
-        let merge_reasoning_field =
-            |obj: &mut serde_json::Map<String, Value>, key: &str, val: Value| {
+        match dialect {
+            WireDialect::OpenRouter => {
                 let entry = obj
                     .entry("reasoning".to_string())
                     .or_insert_with(|| serde_json::json!({}));
@@ -723,28 +535,19 @@ fn prepare_upstream_body(
                     *entry = serde_json::json!({});
                 }
                 if let Some(r_obj) = entry.as_object_mut() {
-                    r_obj.insert(key.to_string(), val);
-                }
-            };
-        match (dialect, protocol) {
-            (WireDialect::OpenRouter, ApiProtocol::OpenAiChat | ApiProtocol::OpenAiResponses) => {
-                if toggle_off {
-                    merge_reasoning_field(obj, "enabled", Value::Bool(false));
-                } else {
-                    merge_reasoning_field(obj, "effort", Value::String(effort));
+                    if toggle_off {
+                        r_obj.insert("enabled".to_string(), Value::Bool(false));
+                    } else {
+                        r_obj.insert("effort".to_string(), Value::String(effort));
+                    }
                 }
             }
-            (WireDialect::OpenAiNative, ApiProtocol::OpenAiResponses) => {
-                if !toggle_off {
-                    merge_reasoning_field(obj, "effort", Value::String(effort));
-                }
-            }
-            (WireDialect::OpenAiNative, ApiProtocol::OpenAiChat) => {
+            WireDialect::OpenAiNative => {
                 if !toggle_off {
                     obj.insert("reasoning_effort".to_string(), Value::String(effort));
                 }
             }
-            (WireDialect::OpenAiChatCompat, ApiProtocol::OpenAiChat) => {
+            WireDialect::OpenAiChatCompat => {
                 // Only inject `reasoning_effort` on OpenAiChatCompat providers when the target
                 // model explicitly declares `effort` values in `models.dev` (avoiding 400s on
                 // toggle-only models or custom OpenAI-compatible gateways).
@@ -753,46 +556,12 @@ fn prepare_upstream_body(
                     obj.insert("reasoning_effort".to_string(), Value::String(effort));
                 }
             }
-            (WireDialect::AnthropicNative, ApiProtocol::AnthropicMessages)
-                if is_adaptive_anthropic =>
-            {
-                if effort == "none" {
-                    obj.insert(
-                        "thinking".to_string(),
-                        serde_json::json!({ "type": "disabled" }),
-                    );
-                } else {
-                    let supports_xhigh =
-                        capabilities.is_some_and(|c| c.effort_values.iter().any(|v| v == "xhigh"));
-                    let anthropic_eff = match effort.as_str() {
-                        "low" | "medium" | "high" | "max" => effort,
-                        "xhigh" if supports_xhigh => effort,
-                        "xhigh" => "max".to_string(),
-                        _ => "low".to_string(),
-                    };
-                    let out_cfg = obj
-                        .entry("output_config".to_string())
-                        .or_insert_with(|| serde_json::json!({}));
-                    if !out_cfg.is_object() {
-                        *out_cfg = serde_json::json!({});
-                    }
-                    if let Some(o_obj) = out_cfg.as_object_mut() {
-                        o_obj.insert("effort".to_string(), Value::String(anthropic_eff));
-                    }
-                }
-            }
-            (WireDialect::AnthropicNative, _) => {
-                // Anthropic Messages without `thinking: {"type": "adaptive"}` uses explicit
-                // `thinking: {type, budget_tokens}` or omits thinking per Anthropic's spec.
-            }
-            _ => {}
+            // Anthropic-native endpoints are rejected at config resolution; nothing to steer.
+            WireDialect::AnthropicNative => {}
         }
     }
 
-    if protocol == ApiProtocol::OpenAiChat
-        && dialect != WireDialect::AnthropicNative
-        && obj.get("stream").and_then(Value::as_bool) == Some(true)
-    {
+    if obj.get("stream").and_then(Value::as_bool) == Some(true) {
         let opts = obj
             .entry("stream_options".to_string())
             .or_insert_with(|| serde_json::json!({}));
@@ -820,7 +589,7 @@ impl UpstreamProxy {
 
     /// Selects the endpoint serving `protocol`: the per-model native endpoint when it matches,
     /// otherwise the provider-level compat-bridge fallback (e.g. `opencode-go` Anthropic-npm
-    /// models served through `/openai/v1/chat/completions` for Chat/Responses ingress).
+    /// models served through `/openai/v1/chat/completions` for Chat ingress).
     pub fn endpoint_for_protocol<'a>(
         primary: &'a ProviderEndpoint,
         fallback: Option<&'a ProviderEndpoint>,
@@ -848,18 +617,38 @@ impl UpstreamProxy {
         )
     }
 
-    /// Returns true if `protocol` can be forwarded natively to `endpoint` without schema mismatch.
+    /// Returns true if `protocol` can be forwarded natively to `endpoint`.
+    ///
+    /// Lockdown: ARC cloud spillover speaks OpenAI Chat Completions only. Responses
+    /// and Anthropic ingress are served locally; a cloud-bound decision for them is
+    /// rejected with a 503 at the HTTP layer, never translated.
     pub fn supports_protocol(endpoint: &ProviderEndpoint, protocol: ApiProtocol) -> bool {
-        match endpoint.dialect {
-            WireDialect::AnthropicNative => protocol == ApiProtocol::AnthropicMessages,
-            WireDialect::OpenRouter | WireDialect::OpenAiNative => {
-                matches!(
-                    protocol,
-                    ApiProtocol::OpenAiChat | ApiProtocol::OpenAiResponses
-                )
-            }
-            WireDialect::OpenAiChatCompat => protocol == ApiProtocol::OpenAiChat,
-        }
+        protocol == ApiProtocol::OpenAiChat && endpoint.dialect != WireDialect::AnthropicNative
+    }
+
+    /// Ingress-shaped 503 for a cloud-bound decision on a non-Chat API: spillover is
+    /// OpenAI Chat Completions only, so fail fast instead of translating or silently
+    /// queueing the request locally.
+    pub fn unsupported_spillover(protocol: ApiProtocol) -> Response {
+        let message = "ARC cloud spillover supports OpenAI Chat Completions only; this request \
+             would route to cloud but its ingress API cannot spill. Retry when local capacity \
+             frees up, or run without --router-cloud-models for local-only serving.";
+        let payload = match protocol {
+            ApiProtocol::AnthropicMessages => serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "message": message }
+            }),
+            _ => serde_json::json!({
+                "error": { "message": message, "type": "server_error" }
+            }),
+        };
+        let mut resp = Response::new(Body::from(payload.to_string()));
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        resp
     }
 
     /// Returns the `x-opencode-session` header value required by `opencode-go` endpoints,
@@ -889,14 +678,16 @@ impl UpstreamProxy {
         Some(format!("warp34-{}-{seq}", std::process::id()))
     }
 
-    /// Forward a request to `endpoint`, rewriting `"model"` to `wire_model` and streaming the
-    /// response body + `x-warp34-route*` headers directly back to the client. Records actual cloud
-    /// usage & USD spend in `metrics` when reported by the upstream.
+    /// Forward a Chat Completions request to `endpoint`, rewriting `"model"` to `wire_model` and
+    /// streaming the response body + `x-warp34-route*` headers directly back to the client.
+    /// Records actual cloud usage & USD spend in `metrics` when reported by the upstream.
+    ///
+    /// Lockdown: only OpenAI Chat Completions egress is supported; the HTTP layer guarantees
+    /// `protocol == OpenAiChat` and a Chat-capable endpoint before calling this.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward(
         &self,
         endpoint: &ProviderEndpoint,
-        protocol: ApiProtocol,
         mut body: Value,
         wire_model: &str,
         model_display_name: &str,
@@ -904,57 +695,31 @@ impl UpstreamProxy {
         capabilities: Option<&ModelCapabilities>,
         metrics: Arc<RouterMetrics>,
         decision: &RoutingDecision,
-        anthropic_beta: Option<&str>,
         session_key: Option<&str>,
     ) -> (Response, bool) {
         let base = endpoint.base_url.trim_end_matches('/');
-        let url = match (endpoint.dialect, protocol) {
-            (WireDialect::AnthropicNative, ApiProtocol::AnthropicMessages) => {
-                if base.ends_with("/v1") {
-                    format!("{base}/messages")
-                } else {
-                    format!("{base}/v1/messages")
-                }
-            }
-            (WireDialect::OpenRouter | WireDialect::OpenAiNative, ApiProtocol::OpenAiResponses) => {
-                format!("{base}/responses")
-            }
-            _ => {
-                if base.ends_with("/chat/completions") {
-                    base.to_string()
-                } else {
-                    format!("{base}/chat/completions")
-                }
-            }
+        let url = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
         };
 
         prepare_upstream_body(
             &mut body,
             wire_model,
             endpoint.dialect,
-            protocol,
             Some(decision.reasoning_effort.as_str()),
             capabilities,
         );
 
         let mut req = self.client.post(&url).json(&body);
-        if endpoint.dialect == WireDialect::AnthropicNative {
-            req = req.header("anthropic-version", "2023-06-01");
-            if let Some(beta) = anthropic_beta.filter(|s| !s.is_empty()) {
-                req = req.header("anthropic-beta", beta);
-            }
-            if let Some(key) = &endpoint.api_key {
-                req = req.header("x-api-key", key);
-            }
-        } else {
-            if let Some(key) = &endpoint.api_key {
-                req = req.bearer_auth(key);
-            }
-            if endpoint.dialect == WireDialect::OpenRouter {
-                req = req
-                    .header("HTTP-Referer", "https://github.com/warp34/warp34")
-                    .header("X-Title", "warp34");
-            }
+        if let Some(key) = &endpoint.api_key {
+            req = req.bearer_auth(key);
+        }
+        if endpoint.dialect == WireDialect::OpenRouter {
+            req = req
+                .header("HTTP-Referer", "https://github.com/warp34/warp34")
+                .header("X-Title", "warp34");
         }
         if let Some(oc_session) = Self::opencode_session_header(endpoint, session_key, wire_model) {
             req = req.header("x-opencode-session", oc_session);
@@ -968,15 +733,9 @@ impl UpstreamProxy {
                     endpoint.provider_id,
                     e.without_url()
                 );
-                let payload = match protocol {
-                    ApiProtocol::AnthropicMessages => serde_json::json!({
-                        "type": "error",
-                        "error": { "type": "api_error", "message": err_msg }
-                    }),
-                    _ => serde_json::json!({
-                        "error": { "message": err_msg, "type": "upstream_error" }
-                    }),
-                };
+                let payload = serde_json::json!({
+                    "error": { "message": err_msg, "type": "upstream_error" }
+                });
                 let mut resp = Response::new(Body::from(payload.to_string()));
                 *resp.status_mut() = StatusCode::BAD_GATEWAY;
                 resp.headers_mut().insert(
@@ -1061,7 +820,9 @@ impl UpstreamProxy {
             return (resp, true);
         }
 
-        let is_anthropic = endpoint.dialect == WireDialect::AnthropicNative;
+        // Lockdown: only OpenAI-compatible Chat endpoints remain after config validation;
+        // the usage parser still tolerates Anthropic-style usage fields from compat gateways.
+        let is_anthropic = false;
         let mut tracker = if status.is_success() {
             Some(UsageStreamTracker::new(
                 metrics,
@@ -1192,7 +953,6 @@ mod tests {
             &mut chat_stream,
             "anthropic/claude-sonnet-4.6",
             WireDialect::OpenRouter,
-            ApiProtocol::OpenAiChat,
             Some("high"),
             None,
         );
@@ -1215,30 +975,10 @@ mod tests {
             &mut explicit_effort,
             "gpt-5.4",
             WireDialect::OpenAiNative,
-            ApiProtocol::OpenAiChat,
             Some("high"),
             None,
         );
         assert_eq!(explicit_effort["reasoning_effort"], "low");
-
-        // Anthropic Messages must NOT receive `stream_options` or `reasoning_effort`.
-        let mut anthropic_stream = serde_json::json!({
-            "model": "auto",
-            "stream": true,
-            "thinking_budget": 1024,
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        prepare_upstream_body(
-            &mut anthropic_stream,
-            "claude-sonnet-4-6",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("medium"),
-            None,
-        );
-        assert!(anthropic_stream.get("thinking_budget").is_none());
-        assert!(anthropic_stream.get("stream_options").is_none());
-        assert!(anthropic_stream.get("reasoning_effort").is_none());
 
         // Toggle-capable models without `"none"` in `effort_values` emit `enabled: false` on
         // OpenRouter and omit `reasoning_effort` on OpenAiChatCompat instead of forcing `"low"`.
@@ -1258,7 +998,6 @@ mod tests {
             &mut or_toggle_off,
             "deepseek/deepseek-v4-pro",
             WireDialect::OpenRouter,
-            ApiProtocol::OpenAiChat,
             Some("none"),
             Some(&toggle_caps),
         );
@@ -1273,7 +1012,6 @@ mod tests {
             &mut compat_toggle_off,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
-            ApiProtocol::OpenAiChat,
             Some("none"),
             Some(&toggle_caps),
         );
@@ -1287,51 +1025,14 @@ mod tests {
             &mut compat_high,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
-            ApiProtocol::OpenAiChat,
             Some("high"),
             Some(&toggle_caps),
         );
         assert_eq!(compat_high["reasoning_effort"], "high");
-
-        // OpenAI Responses `"reasoning": {"summary": "auto"}` without `"effort"` must preserve
-        // `"summary"` while merging ARC's Stage-2 `"effort"`.
-        let mut resp_summary = serde_json::json!({
-            "model": "router",
-            "input": "solve",
-            "reasoning": {"summary": "auto"}
-        });
-        prepare_upstream_body(
-            &mut resp_summary,
-            "gpt-5.4",
-            WireDialect::OpenAiNative,
-            ApiProtocol::OpenAiResponses,
-            Some("medium"),
-            None,
-        );
-        assert_eq!(resp_summary["reasoning"]["summary"], "auto");
-        assert_eq!(resp_summary["reasoning"]["effort"], "medium");
-
-        // Anthropic adaptive thinking without `output_config.effort` receives Stage-2 effort.
-        let mut anthropic_adaptive = serde_json::json!({
-            "model": "router",
-            "max_tokens": 8192,
-            "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "solve"}]
-        });
-        prepare_upstream_body(
-            &mut anthropic_adaptive,
-            "claude-opus-5-5",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("xhigh"),
-            Some(&ModelCapabilities::default()),
-        );
-        assert_eq!(anthropic_adaptive["thinking"]["type"], "adaptive");
-        assert_eq!(anthropic_adaptive["output_config"]["effort"], "high");
     }
 
     #[test]
-    fn prepares_upstream_body_dialect_protocol_guards() {
+    fn prepares_upstream_body_dialect_guards() {
         // OpenAiNative Chat strips top_k and translates OpenRouter-style `reasoning.effort`.
         let mut openai_chat = serde_json::json!({
             "model": "auto",
@@ -1343,7 +1044,6 @@ mod tests {
             &mut openai_chat,
             "gpt-5.4",
             WireDialect::OpenAiNative,
-            ApiProtocol::OpenAiChat,
             Some("high"),
             None,
         );
@@ -1351,62 +1051,22 @@ mod tests {
         assert!(openai_chat.get("reasoning").is_none());
         assert_eq!(openai_chat["reasoning_effort"], "medium");
 
-        // OpenAiResponses injects `"store": false` when omitted.
-        let mut resp_body = serde_json::json!({
-            "model": "auto",
-            "input": "hello"
+        // OpenRouter Chat preserves a caller `"reasoning": {"summary": ...}` object while
+        // merging ARC's Stage-2 `"effort"`.
+        let mut or_summary = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "user", "content": "solve"}],
+            "reasoning": {"summary": "auto"}
         });
         prepare_upstream_body(
-            &mut resp_body,
-            "gpt-5.4",
-            WireDialect::OpenAiNative,
-            ApiProtocol::OpenAiResponses,
+            &mut or_summary,
+            "anthropic/claude-sonnet-4.6",
+            WireDialect::OpenRouter,
             Some("medium"),
             None,
         );
-        assert_eq!(resp_body["store"], false);
-
-        // AnthropicNative preserves `top_k`, respects forced `tool_choice`, and preserves `xhigh`.
-        let mut anth_forced = serde_json::json!({
-            "model": "auto",
-            "top_k": 20,
-            "thinking": {"type": "adaptive"},
-            "tool_choice": {"type": "any"},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let anth_caps = ModelCapabilities {
-            supports_reasoning: true,
-            effort_values: vec!["low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .map(ToString::to_string)
-                .collect(),
-            ..ModelCapabilities::default()
-        };
-        prepare_upstream_body(
-            &mut anth_forced,
-            "claude-sonnet-5-5",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("xhigh"),
-            Some(&anth_caps),
-        );
-        assert_eq!(anth_forced["top_k"], 20);
-        assert!(anth_forced.get("output_config").is_none());
-
-        let mut anth_xhigh = serde_json::json!({
-            "model": "auto",
-            "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        prepare_upstream_body(
-            &mut anth_xhigh,
-            "claude-opus-5-5",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("xhigh"),
-            Some(&anth_caps),
-        );
-        assert_eq!(anth_xhigh["output_config"]["effort"], "xhigh");
+        assert_eq!(or_summary["reasoning"]["summary"], "auto");
+        assert_eq!(or_summary["reasoning"]["effort"], "medium");
     }
 
     #[test]
@@ -1431,7 +1091,6 @@ mod tests {
             &mut spark_to_gemini,
             "gemini-4-argon",
             WireDialect::OpenAiChatCompat,
-            ApiProtocol::OpenAiChat,
             Some("medium"),
             None,
         );
@@ -1453,7 +1112,6 @@ mod tests {
             &mut plain,
             "gemini-4-argon",
             WireDialect::OpenAiChatCompat,
-            ApiProtocol::OpenAiChat,
             Some("medium"),
             None,
         );
@@ -1479,9 +1137,8 @@ mod tests {
         });
         prepare_upstream_body(
             &mut body,
-            "claude-sonnet-4-6",
-            WireDialect::AnthropicNative,
-            ApiProtocol::OpenAiChat,
+            "deepseek-v4-pro",
+            WireDialect::OpenAiChatCompat,
             Some("medium"),
             None,
         );
@@ -1489,27 +1146,6 @@ mod tests {
         assert!(is_valid_tool_id(first));
         assert_ne!(first, "bad_r1");
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "bad_r1");
-    }
-
-    #[test]
-    fn sanitizer_keeps_thinking_only_turns_routable() {
-        let mut anth = serde_json::json!({
-            "model": "router",
-            "messages": [{"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "hmm", "signature": "sig123"}
-            ]}]
-        });
-        prepare_upstream_body(
-            &mut anth,
-            "claude-haiku-5-5",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("medium"),
-            None,
-        );
-        let blocks = anth["messages"][0]["content"].as_array().expect("blocks");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["type"], "text");
     }
 
     #[test]
@@ -1526,9 +1162,8 @@ mod tests {
         });
         prepare_upstream_body(
             &mut body,
-            "claude-sonnet-4-6",
-            WireDialect::AnthropicNative,
-            ApiProtocol::OpenAiChat,
+            "deepseek-v4-pro",
+            WireDialect::OpenAiChatCompat,
             Some("medium"),
             None,
         );
@@ -1558,7 +1193,6 @@ mod tests {
             &mut body,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
-            ApiProtocol::OpenAiChat,
             Some("medium"),
             Some(&text_only),
         );
@@ -1569,97 +1203,60 @@ mod tests {
     }
 
     #[test]
-    fn sanitizer_strips_anthropic_thinking_and_reasoning_items() {
-        // Anthropic ingress: thinking signatures must not replay across models.
-        let mut anth = serde_json::json!({
-            "model": "router",
-            "messages": [{"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "hmm", "signature": "sig123"},
-                {"type": "redacted_thinking", "data": "XYZ"},
-                {"type": "text", "text": "hello"}
-            ]}]
-        });
-        prepare_upstream_body(
-            &mut anth,
-            "claude-haiku-5-5",
-            WireDialect::AnthropicNative,
-            ApiProtocol::AnthropicMessages,
-            Some("medium"),
-            None,
-        );
-        let blocks = anth["messages"][0]["content"].as_array().expect("blocks");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["type"], "text");
-
-        // Responses ingress: reasoning replay items + previous_response_id go stateless.
-        let mut resp = serde_json::json!({
-            "model": "router",
-            "previous_response_id": "resp_123",
-            "input": [
-                {"type": "message", "role": "user", "content": "hi"},
-                {"type": "reasoning", "id": "rs_abc", "encrypted_content": "ZZZ"}
-            ]
-        });
-        prepare_upstream_body(
-            &mut resp,
-            "gpt-5.4",
-            WireDialect::OpenAiNative,
-            ApiProtocol::OpenAiResponses,
-            Some("medium"),
-            None,
-        );
-        assert!(resp.get("previous_response_id").is_none());
-        let input = resp["input"].as_array().expect("input");
-        assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], "message");
-    }
-
-    #[test]
-    fn endpoint_selection_prefers_native_then_compat_bridge() {
-        let native = ProviderEndpoint {
+    fn endpoint_selection_chat_only_lockdown() {
+        let chat = ProviderEndpoint {
             provider_id: "opencode-go".into(),
-            base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
-            dialect: WireDialect::AnthropicNative,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            dialect: WireDialect::OpenAiChatCompat,
             api_key: Some("k".into()),
             env_hint: "OPENCODE_API_KEY".into(),
         };
-        let bridge = ProviderEndpoint {
-            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
-            dialect: WireDialect::OpenAiChatCompat,
-            ..native.clone()
-        };
-        // Messages ingress uses the native Anthropic endpoint.
+        // Chat ingress routes natively; non-Chat ingress never spills.
         assert_eq!(
-            UpstreamProxy::endpoint_for_protocol(
-                &native,
-                Some(&bridge),
-                ApiProtocol::AnthropicMessages
-            )
-            .base_url,
-            native.base_url
-        );
-        // Chat ingress falls back to the compat bridge.
-        assert_eq!(
-            UpstreamProxy::endpoint_for_protocol(&native, Some(&bridge), ApiProtocol::OpenAiChat)
-                .base_url,
-            bridge.base_url
+            UpstreamProxy::endpoint_for_protocol(&chat, None, ApiProtocol::OpenAiChat).base_url,
+            chat.base_url
         );
         assert!(UpstreamProxy::is_routable(
-            &native,
-            Some(&bridge),
+            &chat,
+            None,
             ApiProtocol::OpenAiChat
         ));
-        assert!(UpstreamProxy::is_routable(
+        for proto in [ApiProtocol::AnthropicMessages, ApiProtocol::OpenAiResponses] {
+            assert!(!UpstreamProxy::supports_protocol(&chat, proto));
+            assert!(!UpstreamProxy::is_routable(&chat, None, proto));
+        }
+        // Anthropic-native endpoints never serve Chat directly; a Chat-capable fallback
+        // bridges them (config resolution rejects native-only entries at startup).
+        let native = ProviderEndpoint {
+            base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
+            dialect: WireDialect::AnthropicNative,
+            ..chat.clone()
+        };
+        assert!(!UpstreamProxy::supports_protocol(
             &native,
-            Some(&bridge),
-            ApiProtocol::AnthropicMessages
+            ApiProtocol::OpenAiChat
         ));
-        // Without a fallback, chat to an Anthropic-only endpoint is unroutable (local fallback).
         assert!(!UpstreamProxy::is_routable(
             &native,
             None,
             ApiProtocol::OpenAiChat
         ));
+        assert_eq!(
+            UpstreamProxy::endpoint_for_protocol(&native, Some(&chat), ApiProtocol::OpenAiChat)
+                .base_url,
+            chat.base_url
+        );
+    }
+
+    #[test]
+    fn unsupported_spillover_returns_ingress_shaped_503() {
+        let chat = UpstreamProxy::unsupported_spillover(ApiProtocol::OpenAiChat);
+        assert_eq!(chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let anth = UpstreamProxy::unsupported_spillover(ApiProtocol::AnthropicMessages);
+        assert_eq!(anth.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let resp = UpstreamProxy::unsupported_spillover(ApiProtocol::OpenAiResponses);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

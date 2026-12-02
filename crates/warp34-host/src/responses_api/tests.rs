@@ -661,6 +661,31 @@ fn responses_sse_fail_and_incomplete_lifecycle() {
 }
 
 #[test]
+fn content_filter_renders_incomplete_not_completed() {
+    let store = ResponseStore::default();
+    let req = json!({"input": "safety test"});
+    let (_, meta) = translate_responses_to_chat(&req, "qwen", &store, None, 1).unwrap();
+    let turn = ParsedAssistantTurn {
+        reasoning_content: None,
+        content: Some("partial".into()),
+        tool_calls: Vec::new(),
+    };
+
+    // Non-streaming envelope: safety signal stays distinguishable from clean completion.
+    let (resp, _) = build_response_object(&meta, &turn, "content_filter", 10, 0, 5, 0);
+    assert_eq!(resp["status"], "incomplete");
+    assert_eq!(resp["incomplete_details"]["reason"], "content_filter");
+
+    // Streaming terminal event mirrors the envelope.
+    let mut sse = ResponsesSseFormatter::new(meta);
+    let _ = sse.start();
+    let (events, final_resp, _) = sse.finish(&turn, "content_filter", 10, 0, 5, 0);
+    assert_eq!(events.last().unwrap().0, "response.incomplete");
+    assert_eq!(final_resp["status"], "incomplete");
+    assert_eq!(final_resp["incomplete_details"]["reason"], "content_filter");
+}
+
+#[test]
 fn parallel_tool_calls_survives_responses_translation() {
     for parallel in [false, true] {
         let request = json!({"input":"ping", "parallel_tool_calls":parallel,

@@ -1430,7 +1430,6 @@ impl OpenAiServerState {
         protocol: crate::arc_router::input::ApiProtocol,
         bypass_header: bool,
         explicit_session_key: Option<String>,
-        anthropic_beta: Option<&str>,
         force_local: bool,
         prior_chat_messages: Option<Vec<Value>>,
         body: &mut Value,
@@ -1580,6 +1579,33 @@ impl OpenAiServerState {
             }
         };
 
+        // Lockdown: cloud spillover is OpenAI Chat Completions only. A cloud-bound
+        // decision on any other ingress API fail-fasts with a 503 instead of being
+        // translated or silently queued locally.
+        if let crate::arc_router::policy::RouteTarget::Cloud(_) = &decision.target
+            && protocol != crate::arc_router::input::ApiProtocol::OpenAiChat
+        {
+            let resp = crate::arc_router::proxy::UpstreamProxy::unsupported_spillover(protocol);
+            super::request_log::arc_route(
+                api_str,
+                &log_model,
+                &decision,
+                turn_event_str,
+                log_turn_count,
+                log_blocks,
+                log_prompt_chars,
+                log_has_tools,
+                log_has_images,
+                warm_local_kv,
+                session_key,
+                Some(503),
+                true,
+            );
+            // Nothing was sent upstream: this is a local lockdown rejection, not a
+            // provider failure, so it must not inflate `cloud_upstream_errors`.
+            return Ok((Some(ArcRouteOutcome::Proxied(resp)), affinity));
+        }
+
         if let crate::arc_router::policy::RouteTarget::Cloud(cloud) = &decision.target
             && let Some(proxy) = router.proxy()
             && crate::arc_router::proxy::UpstreamProxy::is_routable(
@@ -1597,7 +1623,6 @@ impl OpenAiServerState {
             let (resp, is_err) = proxy
                 .forward(
                     endpoint,
-                    protocol,
                     taken_body,
                     &cloud.wire,
                     &cloud.name,
@@ -1605,7 +1630,6 @@ impl OpenAiServerState {
                     Some(&cloud.capabilities),
                     router.metrics_arc(),
                     &decision,
-                    anthropic_beta,
                     session_key,
                 )
                 .await;
@@ -1805,7 +1829,6 @@ async fn generate(
                 crate::arc_router::input::ApiProtocol::OpenAiChat,
                 bypass_router,
                 header_session,
-                None,
                 false,
                 None,
                 &mut json,
@@ -2569,7 +2592,6 @@ async fn responses_create(
                 crate::arc_router::input::ApiProtocol::OpenAiResponses,
                 bypass_router,
                 explicit_session,
-                None,
                 prev_resp_id.is_some() || store_enabled,
                 prev_resp_history,
                 &mut body,
@@ -2934,11 +2956,6 @@ async fn anthropic_messages(
         .get("x-warp34-bypass-router")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let anthropic_beta = request
-        .headers()
-        .get("anthropic-beta")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
     let header_session = request
         .headers()
         .get("x-session-id")
@@ -2951,7 +2968,6 @@ async fn anthropic_messages(
             crate::arc_router::input::ApiProtocol::AnthropicMessages,
             bypass_router,
             header_session,
-            anthropic_beta.as_deref(),
             false,
             None,
             &mut body,

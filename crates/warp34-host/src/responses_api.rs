@@ -1385,6 +1385,17 @@ impl ItemIds {
     }
 }
 
+/// Maps a finish reason to the Responses terminal status + details. Safety
+/// signals (`content_filter`) must stay distinguishable from clean completion:
+/// they render as `incomplete` with the provider's reason, never `completed`.
+fn terminal_status(finish_reason: &str) -> (&'static str, Value) {
+    match finish_reason {
+        "length" => ("incomplete", json!({"reason": "max_output_tokens"})),
+        "content_filter" => ("incomplete", json!({"reason": "content_filter"})),
+        _ => ("completed", Value::Null),
+    }
+}
+
 fn build_response_envelope(
     meta: &ResponsesPreparedMeta,
     status: &str,
@@ -1501,17 +1512,7 @@ pub fn build_response_object(
         ));
     }
 
-    let is_incomplete = finish_reason == "length";
-    let status = if is_incomplete {
-        "incomplete"
-    } else {
-        "completed"
-    };
-    let incomplete_details = if is_incomplete {
-        json!({"reason": "max_output_tokens"})
-    } else {
-        Value::Null
-    };
+    let (status, incomplete_details) = terminal_status(finish_reason);
     let usage = build_usage_json(input_tokens, cached_tokens, output_tokens, reasoning_tokens);
     let response = build_response_envelope(
         meta,
@@ -2118,17 +2119,7 @@ impl ResponsesSseFormatter {
             self.close_active(&mut out);
         }
 
-        let is_incomplete = finish_reason == "length";
-        let status = if is_incomplete {
-            "incomplete"
-        } else {
-            "completed"
-        };
-        let incomplete_details = if is_incomplete {
-            json!({"reason": "max_output_tokens"})
-        } else {
-            Value::Null
-        };
+        let (status, incomplete_details) = terminal_status(finish_reason);
         let usage = build_usage_json(input_tokens, cached_tokens, output_tokens, reasoning_tokens);
         let response = build_response_envelope(
             &self.meta,

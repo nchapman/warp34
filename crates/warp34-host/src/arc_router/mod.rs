@@ -321,22 +321,28 @@ impl ArcRouter {
             Some(UpstreamProxy::new()?)
         };
         let empty_candidates: Arc<[CloudCandidate]> = Arc::from(Vec::new());
+        // Lockdown: cloud spillover speaks OpenAI Chat Completions only. Every ingress
+        // protocol decides against the same Chat-routable candidates so cloud pressure
+        // is visible for non-Chat requests too — the HTTP layer then fail-fasts those
+        // with a 503 instead of silently queueing them locally.
         let cloud_candidates_by_proto = if proxy.is_some() {
+            let filtered: Vec<CloudCandidate> = cloud_candidates
+                .iter()
+                .filter(|c| {
+                    UpstreamProxy::is_routable(
+                        &c.endpoint,
+                        c.fallback_endpoint.as_ref(),
+                        ApiProtocol::OpenAiChat,
+                    )
+                })
+                .cloned()
+                .collect();
+            let chat_candidates: Arc<[CloudCandidate]> = Arc::from(filtered);
             [
-                ApiProtocol::OpenAiChat,
-                ApiProtocol::OpenAiResponses,
-                ApiProtocol::AnthropicMessages,
+                Arc::clone(&chat_candidates),
+                Arc::clone(&chat_candidates),
+                chat_candidates,
             ]
-            .map(|proto| {
-                let filtered: Vec<CloudCandidate> = cloud_candidates
-                    .iter()
-                    .filter(|c| {
-                        UpstreamProxy::is_routable(&c.endpoint, c.fallback_endpoint.as_ref(), proto)
-                    })
-                    .cloned()
-                    .collect();
-                Arc::from(filtered)
-            })
         } else {
             [
                 Arc::clone(&empty_candidates),

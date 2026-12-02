@@ -385,8 +385,8 @@ impl ModelsDevRegistry {
     ///   for the same `/openai/v1` base URL: same `/chat/completions` path, plus `/responses`).
     /// - `@ai-sdk/anthropic` models resolve to `AnthropicNative` at their native `.../anthropic`
     ///   base URL, keeping the provider-level OpenAI-compat bridge as fallback so
-    ///   Chat/Responses ingress still routes (multi-dialect gateways serve those models through
-    ///   `/openai/v1/chat/completions` too).
+    ///   Chat ingress still routes (multi-dialect gateways serve those models through
+    ///   `/openai/v1/chat/completions` too; spillover is Chat-only).
     /// - Anything else (including native Google GenAI `.../google/v1beta`, which has no warp34
     ///   egress translator yet) keeps the provider-level endpoint unchanged.
     fn apply_model_provider_override(

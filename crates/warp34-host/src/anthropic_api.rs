@@ -926,7 +926,11 @@ pub fn resolve_stop_reason(
     finish_reason: &str,
     matched_stop: Option<&str>,
 ) -> (&'static str, Value) {
-    if !turn.tool_calls.is_empty() {
+    // Safety signals outrank everything: a refusal must never render as a clean
+    // stop or invite execution of a partial tool call (LiteLLM maps refusal->refusal).
+    if finish_reason == "content_filter" {
+        ("refusal", Value::Null)
+    } else if !turn.tool_calls.is_empty() {
         ("tool_use", Value::Null)
     } else if let Some(seq) = matched_stop {
         ("stop_sequence", json!(seq))
@@ -1360,7 +1364,7 @@ impl AnthropicSseFormatter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::Qwen3Parser;
+    use crate::parser::{ParsedFunctionCall, Qwen3Parser};
     use crate::request_constraints::RequestConstraint;
 
     #[test]
@@ -1792,6 +1796,27 @@ mod tests {
         assert_eq!(
             resolve_stop_reason(&empty_turn, "stop", Some("###")),
             ("stop_sequence", json!("###"))
+        );
+        // Safety signal maps to refusal and outranks a partial tool call.
+        assert_eq!(
+            resolve_stop_reason(&empty_turn, "content_filter", None),
+            ("refusal", Value::Null)
+        );
+        let tool_turn = ParsedAssistantTurn {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![ParsedToolCall {
+                id: "t1".into(),
+                call_type: "function".into(),
+                function: ParsedFunctionCall {
+                    name: "f".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        };
+        assert_eq!(
+            resolve_stop_reason(&tool_turn, "content_filter", None),
+            ("refusal", Value::Null)
         );
     }
 

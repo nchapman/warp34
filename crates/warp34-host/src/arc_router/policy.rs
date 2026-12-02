@@ -3,7 +3,9 @@
 use super::{
     heads::{ArcHeads, ArcRuntimeCatalog, LEGS, PiiSignalPrediction, StageOnePrediction},
     input::TurnEvent,
-    registry::{ModelCapabilities, ModelsDevRegistry, ProviderEndpoint, infer_tier_from_prices},
+    registry::{
+        ModelCapabilities, ModelsDevRegistry, ProviderEndpoint, WireDialect, infer_tier_from_prices,
+    },
 };
 use std::collections::HashSet;
 
@@ -261,6 +263,21 @@ where
     let mut out = Vec::with_capacity(specs.len());
     for raw in &specs {
         let resolved = registry.resolve_spec(raw, &env_lookup)?;
+        // Hard rule: ARC cloud spillover speaks OpenAI Chat Completions only. Fail fast
+        // at startup on endpoints with no Chat-capable path instead of silently degrading
+        // at request time. A native primary with a Chat bridge fallback stays routable:
+        // `endpoint_for_protocol` selects the bridge for Chat egress.
+        if resolved.endpoint.dialect == WireDialect::AnthropicNative
+            && !resolved
+                .fallback_endpoint
+                .as_ref()
+                .is_some_and(|f| f.dialect != WireDialect::AnthropicNative)
+        {
+            return Err(format!(
+                "cloud model `{raw}` resolves to an Anthropic-native endpoint ({}); ARC cloud spillover supports OpenAI Chat Completions APIs only — configure an OpenAI-compatible endpoint for this model",
+                resolved.endpoint.base_url
+            ));
+        }
         let is_custom_url = resolved.endpoint.provider_id.starts_with("http://")
             || resolved.endpoint.provider_id.starts_with("https://");
         if resolved.endpoint.api_key.is_none() && !is_custom_url {
@@ -1091,5 +1108,80 @@ mod tests {
         assert!(!is_local_only_cloud_filter(&[
             "deepseek/deepseek-v4-pro".to_string()
         ]));
+    }
+
+    #[test]
+    fn cloud_candidates_reject_anthropic_native_endpoints() {
+        use super::super::{input::ApiProtocol, proxy::UpstreamProxy};
+
+        let json = r#"{
+            "anthropic": {
+                "id": "anthropic",
+                "api": "https://api.anthropic.com",
+                "npm": "@ai-sdk/anthropic",
+                "env": ["ANTHROPIC_API_KEY"],
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "id": "claude-sonnet-4-6",
+                        "tool_call": true,
+                        "cost": {"input": 3.0, "output": 15.0},
+                        "limit": {"context": 200000}
+                    }
+                }
+            }
+        }"#;
+        let registry = ModelsDevRegistry::from_json_bytes(json.as_bytes()).expect("registry");
+        let catalog = synthetic_catalog();
+        let err = resolve_cloud_candidates_from_registry(
+            &registry,
+            &catalog,
+            &["anthropic/claude-sonnet-4-6".to_string()],
+            |_| Some("sk-test".to_string()),
+        )
+        .expect_err("anthropic-native endpoint must be rejected at startup");
+        assert!(err.contains("OpenAI Chat Completions"), "err={err}");
+        assert!(err.contains("anthropic/claude-sonnet-4-6"), "err={err}");
+
+        // A native primary WITH a Chat bridge fallback stays accepted: Chat egress uses
+        // the bridge (opencode-go/qwen3.8-max shape from the registry override tests).
+        let bridged = r#"{
+            "opencode-go": {
+                "id": "opencode-go",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "env": ["OPENCODE_API_KEY"],
+                "models": {
+                    "qwen3.8-max": {
+                        "id": "qwen3.8-max",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/anthropic", "api": "https://opencode.ai/inference/go/anthropic/v1"}
+                    }
+                }
+            }
+        }"#;
+        let registry = ModelsDevRegistry::from_json_bytes(bridged.as_bytes()).expect("registry");
+        let candidates = resolve_cloud_candidates_from_registry(
+            &registry,
+            &catalog,
+            &["opencode-go/qwen3.8-max".to_string()],
+            |_| Some("oc-key".to_string()),
+        )
+        .expect("native primary with Chat bridge fallback must stay routable");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].endpoint.dialect, WireDialect::AnthropicNative);
+        let bridge = candidates[0]
+            .fallback_endpoint
+            .as_ref()
+            .expect("Chat bridge fallback");
+        assert_eq!(bridge.dialect, WireDialect::OpenAiChatCompat);
+        assert_eq!(
+            UpstreamProxy::endpoint_for_protocol(
+                &candidates[0].endpoint,
+                Some(bridge),
+                ApiProtocol::OpenAiChat
+            )
+            .base_url,
+            bridge.base_url
+        );
     }
 }
