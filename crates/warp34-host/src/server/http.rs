@@ -1471,7 +1471,9 @@ impl OpenAiServerState {
 
         // Serialize `body` once on the blocking pool (moving `body` in and back out with zero
         // `serde_json::Value::clone()`) and derive any fallback `pfx:` session key from the
-        // already-serialized blocks.
+        // already-serialized blocks. Clone the router model name first: the `body` borrow must
+        // end before `std::mem::take(body)`.
+        let log_model = req_model.to_string();
         let t0 = std::time::Instant::now();
         let taken_body = std::mem::take(body);
         let need_derived_session = explicit_session_key.is_none();
@@ -1496,6 +1498,25 @@ impl OpenAiServerState {
             )
         })?;
         *body = restored_body;
+
+        // Content-free shape metadata for the `arc.route` structured log line (extracted
+        // before `canonical` moves into the router). `prompt_chars` is a length only, so no
+        // request content ever reaches the logs.
+        let api_str = match protocol {
+            crate::arc_router::input::ApiProtocol::OpenAiChat => "chat",
+            crate::arc_router::input::ApiProtocol::OpenAiResponses => "responses",
+            crate::arc_router::input::ApiProtocol::AnthropicMessages => "messages",
+        };
+        let turn_event_str = match canonical.event {
+            crate::arc_router::input::TurnEvent::TaskStart => "task_start",
+            crate::arc_router::input::TurnEvent::UserMessage => "user_message",
+            crate::arc_router::input::TurnEvent::ToolResult => "tool_result",
+        };
+        let log_turn_count = canonical.turn_count;
+        let log_blocks = canonical.blocks.len();
+        let log_prompt_chars: usize = canonical.blocks.iter().map(|b| b.content.len()).sum();
+        let log_has_tools = canonical.has_tools;
+        let log_has_images = canonical.has_images;
 
         let (warm_local_kv, affinity) = if let Some(k) = explicit_session_key {
             let warm = self.dp_router.has_warm_local_kv(&k);
@@ -1579,6 +1600,22 @@ impl OpenAiServerState {
                     session_key,
                 )
                 .await;
+            let upstream_status = resp.status().as_u16();
+            super::request_log::arc_route(
+                api_str,
+                &log_model,
+                &decision,
+                turn_event_str,
+                log_turn_count,
+                log_blocks,
+                log_prompt_chars,
+                log_has_tools,
+                log_has_images,
+                warm_local_kv,
+                session_key,
+                Some(upstream_status),
+                is_err,
+            );
             if is_err {
                 router.metrics().record_cloud_error();
             } else if let Some(key) = session_key {
@@ -1592,6 +1629,21 @@ impl OpenAiServerState {
 
         // Local target: commit hold, rewrite virtual `"router"` / `"auto"` model aliases to the
         // served local model, and apply Stage-2 reasoning effort when the caller didn't specify one.
+        super::request_log::arc_route(
+            api_str,
+            &log_model,
+            &decision,
+            turn_event_str,
+            log_turn_count,
+            log_blocks,
+            log_prompt_chars,
+            log_has_tools,
+            log_has_images,
+            warm_local_kv,
+            session_key,
+            None,
+            false,
+        );
         if let Some(key) = session_key {
             router.commit_session_hold(key, &decision);
         }

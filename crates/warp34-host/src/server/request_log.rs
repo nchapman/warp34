@@ -23,6 +23,103 @@ pub(super) fn http_error(endpoint: &str, status: u16) {
     );
 }
 
+/// One content-free JSON line per ARC-1.0 routing decision (local and cloud spillover alike).
+///
+/// Local inference already emits `inference.turn_end`, but cloud-proxied turns otherwise leave
+/// no trace in the logs, and per-request `local_p_pass` / `basis` / `turn_event` scores only
+/// survive in aggregate counters. This mirrors the `x-warp34-route*` response headers so a
+/// single `docker logs` stream shows why each routed request went local or cloud.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn arc_route(
+    api: &'static str,
+    model: &str,
+    decision: &crate::arc_router::policy::RoutingDecision,
+    turn_event: &'static str,
+    turn_count: usize,
+    blocks: usize,
+    prompt_chars: usize,
+    has_tools: bool,
+    has_images: bool,
+    warm_local_kv: bool,
+    session_key: Option<&str>,
+    upstream_status: Option<u16>,
+    upstream_error: bool,
+) {
+    emit(&arc_route_record(
+        api,
+        model,
+        decision,
+        turn_event,
+        turn_count,
+        blocks,
+        prompt_chars,
+        has_tools,
+        has_images,
+        warm_local_kv,
+        session_key,
+        upstream_status,
+        upstream_error,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arc_route_record(
+    api: &'static str,
+    model: &str,
+    decision: &crate::arc_router::policy::RoutingDecision,
+    turn_event: &'static str,
+    turn_count: usize,
+    blocks: usize,
+    prompt_chars: usize,
+    has_tools: bool,
+    has_images: bool,
+    warm_local_kv: bool,
+    session_key: Option<&str>,
+    upstream_status: Option<u16>,
+    upstream_error: bool,
+) -> Value {
+    use crate::arc_router::policy::RouteTarget;
+    let (target, cloud_model) = match &decision.target {
+        RouteTarget::Local => ("local".to_string(), None),
+        RouteTarget::Cloud(cloud) => (format!("cloud:{}", cloud.wire), Some(cloud.name.clone())),
+    };
+    let level = if upstream_error || upstream_status.is_some_and(|s| s >= 500) {
+        "error"
+    } else if upstream_status.is_some_and(|s| s >= 400) {
+        "warn"
+    } else {
+        "info"
+    };
+    fn round4(x: f64) -> f64 {
+        (x * 10_000.0).round() / 10_000.0
+    }
+    json!({
+        "event": "arc.route",
+        "timestamp_unix_ms": timestamp_ms(),
+        "level": level,
+        "api": api,
+        "model": model,
+        "target": target,
+        "cloud_model": cloud_model,
+        "basis": decision.basis.as_header_str(),
+        "p_pass": round4(decision.p_pass),
+        "local_p_pass": round4(decision.local_p_pass),
+        "reasoning_effort": decision.reasoning_effort,
+        "turn_event": turn_event,
+        "turn_count": turn_count,
+        "blocks": blocks,
+        "prompt_chars": prompt_chars,
+        "has_tools": has_tools,
+        "has_images": has_images,
+        "warm_local_kv": warm_local_kv,
+        "session_key": session_key,
+        "pii_triggered": decision.pii_triggered,
+        "router_latency_ms": (decision.latency_ms * 100.0).round() / 100.0,
+        "upstream_status": upstream_status,
+        "upstream_error": upstream_error,
+    })
+}
+
 fn timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -447,6 +544,86 @@ mod tests {
         assert_eq!(row["output_tokens"], 3);
         assert_eq!(row["reasoning_tokens"], 2);
         assert_eq!(row["tool_calls"], 1);
+    }
+
+    #[test]
+    fn arc_route_record_mirrors_routing_headers() {
+        use crate::arc_router::policy::{RouteTarget, RoutingBasis, RoutingDecision};
+        let decision = RoutingDecision {
+            target: RouteTarget::Local,
+            p_pass: 0.5657123,
+            local_p_pass: 0.5657123,
+            reasoning_effort: "medium".into(),
+            basis: RoutingBasis::CloudSpillover,
+            pii_triggered: vec!["email".into()],
+            latency_ms: 5.14159,
+        };
+        let row = arc_route_record(
+            "chat",
+            "ornith-1.5-35b-a3b-router",
+            &decision,
+            "tool_result",
+            2,
+            5,
+            91234,
+            true,
+            false,
+            true,
+            Some("pfx:abc"),
+            None,
+            false,
+        );
+        assert_eq!(row["event"], "arc.route");
+        assert_eq!(row["level"], "info");
+        assert_eq!(row["api"], "chat");
+        assert_eq!(row["target"], "local");
+        assert!(row["cloud_model"].is_null());
+        assert_eq!(row["basis"], "cloud_spillover");
+        assert_eq!(row["p_pass"], 0.5657);
+        assert_eq!(row["local_p_pass"], 0.5657);
+        assert_eq!(row["turn_event"], "tool_result");
+        assert_eq!(row["turn_count"], 2);
+        assert_eq!(row["prompt_chars"], 91234);
+        assert_eq!(row["has_tools"], true);
+        assert_eq!(row["warm_local_kv"], true);
+        assert_eq!(row["session_key"], "pfx:abc");
+        assert_eq!(row["router_latency_ms"], 5.14);
+        assert!(row["upstream_status"].is_null());
+
+        // Upstream 400s surface as warnings, transport errors (or 5xx) as errors.
+        let warn = arc_route_record(
+            "chat",
+            "m",
+            &decision,
+            "tool_result",
+            1,
+            1,
+            10,
+            false,
+            false,
+            false,
+            None,
+            Some(400),
+            false,
+        );
+        assert_eq!(warn["level"], "warn");
+        assert_eq!(warn["upstream_status"], 400);
+        let err = arc_route_record(
+            "chat",
+            "m",
+            &decision,
+            "tool_result",
+            1,
+            1,
+            10,
+            false,
+            false,
+            false,
+            None,
+            Some(400),
+            true,
+        );
+        assert_eq!(err["level"], "error");
     }
 
     #[test]
