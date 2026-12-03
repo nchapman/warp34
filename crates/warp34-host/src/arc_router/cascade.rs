@@ -71,20 +71,47 @@ research-grade difficulty.\n\
 Be conservative: when genuinely uncertain between two tiers, pick the higher one. Answer with \
 the single tier label.";
 
-/// Build the in-process `/v1/decisions` intake request for a task description. Uses the adapter's
-/// `context` + `decisions` shape (a `choice` question over the three tiers).
-pub fn build_intake_request(task_text: &str) -> Value {
+/// Max chars of the prior assistant response carried into intake as context (tail-preserved) so a
+/// referential follow-up resolves without bloating the readout prompt.
+const PRIOR_CONTEXT_CHARS: usize = 2000;
+
+/// Build the in-process `/v1/decisions` intake request for the NEW user request, optionally with
+/// the prior assistant response as context. Uses the adapter's `context` + `decisions` shape (a
+/// `choice` question over the three tiers). The question assesses the new request, not the prior
+/// turn, so a complex prior answer does not anchor a trivial follow-up toward cloud.
+pub fn build_intake_request(task_text: &str, prior_assistant: Option<&str>) -> Value {
+    let context = match prior_assistant
+        .map(|s| tail_truncate(s, PRIOR_CONTEXT_CHARS))
+        .filter(|s| !s.is_empty())
+    {
+        Some(prior) => format!(
+            "[Prior assistant response — context only]\n{prior}\n\n[New user request]\n{task_text}"
+        ),
+        None => task_text.to_string(),
+    };
     json!({
-        "context": task_text,
+        "context": context,
         "decisions": [{
             "id": "tier",
             "type": "choice",
             "instructions": format!(
-                "{TIERS_PROMPT}\nWhich tier should START this task? Choose the cheapest tier that can handle it well."
+                "{TIERS_PROMPT}\nAssess the NEW user request; any prior assistant response is context only, not the task to route. Which tier can handle the new request well? Choose the cheapest capable tier."
             ),
             "options": ["LOCAL", "STANDARD", "FRONTIER"]
         }]
     })
+}
+
+/// Keep the last `max_chars` characters of `s` (char-boundary safe), prefixed with an ellipsis when
+/// truncated.
+fn tail_truncate(s: &str, max_chars: usize) -> String {
+    let s = s.trim();
+    let n = s.chars().count();
+    if n <= max_chars {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(n - max_chars).collect();
+    format!("…{tail}")
 }
 
 /// Parse the chosen tier from a `/v1/decisions` adapter response. Prefers the readout's `choice`
@@ -192,13 +219,16 @@ fn candidate_for_tier<'a>(
         .or_else(|| candidates.first())
 }
 
-/// Pure cascade decision. Order: sticky cloud hold -> intake tier -> observation escalation ->
-/// default local. No downgrade from a cloud hold (caller commits holds only after a turn
-/// succeeds).
+/// Pure cascade decision. Order: sticky cloud hold (tool-loop continuations only) -> intake tier
+/// (task boundaries) -> observation escalation -> default local. A cloud hold is never downgraded
+/// mid-task, but a new human turn re-runs intake and may route a trivial follow-up back to local.
 pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
-    // Sticky cloud hold: stay on the held cloud model for the rest of the turn. A held cloud
-    // that is gone/ineligible falls through to intake/observation rather than failing local.
-    if let Some(HeldTarget::Cloud(wire)) = input.held_target
+    // Sticky cloud hold: stay on the held cloud model for the rest of a task (agent tool-loop
+    // continuations). A new human turn (TaskStart/UserMessage) re-runs intake instead, so a trivial
+    // follow-up in a long-lived chat is not stranded on cloud. A held cloud that is gone/ineligible
+    // falls through to intake/observation rather than failing local.
+    if matches!(input.event, TurnEvent::ToolResult)
+        && let Some(HeldTarget::Cloud(wire)) = input.held_target
         && let Some(cand) = input.cloud_candidates.iter().find(|c| &c.wire == wire)
     {
         return cloud_decision(input, cand, RoutingBasis::SessionHeld);
@@ -338,6 +368,54 @@ mod tests {
             RouteTarget::Local => panic!("cloud hold must not downgrade mid-turn"),
         }
         assert_eq!(d.basis, RoutingBasis::SessionHeld);
+    }
+
+    #[test]
+    fn cloud_hold_yields_to_intake_on_new_human_turn() {
+        // A trivial follow-up in a long-lived chat must downgrade to local, not ride the cloud hold.
+        let cands = [cand(1, "std")];
+        let held = HeldTarget::Cloud("std".to_string());
+        let mut input = base_input(&cands);
+        input.event = TurnEvent::UserMessage;
+        input.held_target = Some(&held);
+        input.intake_tier = Some(Tier::Local);
+        let d = decide_cascade(&input);
+        assert!(matches!(d.target, RouteTarget::Local));
+        assert_eq!(d.basis, RoutingBasis::CascadeIntakeLocal);
+    }
+
+    #[test]
+    fn hard_human_turn_reassesses_to_cloud() {
+        let cands = [cand(1, "std")];
+        let held = HeldTarget::Cloud("std".to_string());
+        let mut input = base_input(&cands);
+        input.event = TurnEvent::UserMessage;
+        input.held_target = Some(&held);
+        input.intake_tier = Some(Tier::Standard);
+        let d = decide_cascade(&input);
+        match d.target {
+            RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
+            RouteTarget::Local => panic!("hard follow-up should stay cloud"),
+        }
+        assert_eq!(d.basis, RoutingBasis::CascadeIntakeCloud);
+    }
+
+    #[test]
+    fn intake_request_carries_truncated_prior_assistant_context() {
+        let req = build_intake_request("what is 2+2?", Some("Here is a complex refactor ..."));
+        let ctx = req["context"].as_str().unwrap();
+        assert!(ctx.contains("[New user request]\nwhat is 2+2?"));
+        assert!(ctx.contains("[Prior assistant response — context only]"));
+        assert!(ctx.contains("complex refactor"));
+        // No prior assistant -> context is just the new request.
+        let bare = build_intake_request("fix the bug", None);
+        assert_eq!(bare["context"].as_str().unwrap(), "fix the bug");
+        // Oversized prior response is tail-truncated to the bound.
+        let long = "x".repeat(PRIOR_CONTEXT_CHARS + 500);
+        let trunc = build_intake_request("next", Some(&long));
+        let ctx = trunc["context"].as_str().unwrap();
+        assert!(ctx.contains('…'));
+        assert!(ctx.len() < long.len());
     }
 
     #[test]

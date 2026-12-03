@@ -457,26 +457,39 @@ impl ArcRouter {
         // Observation signal (CPU, no GPU): lexical struggle over exposed assistant reasoning.
         let reasoning = extract_reasoning(&canonical.blocks);
         let struggle_score = self.struggle_model.score(&reasoning);
-        // Intake task text: the user's request (first user block).
+        // Intake assesses the NEW user request (latest user block), with the prior assistant
+        // response as context so referential follow-ups ("refactor that") resolve correctly.
         let task_text = canonical
             .blocks
             .iter()
-            .find(|b| b.role == "user")
+            .filter(|b| b.role == "user")
+            .last()
             .map(|b| b.content.clone())
             .unwrap_or_default();
+        let prior_assistant = canonical
+            .blocks
+            .iter()
+            .filter(|b| b.role == "assistant")
+            .last()
+            .map(|b| b.content.clone());
         let event = canonical.event;
-        // Intake: the loaded workhorse self-assesses the tier on the task-start turn. Fail open
-        // to observation/local if the assessor is unset or errors so serving never breaks.
-        let intake_tier = if matches!(event, TurnEvent::TaskStart) {
+        // Intake fires on each task boundary (opening request or a new human turn), not on agent
+        // tool-loop continuations. Fail open to observation/local if the assessor is unset or errors
+        // so serving never breaks.
+        let intake_tier = if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
-                Some(assessor) => match assessor(build_intake_request(&task_text)).await {
-                    Ok(resp) => parse_intake_tier(&resp),
-                    Err(e) => {
-                        eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
-                        None
+                Some(assessor) => {
+                    match assessor(build_intake_request(&task_text, prior_assistant.as_deref()))
+                        .await
+                    {
+                        Ok(resp) => parse_intake_tier(&resp),
+                        Err(e) => {
+                            eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
+                            None
+                        }
                     }
-                },
+                }
                 None => None,
             }
         } else {
