@@ -555,6 +555,7 @@ fn download(
         .collect();
     let metadata = files::metadata_files(&available)?;
     let has_tokenizer = available.contains("tokenizer.json")
+        || available.contains("tokenizer-compat/tokenizer.json")
         || (files::is_pipeline_files(&available)
             && (available.contains("processor/tokenizer.json")
                 || available.contains("tokenizer/tokenizer.json")));

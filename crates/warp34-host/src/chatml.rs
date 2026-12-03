@@ -3,6 +3,7 @@
 //! Mirrors the checkpoints' `chat_template.jinja` text branch. Images are expanded
 //! into model-specific patch tokens by the request parser before reaching here.
 
+use std::io;
 use std::sync::{Arc, OnceLock};
 
 use minijinja::value::Kwargs;
@@ -13,6 +14,40 @@ use serde_json::{Map, Value};
 /// both `chat_template.jinja` and `tokenizer_config.json["chat_template"]`.
 pub const DEFAULT_QWEN_CHAT_TEMPLATE: &str = include_str!("default_qwen_chat_template.jinja");
 
+/// Embedded fallback Qwen4 ChatML template (compact `hardt...answer`, `<|im_start|>tool`
+/// tool turns, effort line). Used for `qwen4`/`qwen4_moe` checkpoints that ship no
+/// usable Jinja template; the checkpoint's own template still takes precedence.
+pub const DEFAULT_QWEN4_CHAT_TEMPLATE: &str = include_str!("default_qwen4_chat_template.jinja");
+
+/// Upper bound on a chat template's source size. The largest real Qwen templates
+/// are a few KB; this rejects pathological repository-controlled input before
+/// any parsing or stripping pass runs.
+pub const MAX_TEMPLATE_SOURCE_BYTES: usize = 1 << 20;
+
+/// Reads a chat-template source file, returning `Ok(None)` when it is absent.
+/// The size bound is checked from the file's metadata *before* reading so a
+/// pathological repository-controlled template is rejected without being fully
+/// loaded into memory.
+fn read_template_source(path: &std::path::Path) -> io::Result<Option<String>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.len() > MAX_TEMPLATE_SOURCE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "chat template '{}' is {} bytes, over the {} byte limit",
+                path.display(),
+                meta.len(),
+                MAX_TEMPLATE_SOURCE_BYTES
+            ),
+        ));
+    }
+    Ok(Some(std::fs::read_to_string(path)?))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -22,10 +57,18 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ChatToolCall>,
+    /// OpenAI `tool_call_id` on `tool`-role messages. Preserved so Qwen4 chat
+    /// templates can reorder tool results to match their originating call
+    /// (vLLM `_reorder_tool_results`, llama.cpp PR #33626).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatToolCall {
+    /// OpenAI tool-call `id`, used by Qwen4 templates to order tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub function: ChatFunctionCall,
 }
 
@@ -141,6 +184,9 @@ pub struct ChatTemplate {
     bos_token: String,
     eos_token: String,
     strict_xhigh_effort: bool,
+    /// Template uses the Qwen4 effort set `('xhigh', 'high', 'low', 'off')`
+    /// (no `medium`/`none`); `render` normalizes onto it.
+    qwen4_efforts: bool,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -170,6 +216,40 @@ impl ChatTemplate {
             .clone()
     }
 
+    /// Returns the shared embedded default Qwen4 ChatML Jinja2 template.
+    pub fn default_qwen4() -> Self {
+        static DEFAULT: OnceLock<ChatTemplate> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                Self::from_source_with_tokens(
+                    DEFAULT_QWEN4_CHAT_TEMPLATE,
+                    "default-qwen4",
+                    String::new(),
+                    "<|im_end|>".to_string(),
+                )
+                .expect("embedded default Qwen4 chat template must compile")
+            })
+            .clone()
+    }
+
+    /// Whether this template uses the Qwen4 effort set / protocol. True for the
+    /// embedded Qwen4 fallback, for checkpoint templates carrying the Qwen4 effort
+    /// validation guard, and for any template loaded from a `qwen4*` model
+    /// directory (see [`Self::with_qwen4_protocol`]).
+    pub fn is_qwen4(&self) -> bool {
+        self.qwen4_efforts || self.source_name == "default-qwen4"
+    }
+
+    /// Marks this template as following the Qwen4 protocol regardless of how its
+    /// effort guard is spelled. `from_model_dir` applies this for every template
+    /// source when the checkpoint's `config.json` identifies a Qwen4 model, so
+    /// effort clamping and think-block sync no longer depend on a byte-exact
+    /// literal in the (repository-controlled) template.
+    pub fn with_qwen4_protocol(mut self) -> Self {
+        self.qwen4_efforts = true;
+        self
+    }
+
     /// Compiles an arbitrary Jinja2 chat template string.
     pub fn from_source(source: &str, name: &str) -> Result<Self, String> {
         Self::from_source_with_tokens(source, name, String::new(), "<|im_end|>".to_string())
@@ -181,6 +261,15 @@ impl ChatTemplate {
         bos_token: String,
         eos_token: String,
     ) -> Result<Self, String> {
+        // Bound the pre-compile source size so the `{% generation %}` strip pass
+        // and minijinja's parser operate on bounded repository-controlled input.
+        if source.len() > MAX_TEMPLATE_SOURCE_BYTES {
+            return Err(format!(
+                "chat template '{name}' is {} bytes, over the {} byte limit",
+                source.len(),
+                MAX_TEMPLATE_SOURCE_BYTES
+            ));
+        }
         let mut env = minijinja::Environment::new();
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -198,15 +287,23 @@ impl ChatTemplate {
                 ))
             },
         );
-        env.add_template_owned("chat".to_string(), source.to_string())
+        // HF chat templates mark assistant generation spans with
+        // `{% generation %}...{% endgeneration %}` (for `return_assistant_tokens_mask`).
+        // minijinja has no such block tag, so strip the markers and keep the body;
+        // this lets the Qwen4 checkpoint template compile (llama.cpp PR #33626 ships
+        // the same template with these blocks).
+        let cleaned = strip_generation_blocks(source);
+        env.add_template_owned("chat".to_string(), cleaned.clone())
             .map_err(|e| format!("failed to compile chat template '{name}': {e}"))?;
-        let strict_xhigh_effort = source.contains("not in ('xhigh', 'medium', 'low')");
+        let strict_xhigh_effort = cleaned.contains("not in ('xhigh', 'medium', 'low')");
+        let qwen4_efforts = contains_qwen4_effort_guard(&cleaned);
         Ok(Self {
             env: Arc::new(env),
             source_name: name.to_string(),
             bos_token,
             eos_token,
             strict_xhigh_effort,
+            qwen4_efforts,
         })
     }
 
@@ -233,51 +330,35 @@ impl ChatTemplate {
             || (String::new(), "<|im_end|>".to_string()),
             extract_special_tokens_from_tokenizer_config,
         );
+        // Every checkpoint-supplied template for a Qwen4 model follows the Qwen4
+        // protocol however its guard is spelled; carry that knowledge in so the
+        // effort clamp and think-block sync do not depend on a byte-exact literal.
+        let mark_qwen4 = |tmpl: Self| {
+            if is_qwen4_model_dir(model_dir) {
+                tmpl.with_qwen4_protocol()
+            } else {
+                tmpl
+            }
+        };
 
-        let jinja_path = model_dir.join("chat_template.jinja");
-        match std::fs::read_to_string(&jinja_path) {
-            Ok(source) => {
-                match Self::from_source_with_tokens(
-                    &source,
-                    "chat_template.jinja",
-                    bos_token.clone(),
-                    eos_token.clone(),
-                ) {
-                    Ok(tmpl) => return tmpl,
-                    Err(err) => {
-                        eprintln!(
-                            "warning: {err}; falling back to embedded default Qwen chat template"
-                        );
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                eprintln!(
-                    "warning: failed to read {}: {e}; falling back to tokenizer_config/default",
-                    jinja_path.display()
-                );
-            }
-        }
-        if let Some(source) = tc_text
-            .as_deref()
-            .and_then(extract_chat_template_from_tokenizer_config)
-        {
+        for (name, source) in checkpoint_template_sources(model_dir, tc_text.as_deref()) {
             match Self::from_source_with_tokens(
                 &source,
-                "tokenizer_config.json",
-                bos_token,
-                eos_token,
+                &name,
+                bos_token.clone(),
+                eos_token.clone(),
             ) {
-                Ok(tmpl) => return tmpl,
-                Err(err) => {
-                    eprintln!(
-                        "warning: {err}; falling back to embedded default Qwen chat template"
-                    );
-                }
+                Ok(tmpl) => return mark_qwen4(tmpl),
+                Err(err) => eprintln!(
+                    "warning: {err} (from {name}); falling back to the next chat template source"
+                ),
             }
         }
-        Self::default_qwen()
+        if is_qwen4_model_dir(model_dir) {
+            Self::default_qwen4()
+        } else {
+            Self::default_qwen()
+        }
     }
 
     /// Name of the loaded template source (`chat_template.jinja`, `tokenizer_config.json`, or `default-qwen`).
@@ -302,6 +383,22 @@ impl ChatTemplate {
         }
     }
 
+    /// Maps an arbitrary canonical `reasoning_effort` onto the Qwen4 effort set
+    /// `('xhigh', 'high', 'low', 'off')`. `none`/`off` disable thinking (`off`),
+    /// matching vLLM's `Qwen4Renderer` (`reasoning_effort == "none" -> "off"`).
+    /// Unsupported levels clamp to the nearest supported one (`medium -> high`,
+    /// `max -> xhigh`, `minimal -> low`) rather than erroring, consistent with
+    /// [`Self::clamp_mandatory_effort`]; the Qwen4 Jinja otherwise rejects them.
+    pub fn clamp_qwen4_effort(effort: &str) -> &'static str {
+        match effort.to_ascii_lowercase().as_str() {
+            "none" | "off" => "off",
+            "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "xhigh" | "max" => "xhigh",
+            _ => "high",
+        }
+    }
+
     /// Renders `messages` and optional `tools` with arbitrary `chat_template_kwargs`.
     pub fn render(
         &self,
@@ -315,6 +412,14 @@ impl ChatTemplate {
             && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
         {
             *eff = Self::clamp_mandatory_effort(eff).to_string();
+        }
+        // Qwen4 effort set (`xhigh|high|low|off`): normalize before rendering so a
+        // checkpoint template (which `raise_exception`s on other levels) and the
+        // embedded fallback (which maps them itself) render identical prompts.
+        if self.is_qwen4()
+            && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
+        {
+            *eff = Self::clamp_qwen4_effort(eff).to_string();
         }
         ctx.insert(
             "messages".into(),
@@ -340,6 +445,105 @@ impl ChatTemplate {
         tmpl.render(minijinja::value::Serde(&ctx))
             .map_err(|e| format!("chat template render failed ({}): {e}", self.source_name))
     }
+}
+
+/// Whether a checkpoint directory is a Qwen4 (`qwen4` / `qwen4_moe`) model, as
+/// opposed to Qwen4Exp (`qwen4_exp`, Qwen3.8-Flash-Next) which keeps the Qwen3.5
+/// chat protocol. Reads the raw `model_type` (text body or root) and the
+/// `architectures` list; used only to pick the embedded fallback template.
+fn is_qwen4_model_dir(model_dir: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let body = root.get("text_config").unwrap_or(&root);
+    let kind = body
+        .get("model_type")
+        .or_else(|| root.get("model_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if matches!(
+        kind,
+        "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text"
+    ) {
+        return true;
+    }
+    root.get("architectures")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    Some(
+                        "Qwen4ForCausalLM"
+                            | "Qwen4ForConditionalGeneration"
+                            | "Qwen4MoeForCausalLM"
+                            | "Qwen4MoeForConditionalGeneration"
+                    )
+                )
+            })
+        })
+}
+
+/// Removes HF `{% generation %}` / `{% endgeneration %}` block markers while
+/// preserving the content between them. These tags mark assistant generation
+/// spans for `return_assistant_tokens_mask`; minijinja has no equivalent block
+/// tag, so they must be stripped for the template to compile. Whitespace control
+/// is honored as Jinja would apply it: `{%-` trims whitespace preceding the tag
+/// and `-%}` skips whitespace following it. Other tags, expressions, and
+/// comments are left untouched. The scan is linear in the template length and
+/// templates over [`MAX_TEMPLATE_SOURCE_BYTES`] are rejected upstream.
+fn strip_generation_blocks(source: &str) -> String {
+    if !source.contains("generation") {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < source.len() {
+        // Jump straight to the next tag opener; remember that no `%}` exists past
+        // a failed lookup so an unterminated `{%` is never re-scanned (keeps the
+        // scan linear on adversarial repository-controlled templates).
+        let Some(rel) = source[i..].find("{%") else {
+            out.push_str(&source[i..]);
+            break;
+        };
+        let start = i + rel;
+        out.push_str(&source[i..start]);
+        let body = &source[start + 2..];
+        let Some(rel_end) = body.find("%}") else {
+            // Unterminated tag: keep the rest verbatim.
+            out.push_str(&source[start..]);
+            break;
+        };
+        let end = start + 2 + rel_end;
+        let inner = source[start + 2..end].trim();
+        let (trim_before, inner) = inner
+            .strip_prefix('-')
+            .map_or((false, inner), |rest| (true, rest.trim_start()));
+        let (trim_after, inner) = inner
+            .strip_suffix('-')
+            .map_or((false, inner), |rest| (true, rest.trim_end()));
+        if inner == "generation" || inner == "endgeneration" {
+            if trim_before {
+                out.truncate(out.trim_end().len());
+            }
+            i = end + 2;
+            if trim_after {
+                i += source[i..]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            }
+            continue;
+        }
+        // Some other tag: copy it through untouched.
+        out.push_str(&source[start..end + 2]);
+        i = end + 2;
+    }
+    out
 }
 
 fn extract_special_tokens_from_tokenizer_config(json_text: &str) -> (String, String) {
@@ -370,6 +574,7 @@ fn extract_special_tokens_from_tokenizer_config(json_text: &str) -> (String, Str
 ///     content: Some("Hello".into()),
 ///     reasoning_content: None,
 ///     tool_calls: Vec::new(),
+///     tool_call_id: None,
 /// }];
 /// let prompt = format_chatml_prompt(&messages, None, false);
 /// assert!(prompt.contains("Hello"));
@@ -420,14 +625,56 @@ pub fn format_chatml_prompt_with_options(
 /// `tokenizer_config.json` `chat_template`) to determine whether the model's
 /// Jinja chat template defaults `preserve_thinking` / `_preserve_thinking` to `true`
 /// (e.g. `Qwen3.8` and `qwen3.8-froggeric-v22.5` templates) or `false` (official `Qwen3.5` / `Qwen3.6`).
+/// Checkpoint-supplied chat-template sources for `model_dir`, in precedence order:
+/// root `chat_template.jinja`, root `tokenizer_config.json` (`chat_template`),
+/// then the Qwen4 `tokenizer-compat/` equivalents. `root_tokenizer_config` is the
+/// already-read root config text (avoiding a re-read). Unreadable or oversized
+/// files are skipped with a warning; absent files are skipped silently. This is
+/// the single source of truth for template probe order, shared by
+/// [`ChatTemplate::from_model_dir`] and [`detect_default_preserve_thinking`].
+fn checkpoint_template_sources(
+    model_dir: &std::path::Path,
+    root_tokenizer_config: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let push_file = |out: &mut Vec<(String, String)>, rel: &str| {
+        let path = model_dir.join(rel);
+        match read_template_source(&path) {
+            Ok(Some(text)) => {
+                let source = if rel.ends_with(".jinja") {
+                    Some(text)
+                } else {
+                    extract_chat_template_from_tokenizer_config(&text)
+                };
+                if let Some(source) = source {
+                    out.push((rel.to_string(), source));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("warning: {err}; skipping {rel}"),
+        }
+    };
+    push_file(&mut out, "chat_template.jinja");
+    if let Some(source) =
+        root_tokenizer_config.and_then(extract_chat_template_from_tokenizer_config)
+    {
+        out.push(("tokenizer_config.json".to_string(), source));
+    }
+    // Qwen4 repositories keep the HF-compatible tokenizer artifacts under
+    // `tokenizer-compat/`; a checkpoint template stored there must still win over
+    // the embedded fallback.
+    push_file(&mut out, "tokenizer-compat/chat_template.jinja");
+    push_file(&mut out, "tokenizer-compat/tokenizer_config.json");
+    out
+}
+
+/// Whether the checkpoint's chat template preserves prior-turn reasoning by
+/// default, probing every checkpoint template source in precedence order
+/// (root `chat_template.jinja`, root `tokenizer_config.json`, `tokenizer-compat/`).
 pub fn detect_default_preserve_thinking(model_dir: &std::path::Path) -> bool {
-    let tmpl = std::fs::read_to_string(model_dir.join("chat_template.jinja"))
-        .ok()
-        .or_else(|| {
-            let tc = std::fs::read_to_string(model_dir.join("tokenizer_config.json")).ok()?;
-            extract_chat_template_from_tokenizer_config(&tc)
-        });
-    detect_preserve_thinking_from_template(tmpl.as_deref().unwrap_or(""))
+    let root_tc = std::fs::read_to_string(model_dir.join("tokenizer_config.json")).ok();
+    let sources = checkpoint_template_sources(model_dir, root_tc.as_deref());
+    detect_preserve_thinking_from_template(sources.first().map_or("", |(_, s)| s))
 }
 
 fn extract_chat_template_from_tokenizer_config(json_text: &str) -> Option<String> {
@@ -442,6 +689,33 @@ fn extract_chat_template_from_tokenizer_config(json_text: &str) -> Option<String
         .or_else(|| arr.first())
         .and_then(|item| item.get("template").and_then(|t| t.as_str()))
         .map(str::to_owned)
+}
+
+/// Whether a template carries the Qwen4 reasoning-effort validation guard
+/// (`reasoning_effort not in ('xhigh', 'high', 'low', 'off')`). Matching is
+/// tolerant of whitespace, quote style, and tuple ordering so a checkpoint
+/// template is recognized however it is formatted.
+fn contains_qwen4_effort_guard(template: &str) -> bool {
+    // Drop all whitespace and lowercase; keep quotes so the tuple is still a
+    // distinct token sequence.
+    let compact: String = template
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let Some(pos) = compact.find("notin(") else {
+        return false;
+    };
+    let rest = &compact[pos + "notin(".len()..];
+    let Some(end) = rest.find(')') else {
+        return false;
+    };
+    let mut levels: Vec<&str> = rest[..end]
+        .split(',')
+        .map(|item| item.trim_matches(|c| c == '\'' || c == '"'))
+        .collect();
+    levels.sort_unstable();
+    levels == ["high", "low", "off", "xhigh"]
 }
 
 pub fn detect_preserve_thinking_from_template(template: &str) -> bool {
@@ -462,6 +736,469 @@ pub fn detect_preserve_thinking_from_template(template: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn qwen4_msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.into(),
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    // Think tags built via concat! so the exact bytes are unambiguous.
+    const TS: &str = concat!("<", "think", ">");
+    const TE: &str = concat!("<", "/think", ">");
+
+    #[test]
+    fn test_qwen4_generation_prompt_thinking_on_off() {
+        let tmpl = ChatTemplate::default_qwen4();
+        let msgs = vec![qwen4_msg("user", "Hi")];
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(true));
+        let on = tmpl.render(&msgs, None, true, &kw).unwrap();
+        assert!(
+            on.ends_with(&format!("<|im_start|>assistant\n{TS}")),
+            "on: {on}"
+        );
+        assert!(on.contains("Reasoning effort is set to high."), "on: {on}");
+
+        let mut kw_off = Map::new();
+        kw_off.insert("enable_thinking".into(), Value::Bool(false));
+        let off = tmpl.render(&msgs, None, true, &kw_off).unwrap();
+        assert!(
+            off.ends_with(&format!("<|im_start|>assistant\n{TS}{TE}")),
+            "off: {off}"
+        );
+        assert!(
+            off.contains("Reasoning effort is set to off."),
+            "off: {off}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_compact_think_and_tool_role() {
+        let tmpl = ChatTemplate::default_qwen4();
+        let mut assistant = qwen4_msg("assistant", "Hello!");
+        assistant.reasoning_content = Some("I'm thinking".into());
+        let mut tool = qwen4_msg("tool", "42");
+        tool.tool_call_id = Some("call_1".into());
+        let msgs = vec![qwen4_msg("user", "Hi"), assistant, tool];
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(true));
+        let out = tmpl.render(&msgs, None, true, &kw).unwrap();
+        // compact think: no separators between hardt/reasoning/answer/content
+        assert!(
+            out.contains(&format!(
+                "<|im_start|>assistant\n{TS}I'm thinking{TE}Hello!"
+            )),
+            "out: {out}"
+        );
+        // tool results are their own turn
+        assert!(
+            out.contains("<|im_start|>tool\n42\n<|im_end|>"),
+            "out: {out}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_effort_clamp_matches_table_for_checkpoint_and_fallback() {
+        // Single source of truth: the Rust clamp must be applied for both a
+        // checkpoint template carrying the Qwen4 effort guard and the embedded
+        // fallback, so they render identical effort lines for any accepted effort.
+        for (req, expected) in [
+            ("none", "off"),
+            ("off", "off"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            assert_eq!(
+                ChatTemplate::clamp_qwen4_effort(req),
+                expected,
+                "clamp {req}"
+            );
+            let mut kw = Map::new();
+            kw.insert("enable_thinking".into(), Value::Bool(true));
+            kw.insert("reasoning_effort".into(), Value::String(req.into()));
+            let msgs = vec![qwen4_msg("user", "Hi")];
+            let line = format!("Reasoning effort is set to {expected}.");
+            let fallback = ChatTemplate::default_qwen4()
+                .render(&msgs, None, true, &kw)
+                .unwrap();
+            assert!(fallback.contains(&line), "fallback {req}: {fallback}");
+            assert!(ChatTemplate::default_qwen4().is_qwen4(),);
+            // A checkpoint template with the Qwen4 guard would `raise_exception` on
+            // an un-clamped effort; the pre-render clamp keeps it valid.
+            let guard = "{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{- raise_exception('bad effort') }}%}{%- endif -%}";
+            let ckpt = format!(
+                "{guard}<|im_start|>system\nReasoning effort is set to {{{{ reasoning_effort | default('high') }}}}."
+            );
+            let tmpl = ChatTemplate::from_source(&ckpt, "ckpt-qwen4").unwrap();
+            assert!(tmpl.is_qwen4(), "guard template must be detected as Qwen4");
+            let out = tmpl.render(&msgs, None, false, &kw).unwrap();
+            assert!(out.contains(&line), "checkpoint {req}: {out}");
+        }
+    }
+
+    #[test]
+    fn test_qwen4_preserve_thinking_default_true_and_last_turn_scoping() {
+        // Two user turns; the assistant of turn 1 carries reasoning. With the
+        // default (preserve_thinking=true) it is kept; with
+        // preserve_thinking=false only reasoning on/after the last user turn
+        // survives. This is independent of `thinking`: the current turn's own
+        // reasoning is kept even when thinking is off.
+        let mut turn1 = qwen4_msg("assistant", "A1");
+        turn1.reasoning_content = Some("OLD_REASONING".into());
+        let msgs = vec![qwen4_msg("user", "Q1"), turn1, qwen4_msg("user", "Q2")];
+        let tmpl = ChatTemplate::default_qwen4();
+
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(true));
+        let default_out = tmpl.render(&msgs, None, true, &kw).unwrap();
+        assert!(
+            default_out.contains("OLD_REASONING"),
+            "default preserve: {default_out}"
+        );
+
+        let mut kw_off = Map::new();
+        kw_off.insert("enable_thinking".into(), Value::Bool(true));
+        kw_off.insert("preserve_thinking".into(), Value::Bool(false));
+        let scoped = tmpl.render(&msgs, None, true, &kw_off).unwrap();
+        assert!(
+            !scoped.contains("OLD_REASONING"),
+            "pre-last-turn reasoning must be dropped: {scoped}"
+        );
+        // The think block is still rendered (empty) so history stays well-formed.
+        assert!(scoped.contains(&format!("{TS}{TE}A1")), "scoped: {scoped}");
+
+        // Thinking off + preserve_thinking=false: the *current* turn's reasoning is
+        // still kept (it is on/after the last user turn).
+        let mut cur = qwen4_msg("assistant", "A2");
+        cur.reasoning_content = Some("CUR_REASONING".into());
+        let msgs2 = vec![qwen4_msg("user", "Q"), cur];
+        let mut kw_cur = Map::new();
+        kw_cur.insert("enable_thinking".into(), Value::Bool(false));
+        kw_cur.insert("preserve_thinking".into(), Value::Bool(false));
+        let out = tmpl.render(&msgs2, None, true, &kw_cur).unwrap();
+        assert!(
+            out.contains(&format!("{TS}CUR_REASONING{TE}A2")),
+            "current-turn reasoning must survive: {out}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_effort_line_merges_into_single_system_turn() {
+        let tmpl = ChatTemplate::default_qwen4();
+        // No caller system message: exactly one leading system turn with the effort line.
+        let out = tmpl
+            .render(&[qwen4_msg("user", "Hi")], None, true, &Map::new())
+            .unwrap();
+        assert_eq!(out.matches("<|im_start|>system").count(), 1, "{out}");
+        assert!(
+            out.starts_with("<|im_start|>system\nReasoning effort is set to high."),
+            "{out}"
+        );
+
+        // Caller system message: the effort line is merged into it, still one system turn,
+        // and the system turn comes first.
+        let msgs = vec![qwen4_msg("system", "Be terse."), qwen4_msg("user", "Hi")];
+        let out = tmpl.render(&msgs, None, true, &Map::new()).unwrap();
+        assert_eq!(out.matches("<|im_start|>system").count(), 1, "{out}");
+        assert!(
+            out.starts_with("<|im_start|>system\nReasoning effort is set to high.\nBe terse.\n<|im_end|>\n<|im_start|>user"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_tool_call_arguments_use_json_for_non_strings() {
+        let tmpl = ChatTemplate::default_qwen4();
+        let mut assistant = qwen4_msg("assistant", "");
+        let mut args = Map::new();
+        args.insert("s".into(), Value::String("x".into()));
+        args.insert("n".into(), Value::Null);
+        args.insert("b".into(), Value::Bool(false));
+        args.insert("i".into(), serde_json::json!(7));
+        assistant.tool_calls = vec![ChatToolCall {
+            id: Some("c".into()),
+            function: ChatFunctionCall {
+                name: "f".into(),
+                arguments: args,
+            },
+        }];
+        let msgs = vec![qwen4_msg("user", "Hi"), assistant];
+        let out = tmpl.render(&msgs, None, false, &Map::new()).unwrap();
+        assert!(out.contains("<parameter=s>\nx\n</parameter>"), "{out}");
+        assert!(
+            out.contains("<parameter=n>\nnull\n</parameter>"),
+            "null must be JSON, not 'none': {out}"
+        );
+        assert!(out.contains("<parameter=b>\nfalse\n</parameter>"), "{out}");
+        assert!(out.contains("<parameter=i>\n7\n</parameter>"), "{out}");
+    }
+
+    #[test]
+    fn test_qwen4_effort_only_checkpoint_template_closes_think_when_thinking_off() {
+        // Regression for the one-directional thinking/effort sync: a checkpoint
+        // template that decides the think block from `reasoning_effort` alone
+        // must render a *closed* block when thinking is off and the resolver has
+        // dropped the conflicting effort. The server injects `off` in that case;
+        // this locks the template-side contract the server relies on.
+        let ckpt = concat!(
+            "{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}",
+            "{{- raise_exception('bad effort') }}%}{%- endif -%}",
+            "{%- set eff = reasoning_effort | default('high') -%}",
+            "<|im_start|>system\nReasoning effort is set to {{ eff }}.<|im_end|>\n",
+            "{%- if add_generation_prompt %}<|im_start|>assistant\n<",
+            "think>",
+            "{%- if eff == 'off' %}</",
+            "think>",
+            "{%- endif -%}{%- endif %}"
+        );
+        let tmpl = ChatTemplate::from_source(ckpt, "effort-only").unwrap();
+        assert!(
+            tmpl.is_qwen4(),
+            "guard literal must mark the template Qwen4"
+        );
+        let msgs = vec![qwen4_msg("user", "Hi")];
+
+        // Server-side contract: thinking off + no effort -> server injects `off`.
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(false));
+        kw.insert("reasoning_effort".into(), Value::String("off".into()));
+        let out = tmpl.render(&msgs, None, true, &kw).unwrap();
+        assert!(
+            out.ends_with(&format!("<|im_start|>assistant\n{TS}{TE}")),
+            "off: {out}"
+        );
+
+        // And the counter-case that motivated the fix: without the injected `off`,
+        // this template would default to `high` and leave the block open.
+        let mut kw_leak = Map::new();
+        kw_leak.insert("enable_thinking".into(), Value::Bool(false));
+        let leak = tmpl.render(&msgs, None, true, &kw_leak).unwrap();
+        assert!(
+            leak.ends_with(&format!("<|im_start|>assistant\n{TS}")),
+            "counter-case: {leak}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_effort_guard_detection_is_format_tolerant() {
+        // Canonical form and common reformattings must all be detected.
+        for tmpl in [
+            "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{% endif %}",
+            "{%- if reasoning_effort not in ('xhigh','high','low','off') -%}{%- endif -%}",
+            "{% if reasoning_effort not in (\"xhigh\", \"low\", \"high\", \"off\") %}{% endif %}",
+            "{% if reasoning_effort\n  not in ( 'off', 'low', 'high', 'xhigh' ) %}{% endif %}",
+        ] {
+            assert!(contains_qwen4_effort_guard(tmpl), "must detect: {tmpl}");
+        }
+        // Different level sets are not the Qwen4 guard.
+        for tmpl in [
+            "{% if reasoning_effort not in ('xhigh', 'medium', 'low') %}{% endif %}",
+            "{% if reasoning_effort not in ('low', 'medium', 'high') %}{% endif %}",
+            "{% if reasoning_effort not in ('xhigh', 'high', 'low') %}{% endif %}",
+            "no guard here",
+        ] {
+            assert!(
+                !contains_qwen4_effort_guard(tmpl),
+                "must not detect: {tmpl}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_qwen4_model_dir_marks_checkpoint_template_regardless_of_guard_spelling() {
+        // A Qwen4 checkpoint whose template spells the guard differently (or omits
+        // it entirely) must still get the Qwen4 effort clamp, via the model-dir signal.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "qwen4_moe"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "EFF:{{ reasoning_effort | default('unset') }}",
+        )
+        .unwrap();
+        let tmpl = ChatTemplate::from_model_dir(dir.path());
+        assert_eq!(tmpl.source_name(), "chat_template.jinja");
+        assert!(
+            tmpl.is_qwen4(),
+            "model-dir knowledge must mark the template Qwen4"
+        );
+        // `medium` is not in the Qwen4 set: the clamp must normalize it to `high`.
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(true));
+        kw.insert("reasoning_effort".into(), Value::String("medium".into()));
+        let out = tmpl
+            .render(&[qwen4_msg("user", "Hi")], None, false, &kw)
+            .unwrap();
+        assert_eq!(out, "EFF:high");
+
+        // A non-Qwen4 model dir leaves the same template un-clamped.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other.path().join("config.json"),
+            r#"{"model_type": "qwen3_5"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.path().join("chat_template.jinja"),
+            "EFF:{{ reasoning_effort | default('unset') }}",
+        )
+        .unwrap();
+        let tmpl = ChatTemplate::from_model_dir(other.path());
+        assert!(!tmpl.is_qwen4());
+        let out = tmpl
+            .render(&[qwen4_msg("user", "Hi")], None, false, &kw)
+            .unwrap();
+        assert_eq!(out, "EFF:medium");
+    }
+
+    #[test]
+    fn test_qwen4_effort_clamp_none_to_off() {
+        let tmpl = ChatTemplate::default_qwen4();
+        assert!(tmpl.is_qwen4());
+        let msgs = vec![qwen4_msg("user", "Hi")];
+        // reasoning_effort=none with enable_thinking=false must render 'off', not error
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(false));
+        kw.insert("reasoning_effort".into(), Value::String("none".into()));
+        let out = tmpl.render(&msgs, None, true, &kw).unwrap();
+        assert!(
+            out.contains("Reasoning effort is set to off."),
+            "out: {out}"
+        );
+        // medium clamps to high (Qwen4 has no medium)
+        let mut kw_med = Map::new();
+        kw_med.insert("enable_thinking".into(), Value::Bool(true));
+        kw_med.insert("reasoning_effort".into(), Value::String("medium".into()));
+        let med = tmpl.render(&msgs, None, true, &kw_med).unwrap();
+        assert!(
+            med.contains("Reasoning effort is set to high."),
+            "med: {med}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_tool_result_reorder() {
+        let tmpl = ChatTemplate::default_qwen4();
+        // assistant issues two calls (id a then b); tool results arrive b then a.
+        let mut assistant = qwen4_msg("assistant", "");
+        assistant.tool_calls = vec![
+            ChatToolCall {
+                id: Some("a".into()),
+                function: ChatFunctionCall {
+                    name: "f".into(),
+                    arguments: Map::new(),
+                },
+            },
+            ChatToolCall {
+                id: Some("b".into()),
+                function: ChatFunctionCall {
+                    name: "g".into(),
+                    arguments: Map::new(),
+                },
+            },
+        ];
+        let mut tb = qwen4_msg("tool", "RESULT_B");
+        tb.tool_call_id = Some("b".into());
+        let mut ta = qwen4_msg("tool", "RESULT_A");
+        ta.tool_call_id = Some("a".into());
+        let msgs = vec![qwen4_msg("user", "Hi"), assistant, tb, ta];
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), Value::Bool(true));
+        let out = tmpl.render(&msgs, None, true, &kw).unwrap();
+        let pa = out.find("RESULT_A").expect("RESULT_A present");
+        let pb = out.find("RESULT_B").expect("RESULT_B present");
+        assert!(
+            pa < pb,
+            "tool results must be reordered to call order (a before b): {out}"
+        );
+    }
+
+    #[test]
+    fn test_strip_generation_blocks() {
+        let src = "A{% generation %}B{%- endgeneration -%}C{% if x %}D{% endif %}";
+        assert_eq!(strip_generation_blocks(src), "ABC{% if x %}D{% endif %}");
+        // no generation tags -> unchanged
+        assert_eq!(strip_generation_blocks("plain {{ x }}"), "plain {{ x }}");
+        // Whitespace control is honored exactly as Jinja would: `{%-` trims the
+        // preceding whitespace, `-%}` skips the following whitespace.
+        assert_eq!(
+            strip_generation_blocks("A \n{%- generation %}B{% endgeneration -%}\n C"),
+            "ABC"
+        );
+        assert_eq!(strip_generation_blocks("A {%- endgeneration %} B"), "A B");
+        assert_eq!(strip_generation_blocks("A {% endgeneration -%} B"), "A B");
+        assert_eq!(strip_generation_blocks("A {% endgeneration %} B"), "A  B");
+        // Only the adjacent whitespace is touched: text before a non-trimming
+        // `{% generation %}` and after a plain `%}` is kept verbatim.
+        assert_eq!(
+            strip_generation_blocks("A {% generation %} B {% endgeneration %} C"),
+            "A  B  C"
+        );
+        // Unterminated / non-generation tags are copied through verbatim.
+        assert_eq!(strip_generation_blocks("x{% generation"), "x{% generation");
+        assert_eq!(
+            strip_generation_blocks("{% if generation %}k{% endif %}"),
+            "{% if generation %}k{% endif %}"
+        );
+    }
+
+    #[test]
+    fn test_strip_generation_blocks_is_linear_on_unterminated_tags() {
+        // Many `{%` with no `%}` anywhere: must complete quickly (no rescans).
+        let adversarial = "{%x".repeat(200_000);
+        let out = strip_generation_blocks(&adversarial);
+        assert_eq!(out, adversarial);
+    }
+
+    #[test]
+    fn test_oversized_template_source_is_rejected() {
+        let huge = "x".repeat(MAX_TEMPLATE_SOURCE_BYTES + 1);
+        let err = ChatTemplate::from_source(&huge, "huge").unwrap_err();
+        assert!(err.contains("over the"), "{err}");
+
+        // The bound is enforced from file metadata before the file is read.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_TEMPLATE_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        let err = read_template_source(&path).unwrap_err();
+        assert!(err.to_string().contains("over the"), "{err}");
+        assert_eq!(
+            read_template_source(&dir.path().join("missing")).unwrap(),
+            None
+        );
+        std::fs::write(&path, "{{ messages }}").unwrap();
+        assert_eq!(
+            read_template_source(&path).unwrap().unwrap(),
+            "{{ messages }}"
+        );
+    }
+
+    #[test]
+    fn test_qwen4_checkpoint_template_with_generation_blocks_compiles() {
+        // A minimal Qwen4-style template carrying {% generation %} blocks must compile.
+        let src =
+            format!("{{%- if add_generation_prompt %}}<|im_start|>assistant\n{TS}{{%- endif %}}");
+        let with_gen = format!("{{% generation %}}{src}{{% endgeneration %}}");
+        let tmpl = ChatTemplate::from_source(&with_gen, "gen-test").unwrap();
+        let msgs = vec![qwen4_msg("user", "Hi")];
+        let out = tmpl.render(&msgs, None, true, &Map::new()).unwrap();
+        assert_eq!(out, format!("<|im_start|>assistant\n{TS}"));
+    }
+
     #[test]
     fn test_chatml_user_and_assistant_formatting() {
         let messages = vec![
@@ -470,12 +1207,14 @@ mod tests {
                 content: Some("What is the capital of France?".into()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "assistant".into(),
                 content: Some("The capital of France is Paris.".into()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
         ];
 
@@ -492,6 +1231,7 @@ mod tests {
             content: Some("Hello".into()),
             reasoning_content: None,
             tool_calls: Vec::new(),
+            tool_call_id: None,
         }];
 
         // Thinking enabled: leaves open `<think>\n` tag for assistant to fill
@@ -511,24 +1251,28 @@ mod tests {
                 content: Some("Question 1".into()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "assistant".into(),
                 content: Some("Answer 1".into()),
                 reasoning_content: Some("Old private reasoning that should be stripped".into()),
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: Some("Question 2".into()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "assistant".into(),
                 content: Some("Answer 2".into()),
                 reasoning_content: Some("Current turn reasoning".into()),
                 tool_calls: Vec::new(),
+                tool_call_id: None,
             },
         ];
 
@@ -565,6 +1309,7 @@ mod tests {
             content: Some("What is AAPL stock?".into()),
             reasoning_content: None,
             tool_calls: Vec::new(),
+            tool_call_id: None,
         }];
 
         let prompt = format_chatml_prompt(&messages, Some(&tools), false);
@@ -661,12 +1406,14 @@ mod tests {
                 content: Some("You are a coding agent.".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: Some("Check the Node version and list files.".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
         ];
 
@@ -716,12 +1463,14 @@ mod tests {
             content: (!streamed_content.is_empty()).then_some(streamed_content),
             reasoning_content: Some(streamed_reasoning),
             tool_calls: history_calls,
+            tool_call_id: None,
         });
         history.push(ChatMessage {
             role: "tool".into(),
             content: Some("v24.9.0\ntotal 0".into()),
             reasoning_content: None,
             tool_calls: vec![],
+            tool_call_id: None,
         });
 
         let prompt_t2 = format_chatml_prompt_with_options(&history, Some(&tools_val), true, true);
@@ -740,12 +1489,14 @@ mod tests {
                 content: Some("Be helpful.".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: Some("Hi".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
         ];
         let tmpl = ChatTemplate::default_qwen();
@@ -804,6 +1555,61 @@ mod tests {
             "JINJA:Hi:high"
         );
 
+        // Qwen4 layout: with no root template artifacts, `tokenizer-compat/`
+        // supplies the checkpoint template before any embedded fallback.
+        let q4 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            q4.path().join("config.json"),
+            r#"{"model_type": "qwen4_moe"}"#,
+        )
+        .unwrap();
+        // No template anywhere -> the Qwen4 embedded fallback is selected.
+        let q4_tmpl = ChatTemplate::from_model_dir(q4.path());
+        assert_eq!(q4_tmpl.source_name(), "default-qwen4");
+        assert!(q4_tmpl.is_qwen4());
+
+        let compat = q4.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat).unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            r#"{"chat_template": "COMPAT-TC:{{ messages[0].content }}"}"#,
+        )
+        .unwrap();
+        let compat_tc = ChatTemplate::from_model_dir(q4.path());
+        assert_eq!(
+            compat_tc.source_name(),
+            "tokenizer-compat/tokenizer_config.json"
+        );
+        assert_eq!(
+            compat_tc.render(&msgs, None, true, &Map::new()).unwrap(),
+            "COMPAT-TC:Be helpful."
+        );
+        std::fs::write(
+            compat.join("chat_template.jinja"),
+            "COMPAT-J:{{ messages[1].content }}",
+        )
+        .unwrap();
+        let compat_j = ChatTemplate::from_model_dir(q4.path());
+        assert_eq!(
+            compat_j.source_name(),
+            "tokenizer-compat/chat_template.jinja"
+        );
+        assert_eq!(
+            compat_j.render(&msgs, None, true, &Map::new()).unwrap(),
+            "COMPAT-J:Hi"
+        );
+        // A non-Qwen4 model dir never selects the Qwen4 fallback.
+        let not_q4 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            not_q4.path().join("config.json"),
+            r#"{"model_type": "qwen3_5"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ChatTemplate::from_model_dir(not_q4.path()).source_name(),
+            "default-qwen"
+        );
+
         // Negative step slicing (used by Qwen3.5/3.6/3.8 chat_template.jinja: `_msgs[::-1]`)
         let slice_tmpl = ChatTemplate::from_source(
             "{%- for m in messages[::-1] %}{{ m.role }},{%- endfor %}",
@@ -835,24 +1641,28 @@ mod tests {
                 content: Some("You are helpful.".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: Some("Hello".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "assistant".into(),
                 content: Some("Hi there!".into()),
                 reasoning_content: Some("Thinking...".into()),
                 tool_calls: vec![],
+                tool_call_id: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: Some("Run a tool".into()),
                 reasoning_content: None,
                 tool_calls: vec![],
+                tool_call_id: None,
             },
         ];
         let tools = serde_json::json!([{
@@ -901,6 +1711,7 @@ mod tests {
             content: Some("Solve 2+2".into()),
             reasoning_content: None,
             tool_calls: vec![],
+            tool_call_id: None,
         }];
 
         for (raw, expected_instr) in [

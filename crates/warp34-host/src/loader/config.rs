@@ -302,6 +302,28 @@ pub struct DecisionConfigMeta {
     pub decision_temperature: Option<f64>,
 }
 
+/// Normalizes the Qwen4 generation's `model_type` aliases onto the existing
+/// `qwen4_exp` (Qwen3.8-Flash-Next) config family, mirroring vLLM's load-time
+/// adapter (`transformers_utils/config.py`, PR #71659) and llama.cpp's arch
+/// mapping (PR #33626).
+///
+/// Qwen4 MoE (`qwen4_moe`) is architecturally identical to Qwen4Exp, so it is
+/// rewritten to `qwen4_exp` and reuses the same HC / QSA / PLE / tiered-MoE
+/// path. Dense Qwen4 (`qwen4`) is Qwen4Exp minus MoE and PLE; it is rewritten
+/// to the same family and distinguished at runtime by `num_experts == 0`
+/// (dense SwiGLU FFN) and empty `ple_layer_ids`, exactly as llama.cpp's
+/// `qwen4exp` dense-FFN fallback. The nested `text_config` / `vision_config`
+/// `model_type` values (`qwen4_moe_text`, `qwen4_vision`, ...) are not gated
+/// here: the text body is read through `text_config` and the vision tower is
+/// deserialized field-wise, so only the effective backbone type matters.
+pub fn normalize_qwen4_model_type(kind: &str) -> String {
+    match kind {
+        "qwen4_moe" | "qwen4" => "qwen4_exp".to_string(),
+        "qwen4_moe_text" | "qwen4_text" => "qwen4_exp_text".to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub architectures: Vec<String>,
@@ -699,12 +721,12 @@ impl ModelConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let model_type = tc
-            .get("model_type")
-            .or_else(|| root.get("model_type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen3_5_text")
-            .to_string();
+        let model_type = normalize_qwen4_model_type(
+            tc.get("model_type")
+                .or_else(|| root.get("model_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("qwen3_5_text"),
+        );
 
         if let Some(act) = tc
             .get("hidden_act")
@@ -2046,10 +2068,17 @@ impl ModelConfig {
 
     pub fn is_qwen4_exp(&self) -> bool {
         matches!(self.model_type.as_str(), "qwen4_exp" | "qwen4_exp_text")
-            || self
-                .architectures
-                .iter()
-                .any(|a| a == "Qwen4ExpForConditionalGeneration")
+            || self.architectures.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "Qwen4ExpForConditionalGeneration"
+                        | "Qwen4ExpForCausalLM"
+                        | "Qwen4MoeForConditionalGeneration"
+                        | "Qwen4MoeForCausalLM"
+                        | "Qwen4ForConditionalGeneration"
+                        | "Qwen4ForCausalLM"
+                )
+            })
     }
 
     pub fn uses_hyper_connection(&self) -> bool {

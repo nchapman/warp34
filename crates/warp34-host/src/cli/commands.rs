@@ -414,12 +414,14 @@ pub(crate) fn run_generate(
                 role: "system".to_string(),
                 content: Some(sys.clone()),
                 reasoning_content: None,
+                tool_call_id: None,
             },
             crate::server::ChatMessage {
                 tool_calls: Vec::new(),
                 role: "user".to_string(),
                 content: Some(expanded_prompt),
                 reasoning_content: None,
+                tool_call_id: None,
             },
         ];
         let chat_template = crate::chatml::ChatTemplate::from_model_dir(&engine.model_dir);
@@ -1902,6 +1904,7 @@ pub(crate) fn run_chat(
             role: "system".to_string(),
             content: Some(sys),
             reasoning_content: None,
+            tool_call_id: None,
         });
     }
     msgs.push(crate::server::ChatMessage {
@@ -1909,6 +1912,7 @@ pub(crate) fn run_chat(
         role: "user".to_string(),
         content: Some(expanded_prompt),
         reasoning_content: None,
+        tool_call_id: None,
     });
     let chat_template = crate::chatml::ChatTemplate::from_model_dir(&engine.model_dir);
     let mut template_kwargs = serde_json::Map::new();
@@ -2095,6 +2099,7 @@ fn run_chat_repl(
                     role: "system".to_string(),
                     content: Some(sys.clone()),
                     reasoning_content: None,
+                    tool_call_id: None,
                 });
             }
             msgs.extend(history.iter().cloned());
@@ -2103,6 +2108,7 @@ fn run_chat_repl(
                 role: "user".to_string(),
                 content: Some(input.to_string()),
                 reasoning_content: None,
+                tool_call_id: None,
             });
             let mut template_kwargs = serde_json::Map::new();
             template_kwargs.insert(
@@ -2177,12 +2183,14 @@ fn run_chat_repl(
             role: "user".to_string(),
             content: Some(input.to_string()),
             reasoning_content: None,
+            tool_call_id: None,
         });
         history.push(crate::server::ChatMessage {
             tool_calls: Vec::new(),
             role: "assistant".to_string(),
             content: Some(assistant_reply),
             reasoning_content: parsed.reasoning_content,
+            tool_call_id: None,
         });
     }
     Ok(ExitCode::SUCCESS)

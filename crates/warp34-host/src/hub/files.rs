@@ -14,6 +14,13 @@ const METADATA: &[&str] = &[
     "quantization_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+    // Qwen4 repositories may keep the HF-compatible chat template here too; it
+    // must be fetched so `ChatTemplate::from_model_dir` can prefer it over the
+    // embedded fallback.
+    "tokenizer-compat/chat_template.jinja",
+    "tokenizer-compat/chat_template.json",
     "special_tokens_map.json",
     "added_tokens.json",
     "vocab.json",
@@ -237,11 +244,15 @@ pub(super) fn validate_config(dir: &Path, role: ModelRole) -> io::Result<()> {
                     | "qwen3_5_moe_text"
                     | "qwen4_exp"
                     | "qwen4_exp_text"
+                    | "qwen4"
+                    | "qwen4_text"
+                    | "qwen4_moe"
+                    | "qwen4_moe_text"
                     | "sensenova_loop"
                     | "sensenova_loop_text"
             ) {
                 return Err(invalid(format!(
-                    "unsupported target model_type '{}'; expected a Qwen 3.5/3.6/3.8 hybrid checkpoint; remote model code is never executed",
+                    "unsupported target model_type '{}'; expected a Qwen 3.5/3.6/3.8/4 hybrid checkpoint; remote model code is never executed",
                     crate::loader::sanitize_diag(kind)
                 )));
             }
@@ -335,7 +346,13 @@ pub(super) fn validate_checkpoint(
         return Ok(());
     }
     if role == ModelRole::Target {
-        validate_files(dir, &["tokenizer.json".into()])?;
+        // Qwen4 checkpoints may ship the BPE tokenizer under `tokenizer-compat/`
+        // while the root holds a native-encoder tokenizer (llama.cpp PR #33626).
+        let tok_rel = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
+            .into_iter()
+            .find(|&cand| names.contains(cand) || dir.join(cand).is_file())
+            .unwrap_or("tokenizer.json");
+        validate_files(dir, &[tok_rel.into()])?;
     }
     validate_files(dir, &weight_files(dir, names)?)?;
     // Parse headers and check tensor bounds, without loading weights into RAM or touching CUDA.

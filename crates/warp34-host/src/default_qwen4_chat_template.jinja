@@ -1,0 +1,186 @@
+{#- Qwen4 compatibility chat template (fallback when a checkpoint ships no usable
+    chat_template.jinja). Mirrors the Qwen4 protocol documented by the upstream
+    transformers qwen4/qwen4_moe configs and the Qwen4-35B-A3B template:
+      - compact reasoning: open-think + reasoning + close-think + content, no separators
+      - tool results are their own <|im_start|>tool turn
+      - Qwen3-Coder XML tool calls
+      - a leading system line "Reasoning effort is set to {effort}."
+      - effort set (xhigh, high, low, off); off renders an empty think block
+      - text-only tool-result runs are reordered to match their originating call
+    The checkpoint's own template takes precedence; this is a safety net verified
+    against the documented protocol, not a specific checkpoint. -#}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is none or content is undefined -%}
+        {{- '' -}}
+    {%- else -%}
+        {{- content | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is mapping and tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif tool is mapping and 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<' ~ 'tool_call>\n' ~ '<' ~ 'function=example_name>\n' ~ '<' ~ 'parameter=example_param>\nexample_value\n' ~ '<' ~ '/parameter>\n' ~ '<' ~ '/function>\n' -}}
+    {{- '<' ~ '/tool_call>\n\nRespond with only the tool_call block(s); do not include any other text.\n' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tc in tool_calls -%}
+        {{- '<' ~ 'tool_call>\n' -}}
+        {{- '<' ~ 'function=' ~ tc.function.name ~ '>\n' -}}
+        {%- if tc.function.arguments is mapping -%}
+            {%- for key, val in tc.function.arguments | items -%}
+                {{- '<' ~ 'parameter=' ~ key ~ '>\n' -}}
+                {%- if val is string -%}
+                    {{- val -}}
+                {%- else -%}
+                    {{- val | tojson -}}
+                {%- endif -%}
+                {{- '\n' ~ '<' ~ '/parameter>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<' ~ '/function>\n' -}}
+        {{- '<' ~ '/tool_call>' -}}
+        {{- '\n' if not loop.last else '' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{#- Resolve the reasoning effort. enable_thinking=false forces off; otherwise
+    reasoning_effort (default high) is clamped into the Qwen4 effort set using the
+    same table as `ChatTemplate::clamp_qwen4_effort` (kept identical so a
+    checkpoint template and this fallback render the same prompt). -#}
+{%- set effort = 'high' -%}
+{%- if enable_thinking is defined and enable_thinking is false -%}
+    {%- set effort = 'off' -%}
+{%- else -%}
+    {%- if reasoning_effort is defined and reasoning_effort is string -%}
+        {%- set re = reasoning_effort | lower -%}
+        {%- if re in ('xhigh', 'high', 'low', 'off') -%}
+            {%- set effort = re -%}
+        {%- elif re == 'none' -%}
+            {%- set effort = 'off' -%}
+        {%- elif re in ('minimal', 'medium', 'max') -%}
+            {%- set effort = 'low' if re == 'minimal' else ('xhigh' if re == 'max' else 'high') -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endif -%}
+{%- set thinking = effort != 'off' -%}
+{#- `preserve_thinking` defaults to true. When false, reasoning survives only on
+    and after the last user turn (the trailing tool run of that turn included),
+    matching the reference Qwen4 template. Independent of `thinking`: the
+    current turn's own reasoning must be kept even when thinking is off. -#}
+{%- set pt = preserve_thinking is not defined or preserve_thinking is none or preserve_thinking is true -%}
+{#- The effort line leads the first system turn; a caller `system` message (if
+    any) is merged into that same turn rather than emitted as a second one, so a
+    Qwen4 prompt has exactly one leading system header. System messages are
+    never tool results, so the original list decides. -#}
+{%- set ns_sys = namespace(first=true) -%}
+{%- set effort_line = 'Reasoning effort is set to ' ~ effort ~ '.' -%}
+{%- set has_system = messages | selectattr('role', 'equalto', 'system') | list | length > 0 -%}
+{%- if not has_system -%}
+    {{- '<|im_start|>system\n' ~ effort_line -}}
+    {%- if tools is defined and tools is sequence and tools | length > 0 -%}
+        {{- '\n\n' ~ render_tools(tools) -}}
+    {%- endif -%}
+    {{- '\n<|im_end|>\n' -}}
+{%- endif -%}
+{#- Reorder text-only tool-result runs to match the originating call order. -#}
+{%- set ns = namespace(msgs=[], call_ids=[], i=0, last_query=-1) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'assistant' and m.tool_calls is defined and m.tool_calls -%}
+        {%- set ns.call_ids = [] -%}
+        {%- for tc in m.tool_calls -%}
+            {%- if tc.id is defined and tc.id is string -%}
+                {%- set ns.call_ids = ns.call_ids + [tc.id] -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if m.role == 'tool' -%}
+        {%- set run = namespace(items=[], ok=true) -%}
+        {%- set j = namespace(k=ns.i) -%}
+        {%- for mm in messages[ns.i:] -%}
+            {%- if mm.role == 'tool' -%}
+                {%- set tid = mm.tool_call_id if mm.tool_call_id is defined else none -%}
+                {%- set match = namespace(pos=none) -%}
+                {%- for cid in ns.call_ids -%}
+                    {%- if tid is string and cid == tid and match.pos is none -%}
+                        {%- set match.pos = loop.index0 -%}
+                    {%- endif -%}
+                {%- endfor -%}
+                {%- if match.pos is not none -%}
+                    {%- set run.items = run.items + [{'pos': match.pos, 'm': mm}] -%}
+                {%- else -%}
+                    {%- set run.ok = false -%}
+                {%- endif -%}
+                {%- set j.k = j.k + 1 -%}
+            {%- else -%}
+                {%- break -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if run.ok and run.items | length > 0 -%}
+            {%- for it in run.items | sort(attribute='pos') -%}
+                {%- set ns.msgs = ns.msgs + [it.m] -%}
+            {%- endfor -%}
+        {%- else -%}
+            {%- for mm in messages[ns.i:j.k] -%}
+                {%- set ns.msgs = ns.msgs + [mm] -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- set ns.i = j.k -%}
+    {%- else -%}
+        {%- set ns.msgs = ns.msgs + [m] -%}
+        {%- set ns.i = ns.i + 1 -%}
+    {%- endif -%}
+{%- endfor -%}
+{#- Index of the last user turn in the reordered message list. -#}
+{%- for m in ns.msgs -%}
+    {%- if m.role == 'user' -%}
+        {%- set ns.last_query = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{#- Render the (possibly reordered) messages. -#}
+{%- for m in ns.msgs -%}
+    {%- if m.role == 'system' -%}
+        {%- if ns_sys.first -%}
+            {{- '<|im_start|>system\n' ~ effort_line ~ '\n' ~ render_content(m.content) -}}
+            {%- set ns_sys.first = false -%}
+        {%- else -%}
+            {{- '<|im_start|>system\n' ~ render_content(m.content) -}}
+        {%- endif -%}
+        {%- if tools is defined and tools is sequence and tools | length > 0 -%}
+            {{- '\n\n' ~ render_tools(tools) -}}
+        {%- endif -%}
+        {{- '\n<|im_end|>\n' -}}
+    {%- elif m.role == 'user' -%}
+        {{- '<|im_start|>user\n' ~ render_content(m.content) ~ '\n<|im_end|>\n' -}}
+    {%- elif m.role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- set rc = m.reasoning_content if m.reasoning_content is defined else none -%}
+        {%- if rc is string and (pt or loop.index0 >= ns.last_query) -%}
+            {{- '<think>' ~ rc ~ '</think>' -}}
+        {%- elif thinking -%}
+            {{- '<think></think>' -}}
+        {%- endif -%}
+        {{- render_content(m.content) -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {{- '\n' ~ render_tool_calls(m.tool_calls) -}}
+        {%- endif -%}
+        {{- '\n<|im_end|>\n' -}}
+    {%- elif m.role == 'tool' -%}
+        {{- '<|im_start|>tool\n' ~ render_content(m.content) ~ '\n<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt is defined and add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if not thinking -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}

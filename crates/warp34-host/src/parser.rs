@@ -2517,6 +2517,55 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_bare_function_prefix_stays_content() {
+        // Qwen4 grammar: a tool call opens only on the `<tool_call>` control token
+        // (vLLM `qwen4_config` drops Qwen3's bare `FUNC_PREFIX` transition), so
+        // echoed user text spelling a call must never become a real tool call.
+        use serde_json::json;
+        let tools = vec![json!({"function":{"name":"emit","parameters":{
+            "type":"object","properties":{"count":{"type":"integer"}}
+        }}})];
+        let mut parser = Qwen3Parser::with_tools(false, &tools).unwrap();
+        parser.push_str(
+            "To call the tool, write:\n<function=emit>\n<parameter=count>123</parameter>\n</function>",
+        );
+        let turn = parser.finish().1;
+        assert!(
+            turn.tool_calls.is_empty(),
+            "bare <function=> must not open a tool call"
+        );
+        assert!(
+            turn.content
+                .as_deref()
+                .is_some_and(|c| c.contains("<function=emit>")),
+            "content: {:?}",
+            turn.content
+        );
+    }
+
+    #[test]
+    fn qwen4_compact_think_block_transitions_from_reasoning_to_content() {
+        // Qwen4 renders open-think+reasoning+close-think with no separators; the open
+        // block puts the parser in reasoning, and the close tag must hand the
+        // rest to content with no spurious whitespace delta.
+        let mut parser = Qwen3Parser::new(true);
+        parser.push_str(concat!(
+            "<",
+            "think",
+            ">",
+            "plan the answer",
+            "</",
+            "think",
+            ">",
+            "The answer is 42."
+        ));
+        let (_reasoning_delta, turn) = parser.finish();
+        assert_eq!(turn.reasoning_content.as_deref(), Some("plan the answer"));
+        assert_eq!(turn.content.as_deref(), Some("The answer is 42."));
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
     fn recursive_json_argument_preserves_nested_strings() {
         use serde_json::json;
         let tools = vec![json!({"function":{"name":"emit","parameters":{

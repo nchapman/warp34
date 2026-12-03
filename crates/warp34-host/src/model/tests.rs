@@ -151,6 +151,50 @@ mod serving_capacity_tests {
     }
 
     #[test]
+    fn load_first_parsable_tokenizer_falls_through_to_compat() {
+        // Qwen4 layout: root tokenizer.json is a native-encoder file that the
+        // `tokenizers` crate cannot parse; the HF BPE lives under tokenizer-compat.
+        let dir = tempfile::tempdir().unwrap();
+        let compat_dir = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat_dir).unwrap();
+
+        let mut valid = Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        valid.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        valid.add_tokens(&[
+            tokenizers::AddedToken::from("hello", false),
+            tokenizers::AddedToken::from("world", false),
+        ]);
+        let compat_path = compat_dir.join("tokenizer.json");
+        valid.save(&compat_path, false).unwrap();
+
+        let root_path = dir.path().join("tokenizer.json");
+        std::fs::write(&root_path, b"{\"not\": \"a tokenizers crate file\"}").unwrap();
+
+        // Root exists but is unparseable: must fall through to the compat file
+        // instead of silently yielding no tokenizer.
+        let candidates = vec![root_path.clone(), compat_path.clone()];
+        let tok = super::load_first_parsable_tokenizer(&candidates)
+            .expect("compat tokenizer must be loaded");
+        assert_eq!(tok.encode("hello world", false).unwrap().get_ids().len(), 2);
+
+        // A parseable root tokenizer still wins (preference order is preserved).
+        let mut root_valid = Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        root_valid.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        root_valid.add_tokens(&[
+            tokenizers::AddedToken::from("root", false),
+            tokenizers::AddedToken::from("only", false),
+        ]);
+        root_valid.save(&root_path, false).unwrap();
+        let tok = super::load_first_parsable_tokenizer(&candidates).unwrap();
+        assert_eq!(tok.encode("root only", false).unwrap().get_ids().len(), 2);
+
+        // Nothing parses -> None (and the caller reports the failure).
+        std::fs::write(&root_path, b"broken").unwrap();
+        std::fs::write(&compat_path, b"broken").unwrap();
+        assert!(super::load_first_parsable_tokenizer(&candidates).is_none());
+    }
+
+    #[test]
     fn serving_budget_is_checked() {
         assert_eq!(serving_state_slots(1).unwrap(), 8);
         assert_eq!(serving_state_slots(2).unwrap(), 8);
