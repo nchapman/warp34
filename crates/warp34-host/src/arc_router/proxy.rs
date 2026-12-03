@@ -559,6 +559,16 @@ fn prepare_upstream_body(
                 let declares_effort = capabilities.is_some_and(|c| !c.effort_values.is_empty());
                 if declares_effort && !toggle_off {
                     obj.insert("reasoning_effort".to_string(), Value::String(effort));
+                } else if supports_reasoning && !toggle_off {
+                    // Reasoning models that declare no `effort` values (e.g. qwen3.8-max via
+                    // token-plan) still accept a `thinking_budget`. Bound it so a non-streaming
+                    // spill does not wait on an unbounded default thinking chain.
+                    let budget: u64 = match effort.as_str() {
+                        "low" => 1024,
+                        "medium" => 2048,
+                        _ => 4096,
+                    };
+                    obj.entry("thinking_budget").or_insert(Value::from(budget));
                 }
             }
             // Anthropic-native endpoints are rejected at config resolution; nothing to steer.

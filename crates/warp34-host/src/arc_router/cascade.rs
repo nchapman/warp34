@@ -70,23 +70,29 @@ research-grade difficulty.\n\
 Be conservative: when genuinely uncertain between two tiers, pick the higher one. Answer with \
 the single tier label.";
 
-/// Build the in-process `/v1/decisions` intake request for a task description.
+/// Build the in-process `/v1/decisions` intake request for a task description. Uses the adapter's
+/// `context` + `decisions` shape (a `choice` question over the three tiers).
 pub fn build_intake_request(task_text: &str) -> Value {
     json!({
-        "system": "You are a precise routing assessor. Answer only with the requested label.",
-        "questions": [{
+        "context": task_text,
+        "decisions": [{
             "id": "tier",
-            "prompt": format!("{TIERS_PROMPT}\n\nTask:\n{task_text}\n\nTier:"),
-            "candidates": ["LOCAL", "STANDARD", "FRONTIER"],
-            "kind": "candidate"
+            "type": "choice",
+            "instructions": format!(
+                "{TIERS_PROMPT}\nWhich tier should START this task? Choose the cheapest tier that can handle it well."
+            ),
+            "options": ["LOCAL", "STANDARD", "FRONTIER"]
         }]
     })
 }
 
-/// Parse the chosen tier from a `/v1/decisions` adapter response. Reads the highest-probability
-/// candidate for the `tier` question (`answers.tier.probabilities` or `.noul`/`.score` fallback).
+/// Parse the chosen tier from a `/v1/decisions` adapter response. Prefers the readout's `choice`
+/// label, then the highest-probability candidate, then a generation-model `noul`/`score` string.
 pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
     let ans = resp.get("answers")?.get("tier")?;
+    if let Some(choice) = ans.get("choice").and_then(Value::as_str) {
+        return Tier::parse(choice);
+    }
     if let Some(probs) = ans.get("probabilities").and_then(Value::as_object) {
         let best = probs
             .iter()
@@ -94,7 +100,6 @@ pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
         return Tier::parse(best.0);
     }
-    // Generation-model readout: a single label string.
     if let Some(label) = ans.get("noul").and_then(Value::as_str) {
         return Tier::parse(label);
     }
@@ -168,7 +173,7 @@ fn cloud_decision(
         target: RouteTarget::Cloud(Box::new(cloud_target(cand))),
         p_pass: input.struggle_score,
         local_p_pass: input.struggle_score,
-        reasoning_effort: "none".to_string(),
+        reasoning_effort: "high".to_string(),
         basis,
         pii_triggered: Vec::new(),
         latency_ms: 0.0,
@@ -268,6 +273,8 @@ mod tests {
         assert_eq!(parse_intake_tier(&resp), Some(Tier::Standard));
         let gen_resp = json!({"answers": {"tier": {"noul": "FRONTIER"}}});
         assert_eq!(parse_intake_tier(&gen_resp), Some(Tier::Frontier));
+        let choice = json!({"answers": {"tier": {"type": "choice", "choice": "STANDARD", "probabilities": {"LOCAL": 0.07, "STANDARD": 0.9, "FRONTIER": 0.03}}}});
+        assert_eq!(parse_intake_tier(&choice), Some(Tier::Standard));
         assert_eq!(parse_intake_tier(&json!({})), None);
     }
 

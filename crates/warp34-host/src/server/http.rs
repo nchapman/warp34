@@ -501,7 +501,11 @@ impl OpenAiServerState {
                 let s = weak
                     .upgrade()
                     .ok_or_else(|| "server state dropped".to_string())?;
-                super::decision_http::execute_systemone_json(&s, body)
+                // Mirror the `/v1/decisions` HTTP handler: normalize the adapter request
+                // (context/decisions -> state/questions) before the in-process readout.
+                let canonical = crate::decision::normalize_decisions_adapter_request(&body)
+                    .map_err(|e| format!("intake request normalize: {}", e.message))?;
+                super::decision_http::execute_systemone_json(&s, canonical)
                     .await
                     .map_err(|(status, json)| {
                         format!("intake decision readout {status}: {}", json.0)
