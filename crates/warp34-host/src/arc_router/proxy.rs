@@ -572,32 +572,43 @@ fn prepare_upstream_body(
                 let declares_effort = capabilities.is_some_and(|c| !c.effort_values.is_empty());
                 if declares_effort && !toggle_off {
                     obj.insert("reasoning_effort".to_string(), Value::String(effort));
-                } else if wire_model.to_ascii_lowercase().contains("qwen")
-                    && capabilities.is_some_and(|c| c.supports_reasoning && !c.supports_toggle)
-                    && !toggle_off
-                {
-                    // Qwen thinking models accept a `thinking_budget` even when models.dev lists no
-                    // effort values (e.g. qwen3.8-max via token-plan). Bound it so a non-streaming
-                    // spill does not wait on an unbounded default thinking chain. The budget is
-                    // independent of `max_tokens` (which caps the answer, not the thinking chain).
-                    // Non-qwen / unknown / toggle-only gateways are left untouched to avoid 400s on
-                    // unrecognized fields.
-                    let default_budget: u64 = match effort.as_str() {
-                        "low" => 1024,
-                        "medium" => 2048,
-                        _ => 4096,
-                    };
-                    // Ceiling mirrors the local effort-budget cap so a caller cannot force an
-                    // arbitrarily long (billable) upstream thinking chain.
-                    let budget = caller_thinking_budget
-                        .unwrap_or(default_budget)
-                        .clamp(1, 32768);
-                    obj.entry("thinking_budget").or_insert(Value::from(budget));
                 }
             }
             // Anthropic-native endpoints are rejected at config resolution; nothing to steer.
             WireDialect::AnthropicNative => {}
         }
+    }
+
+    // Qwen thinking models on OpenAiChatCompat gateways accept `thinking_budget` but ignore
+    // `reasoning_effort`, so bound the thinking chain explicitly. This runs even when the caller
+    // set other reasoning controls: the local-extension strip above removed the caller's original
+    // budget key, so an explicit budget must be re-forwarded here rather than silently dropped.
+    // `0` disables thinking; the 32768 ceiling caps billable upstream thinking. The budget is
+    // independent of `max_tokens` (which caps the answer, not the thinking chain). Non-qwen /
+    // toggle-only / effort-declaring gateways are left untouched to avoid 400s on unknown fields.
+    if dialect == WireDialect::OpenAiChatCompat
+        && wire_model.to_ascii_lowercase().contains("qwen")
+        && capabilities.is_some_and(|c| {
+            c.supports_reasoning && !c.supports_toggle && c.effort_values.is_empty()
+        })
+        && obj.get("thinking_budget").is_none()
+    {
+        let budget = match caller_thinking_budget {
+            Some(explicit) => explicit.clamp(0, 32768),
+            None => {
+                let eff = obj
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .or(selected_effort)
+                    .unwrap_or("medium");
+                match eff {
+                    "low" | "none" => 1024u64,
+                    "medium" => 2048,
+                    _ => 4096,
+                }
+            }
+        };
+        obj.insert("thinking_budget".to_string(), Value::from(budget));
     }
 
     if obj.get("stream").and_then(Value::as_bool) == Some(true) {
@@ -1156,6 +1167,54 @@ mod tests {
             Some(&qwen_caps),
         );
         assert_eq!(huge["thinking_budget"], 32768);
+
+        // Regression: an explicit caller budget must survive even when the caller also sets a
+        // reasoning control (the local-extension strip removes the budget key; it must be
+        // re-forwarded, not silently dropped because `caller_set_reasoning` is true).
+        let mut budget_plus_effort = serde_json::json!({
+            "model": "router",
+            "thinking_budget": 768,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut budget_plus_effort,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(budget_plus_effort["thinking_budget"], 768);
+
+        // An explicit `0` disables thinking and is preserved (not clamped up to 1).
+        let mut zero = serde_json::json!({
+            "model": "router",
+            "thinking_budget": 0,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut zero,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(zero["thinking_budget"], 0);
+
+        // A caller reasoning control without a budget still gets a bounded default (not unbounded).
+        let mut effort_only = serde_json::json!({
+            "model": "router",
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut effort_only,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(effort_only["thinking_budget"], 1024);
     }
 
     #[test]

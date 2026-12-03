@@ -462,15 +462,13 @@ impl ArcRouter {
         let task_text = canonical
             .blocks
             .iter()
-            .filter(|b| b.role == "user")
-            .last()
+            .rfind(|b| b.role == "user")
             .map(|b| b.content.clone())
             .unwrap_or_default();
         let prior_assistant = canonical
             .blocks
             .iter()
-            .filter(|b| b.role == "assistant")
-            .last()
+            .rfind(|b| b.role == "assistant")
             .map(|b| b.content.clone());
         let event = canonical.event;
         // Intake fires on each task boundary (opening request or a new human turn), not on agent
