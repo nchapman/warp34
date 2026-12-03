@@ -23,7 +23,7 @@ pub(super) fn http_error(endpoint: &str, status: u16) {
     );
 }
 
-/// One content-free JSON line per ARC-1.0 routing decision (local and cloud spillover alike).
+/// One content-free JSON line per cascade routing decision (local and cloud spillover alike).
 ///
 /// Local inference already emits `inference.turn_end`, but cloud-proxied turns otherwise leave
 /// no trace in the logs, and per-request `local_p_pass` / `basis` / `turn_event` scores only
@@ -113,7 +113,6 @@ fn arc_route_record(
         "has_images": has_images,
         "warm_local_kv": warm_local_kv,
         "session_key": session_key,
-        "pii_triggered": decision.pii_triggered,
         "router_latency_ms": (decision.latency_ms * 100.0).round() / 100.0,
         "upstream_status": upstream_status,
         "upstream_error": upstream_error,
@@ -554,8 +553,7 @@ mod tests {
             p_pass: 0.5657123,
             local_p_pass: 0.5657123,
             reasoning_effort: "medium".into(),
-            basis: RoutingBasis::CascadeObservationSpill,
-            pii_triggered: vec!["email".into()],
+            basis: RoutingBasis::CascadeLocal,
             latency_ms: 5.14159,
         };
         let row = arc_route_record(
@@ -578,7 +576,7 @@ mod tests {
         assert_eq!(row["api"], "chat");
         assert_eq!(row["target"], "local");
         assert!(row["cloud_model"].is_null());
-        assert_eq!(row["basis"], "cascade_observation_spill");
+        assert_eq!(row["basis"], "cascade_local");
         assert_eq!(row["p_pass"], 0.5657);
         assert_eq!(row["local_p_pass"], 0.5657);
         assert_eq!(row["turn_event"], "tool_result");

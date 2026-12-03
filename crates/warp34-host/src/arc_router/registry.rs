@@ -1,4 +1,4 @@
-//! `models.dev` provider & model registry for zero-ceremony ARC-1.0 cloud routing.
+//! `models.dev` provider & model registry for zero-ceremony cascade cloud routing.
 //!
 //! Fetches and caches `https://models.dev/api.json` at `~/.cache/warp34/models.dev.json`
 //! (24h TTL, offline-safe) so users can write `--router-cloud-models provider/model` (e.g.
@@ -70,7 +70,7 @@ impl Default for ModelCapabilities {
 }
 
 impl ModelCapabilities {
-    /// Clamps an ARC-selected effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) to the
+    /// Clamps a cascade-selected effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) to the
     /// nearest supported effort value declared in `models.dev`, or returns `effort` unchanged when
     /// the model does not publish an explicit effort list.
     ///
@@ -682,7 +682,7 @@ impl ModelsDevRegistry {
     }
 }
 
-/// Infers the generalized remote ARC-1.0 archetype (`"standard"` or `"frontier"`) from live
+/// Infers the generalized remote cascade archetype (`"standard"` or `"frontier"`) from live
 /// `models.dev` USD/Mtok output pricing when no explicit `standard=`/`sonnet=` or
 /// `frontier=`/`opus=` prefix or model name token was supplied.
 pub fn infer_tier_from_prices(prices: [f64; 4]) -> &'static str {

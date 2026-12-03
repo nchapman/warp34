@@ -146,6 +146,26 @@ pressure can block new requests even while KV capacity remains available.
 - `warp34_model_info{model,tp_size,kv_format,speculation} 1`, `warp34_uptime_seconds`,
   and `warp34_status{state="ready|unhealthy|stopping"}` provide bounded operational context.
 
+### Cascade router
+
+When `--router` is enabled, the cascade router emits Prometheus counters (all prefixed
+`warp34_arc_router_`) and a JSON `arc_router` block:
+
+- `warp34_arc_router_requests_total`, `..._local_total`, `..._cloud_total`: total routed requests
+  and the local/cloud split.
+- `..._intake_cloud_total`: requests sent to cloud by intake tier assessment.
+- `..._observation_spill_total`: requests escalated to cloud by lexical struggle observation.
+- `..._effort_total{effort="none|low|medium|high"}`: requests by cascade-selected reasoning effort.
+- `..._latency_ms_mean`: mean routing decision latency (ms).
+- `..._fallbacks_total`: fail-open fallbacks to local; `..._cloud_errors_total`: upstream cloud
+  proxy errors.
+
+The JSON `arc_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
+`intake_cloud_requests`, `observation_spill_requests`, `effort_none/low/medium/high`,
+`mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
+spend. Each routed request also logs a content-free `arc.route` line (target, basis, effort, latency,
+upstream status) — see [Per-turn Docker logs](#per-turn-docker-logs).
+
 ## Dashboard behavior
 
 The dashboard polls JSON every two seconds with one in-flight request and a five-second

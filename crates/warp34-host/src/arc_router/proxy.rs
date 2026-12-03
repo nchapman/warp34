@@ -453,7 +453,7 @@ fn sanitize_cross_model_history(body: &mut Value, capabilities: Option<&ModelCap
     }
 }
 
-/// Rewrites `"model"`, strips warp34-local extension fields, forwards ARC's Stage-2
+/// Rewrites `"model"`, strips warp34-local extension fields, forwards the cascade's
 /// `reasoning_effort` when the caller did not specify an explicit reasoning control, and enables
 /// `stream_options.include_usage` for streaming OpenAI-compatible Chat requests.
 fn prepare_upstream_body(
@@ -500,7 +500,7 @@ fn prepare_upstream_body(
         obj.remove("top_k");
     }
 
-    // Forward ARC's Stage-2 reasoning effort when the caller omitted explicit reasoning
+    // Forward the cascade's reasoning effort when the caller omitted explicit reasoning
     // controls and the target cloud model supports reasoning. OpenRouter-style callers may
     // pass `"reasoning": {"summary": "auto"}` without an `"effort"`, so inspect concrete
     // control keys rather than treating any `"reasoning"` object as an explicit override.
@@ -696,7 +696,7 @@ impl UpstreamProxy {
     ///
     /// The key is scoped per upstream `wire_model`: OpenCode Go binds a session to the model (and
     /// connection) that first used it and rejects reuse across models with `400 "Responses
-    /// continuation requires its original connection and model"`. ARC-1.0 may spill different turns
+    /// continuation requires its original connection and model"`. The cascade may spill different turns
     /// of one conversation to different cloud tiers (`standard` vs `frontier`), so the same
     /// conversation must present a distinct upstream session per cloud model.
     fn opencode_session_header(
@@ -1179,7 +1179,7 @@ mod tests {
         assert_eq!(openai_chat["reasoning_effort"], "medium");
 
         // OpenRouter Chat preserves a caller `"reasoning": {"summary": ...}` object while
-        // merging ARC's Stage-2 `"effort"`.
+        // merging the cascade's `"effort"`.
         let mut or_summary = serde_json::json!({
             "model": "router",
             "messages": [{"role": "user", "content": "solve"}],

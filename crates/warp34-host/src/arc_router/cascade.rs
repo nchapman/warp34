@@ -175,7 +175,6 @@ fn local_decision(input: &CascadeInput<'_>, basis: RoutingBasis) -> RoutingDecis
         local_p_pass: input.struggle_score,
         reasoning_effort: input.local_base_effort.clone(),
         basis,
-        pii_triggered: Vec::new(),
         latency_ms: 0.0,
     }
 }
@@ -203,7 +202,6 @@ fn cloud_decision(
         local_p_pass: input.struggle_score,
         reasoning_effort: "high".to_string(),
         basis,
-        pii_triggered: Vec::new(),
         latency_ms: 0.0,
     }
 }

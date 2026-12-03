@@ -214,6 +214,34 @@ qualification procedure, not a claim that the repository configures a supervisor
 or that the hard-stop rehearsal has already passed. In-memory Responses history
 is lost on restart; a partially delivered stream cannot be transparently retried.
 
+## Hybrid local/cloud routing (`--router`)
+
+`serve --router` enables the in-process **cascade router** (no extra GPU model). It routes each
+request to the local workhorse or a configured cloud model and is the only router policy
+(`--router-policy cascade`; any other value is rejected — the ARC `P(pass)` policies were removed).
+
+- **Intake** — on each task boundary (the opening request or a new human turn) the loaded model
+  self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision
+  readout, using the latest user request with the prior assistant response as truncated context.
+- **Observation** — a GPU-free lexical struggle scorer over exposed assistant reasoning escalates a
+  held-local session to cloud when it crosses the operating point.
+- **Sticky hold** — a cloud hold persists only across agent tool-loop (`ToolResult`) continuations
+  (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
+  chat returns to local.
+
+Cloud candidates are configured with `--router-cloud-models` (e.g.
+`openrouter/anthropic/claude-sonnet-4.6,openrouter/anthropic/claude-opus-4.6`, or
+`alibaba-token-plan/qwen3.8-max`); endpoints, pricing, and the `standard`/`frontier` tier are resolved
+via [`models.dev`](https://models.dev/). `--router-cloud-urls` adds custom OpenAI-compatible endpoints.
+Bare `--router` stays local-only (no cloud spend). Spillover is **Chat-Completions-only**: cloud-bound
+`/v1/messages` and `/v1/responses` fail fast with an ingress-shaped `503`.
+
+Point clients at the `"<model>-router"` alias. Every routed response carries `x-warp34-route*`
+transparency headers (`x-warp34-route`, `x-warp34-route-basis`, `x-warp34-route-latency-ms`); bases
+include `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`, `session_held`,
+and `cascade_local`. PII pinning was dropped with the old ARC head — prompt content ships to
+configured cloud providers unguarded, so only configure providers you trust.
+
 ## CLI scope and intentional omissions
 
 The deployment settings (`--api-key`, `--api-key-env`, `--no-webui`,

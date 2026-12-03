@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(feature = "cuda")]
-/// One sequence in a ragged ARC-1.0 encoder micro-batch.
+/// One sequence in a ragged encoder micro-batch.
 pub struct EncoderBatchItem<'a> {
     pub tokens: &'a [i32],
     pub start_offset: usize,

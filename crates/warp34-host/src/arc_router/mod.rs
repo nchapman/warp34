@@ -590,7 +590,6 @@ mod tests {
             local_p_pass: 0.8,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
-            pii_triggered: Vec::new(),
             latency_ms: 1.5,
         };
         metrics.record(&make("none"));

@@ -309,10 +309,10 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
             "total_requests": int(ar_after.get("total_requests", 0)) - int(ar_before.get("total_requests", 0)),
             "local_requests": int(ar_after.get("local_requests", 0)) - int(ar_before.get("local_requests", 0)),
             "cloud_requests": int(ar_after.get("cloud_requests", 0)) - int(ar_before.get("cloud_requests", 0)),
-            "warm_kv_stayed_local": int(ar_after.get("warm_kv_stayed_local", 0))
-            - int(ar_before.get("warm_kv_stayed_local", 0)),
-            "pii_pinned_requests": int(ar_after.get("pii_pinned_requests", 0))
-            - int(ar_before.get("pii_pinned_requests", 0)),
+            "intake_cloud_requests": int(ar_after.get("intake_cloud_requests", 0))
+            - int(ar_before.get("intake_cloud_requests", 0)),
+            "observation_spill_requests": int(ar_after.get("observation_spill_requests", 0))
+            - int(ar_before.get("observation_spill_requests", 0)),
             "effort": {
                 "none": int(ar_after.get("effort_none", 0)) - int(ar_before.get("effort_none", 0)),
                 "low": int(ar_after.get("effort_low", 0)) - int(ar_before.get("effort_low", 0)),

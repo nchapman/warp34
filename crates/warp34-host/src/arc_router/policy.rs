@@ -244,7 +244,6 @@ pub struct RoutingDecision {
     pub local_p_pass: f64,
     pub reasoning_effort: String,
     pub basis: RoutingBasis,
-    pub pii_triggered: Vec<String>,
     pub latency_ms: f64,
 }
 

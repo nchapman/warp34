@@ -22,7 +22,7 @@ pub struct ArcRoleBlock {
 }
 
 impl ArcRoleBlock {
-    /// Returns the exact ChatML-framed role block text fed to the ARC encoder tokenizer.
+    /// Returns the exact ChatML-framed role block text fed to the encoder tokenizer.
     pub fn serialized(&self) -> String {
         format!("<|im_start|>{}\n{}<|im_end|>\n", self.role, self.content)
     }
@@ -40,7 +40,7 @@ pub enum TurnEvent {
     ToolResult,
 }
 
-/// Serialized ARC-1.0 encoder input plus lightweight metadata extracted from the request.
+/// Serialized cascade router input plus lightweight metadata extracted from the request.
 #[derive(Debug, Clone)]
 pub struct SerializedArcInput {
     pub blocks: Vec<ArcRoleBlock>,
@@ -597,8 +597,8 @@ pub fn serialize_request(protocol: ApiProtocol, raw: &Value) -> SerializedArcInp
 }
 
 /// Like [`serialize_request`], but optionally prepends hydrated OpenAI Chat `prior_chat_messages`
-/// (e.g. from `ResponseStore::get_history` on `previous_response_id` continuations) so Stage-2
-/// effort, PII detection, token count, and `TurnEvent` see the full conversation.
+/// (e.g. from `ResponseStore::get_history` on `previous_response_id` continuations) so reasoning
+/// effort, token count, and `TurnEvent` see the full conversation.
 pub fn serialize_request_with_prior_history(
     protocol: ApiProtocol,
     raw: &Value,
@@ -748,17 +748,6 @@ pub fn derive_prefix_session_key_from_serialized(
     Some((key, has_assistant_turn))
 }
 
-/// Derives a collision-resistant 128-bit fallback session key (`pfx:<32-hex>`) from the
-/// conversation's opening prefix (leading `system` + first `user` block) for clients that do not
-/// send an explicit `X-Session-ID` header.
-///
-/// Also returns `has_assistant_turn` so callers only treat the derived key as a warm local KV
-/// continuation on multi-turn follow-ups (never on turn 0 of an independent identical prompt).
-pub fn derive_prefix_session_key(protocol: ApiProtocol, raw: &Value) -> Option<(String, bool)> {
-    let serialized = serialize_request(protocol, raw);
-    derive_prefix_session_key_from_serialized(&serialized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,12 +775,21 @@ mod tests {
             ]
         });
 
-        let (k0, has_asst0) =
-            derive_prefix_session_key(ApiProtocol::OpenAiChat, &t0).expect("t0 key");
-        let (k1, has_asst1) =
-            derive_prefix_session_key(ApiProtocol::OpenAiChat, &t1).expect("t1 key");
-        let (k_other, _) =
-            derive_prefix_session_key(ApiProtocol::OpenAiChat, &other).expect("other key");
+        let (k0, has_asst0) = derive_prefix_session_key_from_serialized(&serialize_request(
+            ApiProtocol::OpenAiChat,
+            &t0,
+        ))
+        .expect("t0 key");
+        let (k1, has_asst1) = derive_prefix_session_key_from_serialized(&serialize_request(
+            ApiProtocol::OpenAiChat,
+            &t1,
+        ))
+        .expect("t1 key");
+        let (k_other, _) = derive_prefix_session_key_from_serialized(&serialize_request(
+            ApiProtocol::OpenAiChat,
+            &other,
+        ))
+        .expect("other key");
 
         assert!(k0.starts_with("pfx:"));
         assert_eq!(k0.len(), 36);

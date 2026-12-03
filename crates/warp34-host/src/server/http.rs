@@ -1412,7 +1412,7 @@ enum ArcRouteOutcome {
     Local(crate::arc_router::policy::RoutingDecision),
 }
 
-/// Returns `true` when the request `"model"` targets the ARC-1.0 router (`*-router`, `*/router`,
+/// Returns `true` when the request `"model"` targets the cascade router (`*-router`, `*/router`,
 /// or a canonical router alias `router` / `auto` / `arc` / `arc-router`). Requests matching the
 /// served `base_model` name itself (even if it happens to end in `-router`) or any non-router name
 /// return `false` and run local-only.
@@ -1473,7 +1473,7 @@ impl OpenAiServerState {
         if bypass_header {
             return passthrough(explicit_session_key);
         }
-        // Only invoke ARC-1.0 when the caller targets a router model (`*-router` / `router` /
+        // Only invoke the cascade when the caller targets a router model (`*-router` / `router` /
         // `auto` / `arc`); requests for the base local model or a LoRA adapter run local-only.
         let Some(req_model) = body.get("model").and_then(Value::as_str) else {
             return passthrough(explicit_session_key);
@@ -1686,7 +1686,7 @@ impl OpenAiServerState {
         }
 
         // Local target: commit hold, rewrite virtual `"router"` / `"auto"` model aliases to the
-        // served local model, and apply Stage-2 reasoning effort when the caller didn't specify one.
+        // served local model, and apply cascade reasoning effort when the caller didn't specify one.
         super::request_log::arc_route(
             api_str,
             &log_model,
@@ -1782,7 +1782,7 @@ impl OpenAiServerState {
                 crate::arc_router::input::ApiProtocol::AnthropicMessages => {
                     // Per Anthropic's Messages spec, omitting `thinking` disables thinking on
                     // hybrid models; on mandatory-thinking local models (`requires_thinking`),
-                    // forward ARC's Stage-2 effort via `output_config.effort` unless `tool_choice`
+                    // forward the cascade's effort via `output_config.effort` unless `tool_choice`
                     // forces immediate tool use (`"any"` / `"tool"`).
                     if requires_thinking && !is_forced_anthropic_tool {
                         let eff = crate::chatml::ChatTemplate::clamp_mandatory_effort(
@@ -3950,7 +3950,6 @@ mod tests {
             local_p_pass: 0.72,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
-            pii_triggered: Vec::new(),
             latency_ms: 1.5,
         };
 

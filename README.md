@@ -192,7 +192,7 @@ Common flags (`--tp 2`, `--draft-model`, `--lora-modules`, `--api-key-env`, `--o
 
 ### Hybrid Local/Cloud Routing (`--router`)
 
-`warp34 serve` includes an optional in-process hybrid router powered by [Rayline's ARC-1.0](https://huggingface.co/rayline-ai/ARC-1.0) ([technical report](https://static.rayline.ai/rayline/reports/arc/latest)), quantized to `W4A16-HGPTQ` (`~300 MiB` VRAM, ~8–15 ms). It keeps easy, warm-KV, or PII-bearing turns on your local GPU, selects adaptive reasoning effort, and spills hard turns to cloud models using live pricing and endpoints auto-detected via [`models.dev`](https://models.dev/):
+`warp34 serve` includes an optional in-process **cascade router** with no extra GPU model. On each new task the loaded workhorse self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision readout, and a GPU-free lexical struggle scorer (TF-IDF + logistic regression over exposed reasoning, cross-validated fail-AUC `0.769`) escalates a held-local session to cloud when it goes off-track. Easy turns stay on your local GPU; hard turns spill to cloud models using live pricing and endpoints auto-detected via [`models.dev`](https://models.dev/):
 
 ```sh
 OPENROUTER_API_KEY=... \
@@ -200,10 +200,10 @@ warp34 serve nchapman/Ternary-Bonsai-2.5-27B-warp34 --router \
   --router-cloud-models openrouter/anthropic/claude-sonnet-4.6,openrouter/anthropic/claude-opus-4.6
 ```
 
-Point any client at `"model": "router"` and track per-model splits and live cloud spend on the `/` dashboard. Bare `--router` (without `--router-cloud-models`) defaults to local-only adaptive reasoning effort so no cloud spend occurs unless you explicitly configure cloud models (or pass `--router-cloud-models auto`).
+Point any client at the router model alias (`"<model>-router"`) and track per-model splits and live cloud spend on the `/` dashboard. Bare `--router` (without `--router-cloud-models`) stays local-only, so no cloud spend occurs unless you explicitly configure cloud models (or pass `--router-cloud-models auto`). Intake re-assesses on each new human turn (with the prior assistant response as context), and the sticky cloud hold applies only within an agent tool-loop — so a trivial follow-up in a long-lived chat returns to local instead of riding cloud forever.
 
-- **Best fit:** Multi-turn coding agents (DeepSWE, Terminal-Bench, SWE-bench), STEM reasoning QA (GPQA Diamond), multimodal vision QA (MMMU-Pro), and PII-sensitive local pinning.
-- **Limitations:** ARC-1.0 is trained primarily on agent trajectories and tasks with verifiable outcomes—per Rayline's evaluations it is weaker on stateful non-coding tool-use (e.g. Tau3 Banking) and does not target open-ended creative writing or general chat. Cloud spillover currently forwards same-protocol requests (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) without cross-protocol translation.
+- **Best fit:** Multi-turn coding agents (DeepSWE, Terminal-Bench, SWE-bench), STEM reasoning QA (GPQA Diamond), and multimodal vision QA (MMMU-Pro).
+- **Limitations:** The struggle signal marks *hard* tasks, not necessarily *rescuable* ones; the frontier cloud rescue ceiling on genuine local failures is still being measured. Cloud spillover is **Chat-Completions-only** (`/v1/chat/completions`); cloud-bound `/v1/messages` and `/v1/responses` fail fast with an ingress-shaped `503` rather than spilling. PII pinning was dropped with the old ARC head — prompt content ships to configured cloud providers unguarded, so only configure cloud providers you trust.
 
 ---
 

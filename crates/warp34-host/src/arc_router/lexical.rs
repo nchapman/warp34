@@ -88,14 +88,6 @@ impl StruggleModel {
                 .sum::<f64>();
         sigmoid(z)
     }
-
-    /// Whether the score crosses an exported operating point (e.g. `"p80"`, `"p90"`).
-    pub fn flags(&self, text: &str, operating_point: &str) -> bool {
-        match self.thresholds.get(operating_point) {
-            Some(opt) => self.score(text) >= opt.threshold,
-            None => false,
-        }
-    }
 }
 
 fn sigmoid(z: f64) -> f64 {
