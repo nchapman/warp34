@@ -377,6 +377,14 @@ pub enum RoutingBasis {
     UtilityLocal,
     /// Spilled over to best cloud model under `V * P(pass) - expected_cost`.
     CloudSpillover,
+    /// Cascade intake: the workhorse self-assessed the task as LOCAL-capable.
+    CascadeIntakeLocal,
+    /// Cascade intake: the workhorse self-assessed the task as needing a cloud tier.
+    CascadeIntakeCloud,
+    /// Cascade observation: lexical struggle crossed the bar; escalated a local session.
+    CascadeObservationSpill,
+    /// Cascade default: local (no intake tier, no struggle escalation).
+    CascadeLocal,
 }
 
 impl RoutingBasis {
@@ -390,6 +398,10 @@ impl RoutingBasis {
             Self::LocalFirst => "local_first",
             Self::UtilityLocal => "utility_local",
             Self::CloudSpillover => "cloud_spillover",
+            Self::CascadeIntakeLocal => "cascade_intake_local",
+            Self::CascadeIntakeCloud => "cascade_intake_cloud",
+            Self::CascadeObservationSpill => "cascade_observation_spill",
+            Self::CascadeLocal => "cascade_local",
         }
     }
 }

@@ -7,6 +7,7 @@
 //! - Native KV-cache boundary awareness (stays local when local prefix cache is warm)
 //! - Zero-config OpenRouter / Anthropic / OpenAI / custom HTTP spillover proxy
 
+pub mod cascade;
 pub mod encoder;
 pub mod heads;
 pub mod input;
