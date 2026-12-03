@@ -468,9 +468,19 @@ fn prepare_upstream_body(
         return;
     };
     obj.insert("model".to_string(), Value::String(wire_model.to_string()));
-    // Preserve a caller-set thinking budget before local extensions are stripped so a
-    // budget-capable upstream can honor it instead of the effort-derived default.
-    let caller_thinking_budget = obj.get("thinking_budget").and_then(Value::as_u64);
+    // Capture the caller's explicit thinking budget (same alias precedence as the local path,
+    // `resolve_chat_reasoning_budget`) before local extensions are stripped, so a budget-capable
+    // upstream honors it instead of the effort-derived default. `-1` (unlimited) falls back to the
+    // bounded default rather than an unbounded cloud thinking chain.
+    let caller_thinking_budget = obj
+        .get("thinking_token_budget")
+        .or_else(|| obj.get("reasoning_budget_tokens"))
+        .or_else(|| obj.get("thinking_budget_tokens"))
+        .or_else(|| obj.get("reasoning").and_then(|r| r.get("max_tokens")))
+        .or_else(|| obj.get("thinking_budget"))
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .map(|n| n as u64);
     for local_ext in [
         "chat_template_kwargs",
         "thinking_budget",
@@ -577,7 +587,11 @@ fn prepare_upstream_body(
                         "medium" => 2048,
                         _ => 4096,
                     };
-                    let budget = caller_thinking_budget.unwrap_or(default_budget).max(1);
+                    // Ceiling mirrors the local effort-budget cap so a caller cannot force an
+                    // arbitrarily long (billable) upstream thinking chain.
+                    let budget = caller_thinking_budget
+                        .unwrap_or(default_budget)
+                        .clamp(1, 32768);
                     obj.entry("thinking_budget").or_insert(Value::from(budget));
                 }
             }
@@ -1112,10 +1126,10 @@ mod tests {
         );
         assert!(toggle.get("thinking_budget").is_none());
 
-        // A caller-set thinking budget is honored over the effort-derived default.
+        // A caller-set budget via the documented local alias is honored over the default.
         let mut caller = serde_json::json!({
             "model": "router",
-            "thinking_budget": 512,
+            "thinking_token_budget": 512,
             "messages": [{"role": "user", "content": "hi"}]
         });
         prepare_upstream_body(
@@ -1126,6 +1140,22 @@ mod tests {
             Some(&qwen_caps),
         );
         assert_eq!(caller["thinking_budget"], 512);
+        assert!(caller.get("thinking_token_budget").is_none());
+
+        // An oversized caller budget is clamped to the absolute ceiling (cost-amplification guard).
+        let mut huge = serde_json::json!({
+            "model": "router",
+            "thinking_budget": 1_000_000_000u64,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut huge,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(huge["thinking_budget"], 32768);
     }
 
     #[test]
