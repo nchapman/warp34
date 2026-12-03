@@ -490,6 +490,36 @@ impl OpenAiServerState {
         }
     }
 
+    /// Attach the cascade intake assessor: the loaded model's in-process decision readout
+    /// (`/v1/decisions` semantics), so intake self-assessment runs internally with no HTTP and no
+    /// extra model. A `Weak` self-reference avoids a state -> router -> assessor -> state cycle.
+    pub fn attach_cascade_intake_assessor(self: &Arc<Self>) {
+        let Some(router) = &self.arc_router else {
+            return;
+        };
+        if !matches!(
+            router.policy(),
+            crate::arc_router::policy::RoutingPolicy::Cascade { .. }
+        ) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let assessor: crate::arc_router::cascade::IntakeAssessor = Arc::new(move |body| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let s = weak
+                    .upgrade()
+                    .ok_or_else(|| "server state dropped".to_string())?;
+                super::decision_http::execute_systemone_json(&s, body)
+                    .await
+                    .map_err(|(status, json)| {
+                        format!("intake decision readout {status}: {}", json.0)
+                    })
+            })
+        });
+        router.set_intake_assessor(assessor);
+    }
+
     pub fn resolve_request_lora(
         &self,
         req_model: Option<&str>,

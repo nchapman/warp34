@@ -20,11 +20,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use cascade::{
+    CascadeInput, IntakeAssessor, build_intake_request, decide_cascade, extract_reasoning,
+    parse_intake_tier,
+};
 use encoder::ArcEncoderWorker;
 use heads::ArcHeads;
 use input::{
-    ApiProtocol, SerializedArcInput, derive_prefix_session_key_from_serialized, serialize_request,
+    ApiProtocol, SerializedArcInput, TurnEvent, derive_prefix_session_key_from_serialized,
+    serialize_request,
 };
+use lexical::StruggleModel;
 use policy::{
     CloudCandidate, DecideInput, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
     RoutingPolicy, decide, infer_local_profile, is_local_only_cloud_filter,
@@ -54,6 +60,9 @@ pub struct ArcRouterConfig {
     pub local_base_effort: String,
     pub pin_pii_classes: HashSet<String>,
     pub offline: bool,
+    /// Optional override for the lexical struggle model artifact; defaults to the embedded
+    /// `struggle_model.json` exported from quant-lab. Used only by the `Cascade` policy.
+    pub struggle_model_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -293,6 +302,12 @@ pub struct ArcRouter {
     session_holds: Mutex<SessionHoldMap>,
     proxy: Option<UpstreamProxy>,
     metrics: Arc<RouterMetrics>,
+    /// Cascade observation: lexical struggle model + escalation threshold (Cascade policy only).
+    struggle_model: Option<StruggleModel>,
+    struggle_threshold: f64,
+    /// Cascade intake: server-supplied in-process decision-readout closure (attached after the
+    /// server state exists). `RwLock` because `route_*` takes `&self`.
+    intake_assessor: std::sync::RwLock<Option<IntakeAssessor>>,
 }
 
 fn proto_index(protocol: ApiProtocol) -> usize {
@@ -365,6 +380,23 @@ impl ArcRouter {
             ]
         };
         let encoder = ArcEncoderWorker::spawn(&cfg.model_dir, cfg.device_id)?;
+        // Cascade: load the lexical struggle model and resolve the escalation threshold from the
+        // chosen operating point. Other policies skip the model entirely.
+        let (struggle_model, struggle_threshold) =
+            if let RoutingPolicy::Cascade { operating_point } = &cfg.policy {
+                let model = match &cfg.struggle_model_path {
+                    Some(p) => StruggleModel::load(p)?,
+                    None => StruggleModel::from_json(include_str!("struggle_model.json"))?,
+                };
+                let threshold = model
+                    .thresholds
+                    .get(*operating_point)
+                    .map(|o| o.threshold)
+                    .unwrap_or(0.53);
+                (Some(model), threshold)
+            } else {
+                (None, 0.53)
+            };
         Ok(Self {
             encoder,
             heads: Arc::new(heads),
@@ -379,7 +411,18 @@ impl ArcRouter {
             session_holds: Mutex::new(SessionHoldMap::default()),
             proxy,
             metrics: Arc::new(RouterMetrics::default()),
+            struggle_model,
+            struggle_threshold,
+            intake_assessor: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Attach the in-process intake assessor (the loaded model's decision readout). The server
+    /// calls this once its state exists; intake then runs internally with no HTTP or extra model.
+    pub fn set_intake_assessor(&self, assessor: IntakeAssessor) {
+        if let Ok(mut guard) = self.intake_assessor.write() {
+            *guard = Some(assessor);
+        }
     }
 
     pub fn metrics_arc(&self) -> Arc<RouterMetrics> {
@@ -430,6 +473,11 @@ impl ArcRouter {
         self.proxy.as_ref()
     }
 
+    /// The active routing policy (used by the server to attach the cascade intake assessor).
+    pub fn policy(&self) -> RoutingPolicy {
+        self.policy
+    }
+
     /// Cleanly shuts down the background ARC-1.0 GPU encoder worker before process exit.
     pub async fn shutdown(&self) {
         self.encoder.shutdown().await;
@@ -449,6 +497,18 @@ impl ArcRouter {
         session_key: Option<&str>,
         t0: std::time::Instant,
     ) -> Result<RoutingDecision, String> {
+        if matches!(&self.policy, RoutingPolicy::Cascade { .. }) {
+            return self
+                .route_cascade(
+                    protocol,
+                    canonical,
+                    warm_local_kv,
+                    allow_cloud,
+                    session_key,
+                    t0,
+                )
+                .await;
+        }
         let resolved_session_key = session_key
             .map(ToString::to_string)
             .or_else(|| derive_prefix_session_key_from_serialized(&canonical).map(|(k, _)| k));
@@ -496,6 +556,99 @@ impl ArcRouter {
         })
         .await
         .map_err(|e| format!("ARC decide join error: {e}"))??;
+        decision.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.metrics.record(&decision);
+        Ok(decision)
+    }
+
+    /// Cascade routing: intake capability tier (in-process workhorse self-assessment on the
+    /// task-start turn) + lexical struggle observation over exposed reasoning. The ARC encoder
+    /// is retained only to run the PII guard; the `P(pass)` lane/spill decision is bypassed.
+    async fn route_cascade(
+        &self,
+        protocol: ApiProtocol,
+        canonical: SerializedArcInput,
+        _warm_local_kv: bool,
+        allow_cloud: bool,
+        session_key: Option<&str>,
+        t0: std::time::Instant,
+    ) -> Result<RoutingDecision, String> {
+        let resolved_session_key = session_key
+            .map(ToString::to_string)
+            .or_else(|| derive_prefix_session_key_from_serialized(&canonical).map(|(k, _)| k));
+        let held_target = resolved_session_key.as_deref().and_then(|key| {
+            self.session_holds
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).cloned())
+        });
+        let cloud_candidates = if allow_cloud {
+            Arc::clone(&self.cloud_candidates_by_proto[proto_index(protocol)])
+        } else {
+            Arc::clone(&self.empty_candidates)
+        };
+        // Observation signal (CPU, no GPU): lexical struggle over exposed assistant reasoning.
+        let reasoning = extract_reasoning(&canonical.blocks);
+        let struggle_score = self
+            .struggle_model
+            .as_ref()
+            .map(|m| m.score(&reasoning))
+            .unwrap_or(0.0);
+        // Intake task text: the user's request (first user block).
+        let task_text = canonical
+            .blocks
+            .iter()
+            .find(|b| b.role == "user")
+            .map(|b| b.content.clone())
+            .unwrap_or_default();
+        let event = canonical.event;
+        // Encode solely for the PII guard.
+        let enc = self.encoder.encode_blocks(canonical.blocks).await?;
+        let heads = Arc::clone(&self.heads);
+        let pin_pii_classes = Arc::clone(&self.pin_pii_classes);
+        let pii_pin = tokio::task::spawn_blocking(move || {
+            let Some(readout) = enc.block_readouts.last().map(Vec::as_slice) else {
+                return Ok::<bool, String>(false);
+            };
+            let thresh = heads.catalog.pii_threshold_for_tokens(enc.prompt_tokens);
+            let pii = heads
+                .pii
+                .predict(readout, thresh, heads.catalog.pii_type_threshold)?;
+            Ok(!pin_pii_classes.is_empty()
+                && pii
+                    .triggered_classes
+                    .iter()
+                    .any(|c| pin_pii_classes.contains(c)))
+        })
+        .await
+        .map_err(|e| format!("cascade PII join error: {e}"))??;
+        // Intake: the loaded workhorse self-assesses the tier on the task-start turn. Fail open
+        // to observation/local if the assessor is unset or errors so serving never breaks.
+        let intake_tier = if matches!(event, TurnEvent::TaskStart) {
+            let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
+            match assessor {
+                Some(assessor) => match assessor(build_intake_request(&task_text)).await {
+                    Ok(resp) => parse_intake_tier(&resp),
+                    Err(e) => {
+                        eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut decision = decide_cascade(&CascadeInput {
+            intake_tier,
+            struggle_score,
+            struggle_threshold: self.struggle_threshold,
+            event,
+            held_target: held_target.as_ref(),
+            pii_pinned: pii_pin,
+            cloud_candidates: &cloud_candidates,
+            local_base_effort: self.local_base_effort.clone(),
+        });
         decision.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.metrics.record(&decision);
         Ok(decision)

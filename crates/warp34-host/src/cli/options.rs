@@ -175,7 +175,7 @@ Serving Options (warp34 serve):
   --no-reasoning-effort-budget        Disable automatic OpenRouter % thinking caps (minimal=10%, low=20%,
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
   --router [repo|dir]                 Enable native ARC-1.0 router (default: nchapman/ARC-1.0-W4A16-HGPTQ)
-  --router-policy <policy>            Routing policy: local-first (default), prefer-local, sage, or swift
+  --router-policy <policy>            Routing policy: cascade (intake tier + lexical observation), local-first (default), prefer-local, sage, or swift
   --router-min-p-pass <0..1>          Local-first return bar / prefer-local min P(pass) (default: 0.40 local-first, 0.65 prefer-local)
   --router-local-bias <float>         Override logit-space local strength offset vs anchor slot (e.g. +0.4, -0.5; default: auto)
   --router-value <usd>                Override utility task value V in USD (default: 1.5 prefer-local, 4.5 sage, 0.1 swift)

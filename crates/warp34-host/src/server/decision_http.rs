@@ -347,7 +347,7 @@ fn project_code_readout_rows(
     Ok(field_logits)
 }
 
-async fn execute_systemone_json(
+pub(crate) async fn execute_systemone_json(
     s: &Arc<OpenAiServerState>,
     body: Value,
 ) -> Result<Value, ApiError> {

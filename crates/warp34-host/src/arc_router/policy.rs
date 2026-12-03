@@ -34,6 +34,11 @@ pub enum RoutingPolicy {
     /// honors the user's configured base effort rather than being cost-steered downward. The
     /// ARC head's `P(pass)` is a soft signal, not a cost-optimized gate. No `value_usd`.
     LocalFirst { min_p_pass: f64 },
+    /// Cascade: intake capability tier (workhorse self-assessment via the in-process decision
+    /// readout) + mid-trajectory lexical struggle observation. `operating_point` selects the
+    /// exported struggle threshold (e.g. `p80`) above which a held-local session escalates.
+    /// No ARC `P(pass)` lane/spill; the encoder is retained only for the PII guard.
+    Cascade { operating_point: &'static str },
 }
 
 impl RoutingPolicy {
@@ -49,6 +54,9 @@ impl RoutingPolicy {
         }
         match policy.trim().to_ascii_lowercase().as_str() {
             "local-first" | "local_first" => Ok(Self::LocalFirst { min_p_pass }),
+            "cascade" => Ok(Self::Cascade {
+                operating_point: "p80",
+            }),
             "prefer-local" | "prefer_local" => Ok(Self::PreferLocal {
                 min_p_pass,
                 value_usd: value_usd_override.unwrap_or(1.5),
@@ -60,7 +68,7 @@ impl RoutingPolicy {
                 value_usd: value_usd_override.unwrap_or(0.1),
             }),
             other => Err(format!(
-                "invalid --router-policy `{other}` (expected local-first, prefer-local, sage, or swift)"
+                "invalid --router-policy `{other}` (expected cascade, local-first, prefer-local, sage, or swift)"
             )),
         }
     }
@@ -851,7 +859,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
             value_usd
         }
         // Local-first dispatches before cloud utility scoring; no task-value term.
-        RoutingPolicy::LocalFirst { .. } => 0.0,
+        RoutingPolicy::LocalFirst { .. } | RoutingPolicy::Cascade { .. } => 0.0,
     };
     let cloud_stage_two_cost_weight =
         (value_usd.is_finite() && value_usd > 0.0).then_some((1.0 / value_usd) as f32);
@@ -1107,7 +1115,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
     let Some((cand, _, cloud_p)) = best_cloud.filter(|&(_, best_u, _)| match input.policy {
         RoutingPolicy::Utility { .. } => best_u > local_utility,
         RoutingPolicy::PreferLocal { .. } => true,
-        RoutingPolicy::LocalFirst { .. } => true,
+        RoutingPolicy::LocalFirst { .. } | RoutingPolicy::Cascade { .. } => true,
     }) else {
         let effort = choose_effort_for_slot(
             heads,
@@ -1120,6 +1128,7 @@ pub fn decide(heads: &ArcHeads, input: &DecideInput<'_>) -> Result<RoutingDecisi
         let basis = match input.policy {
             RoutingPolicy::PreferLocal { .. } => RoutingBasis::PreferLocal,
             RoutingPolicy::LocalFirst { .. } => RoutingBasis::LocalFirst,
+            RoutingPolicy::Cascade { .. } => RoutingBasis::CascadeLocal,
             RoutingPolicy::Utility { .. } => {
                 if eligible_warm_local
                     && best_cloud.is_some_and(|(_, best_u, _)| best_u > value_usd * local_p)

@@ -1789,6 +1789,7 @@ pub(crate) fn run_serve(
                 .unwrap_or_else(|| "high".to_string()),
             pin_pii_classes,
             offline,
+            struggle_model_path: None,
         })?;
         let pii_label = if pii_count == 0 {
             "off".to_string()
@@ -1813,6 +1814,8 @@ pub(crate) fn run_serve(
         serve.options,
         loaders,
     )?;
+    // Cascade intake self-assessment runs on the loaded model's in-process decision readout.
+    state.attach_cascade_intake_assessor();
     if let Some(mut summary) = boot_info.get().cloned() {
         summary.context_limit = state.worker.max_model_len();
         summary.default_sampling_params = state.worker.default_sampling_params.clone();
