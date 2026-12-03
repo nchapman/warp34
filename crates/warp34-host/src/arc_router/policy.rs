@@ -202,6 +202,8 @@ pub enum RoutingBasis {
     CascadeObservationSpill,
     /// Cascade default: local (no intake tier, no struggle escalation).
     CascadeLocal,
+    /// Cascade trivial fast-path: a standalone chat acknowledgment skipped the intake readout.
+    CascadeTrivialLocal,
 }
 
 impl RoutingBasis {
@@ -212,6 +214,7 @@ impl RoutingBasis {
             Self::CascadeIntakeCloud => "cascade_intake_cloud",
             Self::CascadeObservationSpill => "cascade_observation_spill",
             Self::CascadeLocal => "cascade_local",
+            Self::CascadeTrivialLocal => "cascade_trivial_local",
         }
     }
 }

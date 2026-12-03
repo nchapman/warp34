@@ -137,6 +137,149 @@ pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
     None
 }
 
+/// Extract plain text from a serialized role-block content string (a JSON array of
+/// `{"type":"text","text":...}` parts); falls back to the raw string when not part-shaped.
+fn plain_text(content: &str) -> String {
+    if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(content) {
+        let mut out = String::new();
+        for p in &parts {
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    content.to_string()
+}
+
+/// Whether a human turn is a pure acknowledgment / pleasantry with no task content. Such turns
+/// skip the intake readout and stay local: the readout otherwise anchors on a complex prior
+/// answer and over-routes a simple "thanks" to cloud (live-calibrated). Conservative — fires only
+/// when the turn is short, asks nothing, has no code, and every content word is an acknowledgment
+/// or stopword, so a short task ("fix this bug") or a question still reaches the assessor.
+pub fn is_trivial_acknowledgment(content: &str) -> bool {
+    let text = plain_text(content);
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 80 || t.contains('?') || t.contains("```") {
+        return false;
+    }
+    const ACK: &[&str] = &[
+        "thanks",
+        "thank",
+        "thx",
+        "ty",
+        "ok",
+        "okay",
+        "k",
+        "got",
+        "gotcha",
+        "cool",
+        "nice",
+        "great",
+        "awesome",
+        "perfect",
+        "wonderful",
+        "understood",
+        "clear",
+        "cheers",
+        "lgtm",
+        "sure",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "no",
+        "nope",
+        "agreed",
+        "right",
+        "correct",
+        "exactly",
+        "indeed",
+        "appreciate",
+        "appreciated",
+        "good",
+        "looks",
+        "sounds",
+        "makes",
+        "sense",
+        "fine",
+        "alright",
+        "hello",
+        "hi",
+        "hey",
+        "bye",
+        "goodbye",
+        "wow",
+        "amazing",
+        "excellent",
+        "fantastic",
+        "brilliant",
+        "love",
+        "like",
+        "helpful",
+        "useful",
+    ];
+    const STOP: &[&str] = &[
+        "a", "an", "the", "that", "this", "it", "is", "are", "was", "be", "so", "very", "much",
+        "really", "just", "now", "all", "you", "your", "u", "i", "im", "its", "that's", "thats",
+        "it's", "you're", "youre", "s", "t", "don", "doesn", "for", "to", "of", "and", "but", "or",
+        "with", "on", "in", "at", "by", "from", "will", "would", "could", "should", "can", "do",
+        "does", "did", "have", "has", "let", "me", "my", "we", "our", "us", "pls", "please",
+        "again",
+    ];
+    let lower = t.to_lowercase();
+    let mut content_words = 0;
+    for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+        let w = raw.trim_matches('\'');
+        if w.is_empty() || STOP.contains(&w) {
+            continue;
+        }
+        if !ACK.contains(&w) {
+            return false;
+        }
+        content_words += 1;
+    }
+    content_words > 0
+}
+
+/// Whether a trivial turn is answer-shaped (an affirmation/denial such as "yes"/"ok"/"sure")
+/// rather than a pleasantry ("thanks"/"great"). Answer-shaped turns may confirm an in-flight
+/// cloud task, so they are not fast-pathed to local while the session is cloud-held; a pleasantry
+/// signals the task is done and still returns to local.
+pub fn is_affirmation(content: &str) -> bool {
+    const AFFIRM: &[&str] = &[
+        "ok",
+        "okay",
+        "k",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "no",
+        "nope",
+        "sure",
+        "agreed",
+        "right",
+        "correct",
+        "exactly",
+        "indeed",
+        "got",
+        "gotcha",
+        "understood",
+        "fine",
+        "alright",
+    ];
+    let text = plain_text(content).to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\''))
+        .any(|w| AFFIRM.contains(&w))
+}
+
 /// Extract exposed assistant reasoning from serialized role blocks for the observation scorer.
 /// The serializer embeds reasoning as `thinking` parts; we also accept raw assistant content so
 /// the signal degrades gracefully when reasoning is not separated.
@@ -305,6 +448,36 @@ mod tests {
         let choice = json!({"answers": {"tier": {"type": "choice", "choice": "STANDARD", "probabilities": {"LOCAL": 0.07, "STANDARD": 0.9, "FRONTIER": 0.03}}}});
         assert_eq!(parse_intake_tier(&choice), Some(Tier::Standard));
         assert_eq!(parse_intake_tier(&json!({})), None);
+    }
+
+    #[test]
+    fn trivial_acknowledgment_detection() {
+        // Pure acknowledgments (plain and JSON text-part wrapped) are trivial.
+        assert!(is_trivial_acknowledgment("Thanks, that's clear."));
+        assert!(is_trivial_acknowledgment("ok"));
+        assert!(is_trivial_acknowledgment("Thank you very much!"));
+        assert!(is_trivial_acknowledgment("got it"));
+        assert!(is_trivial_acknowledgment("makes sense"));
+        assert!(is_trivial_acknowledgment(
+            r#"[{"type":"text","text":"Thanks, that's clear."}]"#
+        ));
+        // Questions, tasks, and mixed content still reach the assessor.
+        assert!(!is_trivial_acknowledgment("What does CAS stand for?"));
+        assert!(!is_trivial_acknowledgment("fix this bug"));
+        assert!(!is_trivial_acknowledgment(
+            "perfect, now add error handling"
+        ));
+        assert!(!is_trivial_acknowledgment("Can you rename the struct?"));
+        assert!(!is_trivial_acknowledgment(""));
+        assert!(!is_trivial_acknowledgment("thanks ```code```"));
+        // A pleasantry beyond the length guard is not fast-pathed.
+        assert!(!is_trivial_acknowledgment(&"thanks ".repeat(30)));
+        // Answer-shaped affirmations are distinguished from pleasantries.
+        assert!(is_affirmation("ok"));
+        assert!(is_affirmation("yes"));
+        assert!(is_affirmation("got it"));
+        assert!(!is_affirmation("Thanks, that's clear."));
+        assert!(!is_affirmation("makes sense"));
     }
 
     #[test]

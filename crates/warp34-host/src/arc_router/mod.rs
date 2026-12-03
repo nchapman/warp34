@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, build_intake_request, decide_cascade, extract_reasoning,
-    parse_intake_tier,
+    CascadeInput, IntakeAssessor, Tier, build_intake_request, decide_cascade, extract_reasoning,
+    is_affirmation, is_trivial_acknowledgment, parse_intake_tier,
 };
 use input::{
     ApiProtocol, SerializedArcInput, TurnEvent, derive_prefix_session_key_from_serialized,
@@ -492,7 +492,22 @@ impl ArcRouter {
         // Intake fires on each task boundary (opening request or a new human turn), not on agent
         // tool-loop continuations. Fail open to observation/local if the assessor is unset or errors
         // so serving never breaks.
-        let intake_tier = if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
+        // Trivial chat turns (pure acknowledgments) stay local without the intake readout: the
+        // readout anchors on a complex prior answer and over-routes a simple "thanks" to cloud
+        // (live-calibrated). Never fast-path a tool/attachment-bearing turn (the caption alone must
+        // not route an agent/vision request). On a cloud-held session, a pleasantry ("thanks")
+        // still returns to local (task done), but an answer-shaped ack ("yes"/"ok") may confirm an
+        // in-flight cloud task and is left to the assessor so the hold is not blindly downgraded.
+        // This also skips the ~300 ms readout on the common trivial chat turn.
+        let cloud_held = matches!(held_target, Some(HeldTarget::Cloud(_)));
+        let trivial_local = matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage)
+            && !canonical.has_tools
+            && !canonical.has_images
+            && is_trivial_acknowledgment(&task_text)
+            && (!cloud_held || !is_affirmation(&task_text));
+        let intake_tier = if trivial_local {
+            Some(Tier::Local)
+        } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
                 Some(assessor) => {
@@ -520,6 +535,9 @@ impl ArcRouter {
             cloud_candidates: &cloud_candidates,
             local_base_effort: self.local_base_effort.clone(),
         });
+        if trivial_local {
+            decision.basis = RoutingBasis::CascadeTrivialLocal;
+        }
         decision.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.metrics.record(&decision);
         Ok(decision)
@@ -646,5 +664,107 @@ mod tests {
         cfg.struggle_operating_point = "p99".to_string();
         let err = ArcRouter::load(cfg).err().expect("p99 should fail");
         assert!(err.contains("p99") && err.contains("p80"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn trivial_fast_path_respects_cloud_hold_and_attachments() {
+        let router = ArcRouter::load(ArcRouterConfig {
+            cloud_model_filter: vec![],
+            local_base_effort: "high".to_string(),
+            offline: true,
+            struggle_model_path: None,
+            struggle_operating_point: "p80".to_string(),
+        })
+        .unwrap();
+        let ack = || SerializedArcInput {
+            blocks: vec![input::ArcRoleBlock {
+                role: "user".to_string(),
+                content: r#"[{"type":"text","text":"ok"}]"#.to_string(),
+            }],
+            last_role: "user".to_string(),
+            has_tools: false,
+            has_images: false,
+            turn_count: 1,
+            event: TurnEvent::UserMessage,
+        };
+        // Standalone chat ack: fast-path local with the trivial basis (no readout).
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                ack(),
+                false,
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.basis, RoutingBasis::CascadeTrivialLocal);
+        assert!(matches!(d.target, RouteTarget::Local));
+
+        // Cloud-held session: the ack must NOT fast-path (would downgrade the cloud hold).
+        router
+            .session_holds
+            .lock()
+            .unwrap()
+            .insert("sess".to_string(), HeldTarget::Cloud("std".to_string()));
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                ack(),
+                false,
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(d.basis, RoutingBasis::CascadeTrivialLocal);
+
+        // A pleasantry ("thanks") on a cloud-held session still fast-path local (task done).
+        let thanks = SerializedArcInput {
+            blocks: vec![input::ArcRoleBlock {
+                role: "user".to_string(),
+                content: r#"[{"type":"text","text":"Thanks, that's clear."}]"#.to_string(),
+            }],
+            last_role: "user".to_string(),
+            has_tools: false,
+            has_images: false,
+            turn_count: 1,
+            event: TurnEvent::UserMessage,
+        };
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                thanks,
+                false,
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.basis, RoutingBasis::CascadeTrivialLocal);
+
+        // Attachment-bearing turn: the caption alone must not fast-path a vision request.
+        router
+            .session_holds
+            .lock()
+            .unwrap()
+            .insert("sess".to_string(), HeldTarget::Local);
+        let mut img = ack();
+        img.has_images = true;
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                img,
+                false,
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(d.basis, RoutingBasis::CascadeTrivialLocal);
     }
 }
