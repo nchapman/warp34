@@ -29,8 +29,8 @@ export interface ArcRouterMetrics {
   total_requests: number;
   local_requests: number;
   cloud_requests: number;
-  pii_pinned_requests: number;
-  warm_kv_stayed_local: number;
+  intake_cloud_requests: number;
+  observation_spill_requests: number;
   effort_none: number;
   effort_low: number;
   effort_medium: number;
@@ -132,8 +132,8 @@ function isArcRouterMetrics(value: unknown): boolean {
       "total_requests",
       "local_requests",
       "cloud_requests",
-      "pii_pinned_requests",
-      "warm_kv_stayed_local",
+      "intake_cloud_requests",
+      "observation_spill_requests",
       "effort_none",
       "effort_low",
       "effort_medium",

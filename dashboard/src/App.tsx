@@ -136,13 +136,16 @@ function ArcRouterCard({
             </span>
           </div>
           <div className="router-kpi">
-            <span className="router-kpi-label">Local guardrails</span>
+            <span className="router-kpi-label">Cloud escalation</span>
             <strong className="numeric">
-              {number(router.pii_pinned_requests + router.warm_kv_stayed_local)}
+              {number(
+                router.intake_cloud_requests +
+                  router.observation_spill_requests,
+              )}
             </strong>
             <span className="router-kpi-sub">
-              {number(router.pii_pinned_requests)} PII ·{" "}
-              {number(router.warm_kv_stayed_local)} warm KV
+              {number(router.intake_cloud_requests)} intake ·{" "}
+              {number(router.observation_spill_requests)} observation
             </span>
           </div>
           <div className="router-kpi">

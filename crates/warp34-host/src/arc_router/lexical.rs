@@ -153,7 +153,7 @@ mod tests {
         // are out of vocab. feat = [1+ln2, 1]; norm = sqrt((1+ln2)^2 + 1).
         let a = 1.0 + 2.0_f64.ln();
         let norm = (a * a + 1.0).sqrt();
-        let z = (a / norm) * 1.0 + (1.0 / norm) * -1.0;
+        let z = a / norm - 1.0 / norm;
         let expected = 1.0 / (1.0 + (-z).exp());
         assert!((m.score("hmm hmm wait") - expected).abs() < 1e-12);
     }

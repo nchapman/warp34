@@ -473,9 +473,6 @@ impl OpenAiServerState {
     }
 
     pub async fn shutdown_all(&self) -> Result<(), String> {
-        if let Some(router) = &self.arc_router {
-            router.shutdown().await;
-        }
         let mut first_err: Option<String> = None;
         for w in self.all_workers() {
             if let Err(e) = w.shutdown().await
@@ -497,12 +494,6 @@ impl OpenAiServerState {
         let Some(router) = &self.arc_router else {
             return;
         };
-        if !matches!(
-            router.policy(),
-            crate::arc_router::policy::RoutingPolicy::Cascade { .. }
-        ) {
-            return;
-        }
         let weak = Arc::downgrade(self);
         let assessor: crate::arc_router::cascade::IntakeAssessor = Arc::new(move |body| {
             let weak = weak.clone();
@@ -672,8 +663,7 @@ async fn models(State(s): State<Arc<OpenAiServerState>>) -> Json<Value> {
             "id": format!("{}-router", s.model_name),
             "object": "model",
             "owned_by": "warp34",
-            "local_slot": router.local_slot_name(),
-            "local_logit_bias": router.local_logit_bias(),
+            "policy": "cascade",
             "cloud_models": router.cloud_model_names(),
             "max_model_len": max_model_len,
         }));
@@ -719,25 +709,25 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
         let rm = router.metrics().snapshot();
         let _ = writeln!(
             body,
-            "# HELP warp34_arc_router_requests_total Total requests routed by ARC-1.0\n\
+            "# HELP warp34_arc_router_requests_total Total requests routed by the cascade router\n\
              # TYPE warp34_arc_router_requests_total counter\n\
              warp34_arc_router_requests_total {}\n\
-             # HELP warp34_arc_router_local_total Requests routed locally by ARC-1.0\n\
+             # HELP warp34_arc_router_local_total Requests routed locally by the cascade router\n\
              # TYPE warp34_arc_router_local_total counter\n\
              warp34_arc_router_local_total {}\n\
-             # HELP warp34_arc_router_cloud_total Requests spilled to cloud by ARC-1.0\n\
+             # HELP warp34_arc_router_cloud_total Requests spilled to cloud by the cascade router\n\
              # TYPE warp34_arc_router_cloud_total counter\n\
              warp34_arc_router_cloud_total {}\n\
-             # HELP warp34_arc_router_pii_pinned_total Requests pinned locally by ARC-1.0 PII signal\n\
-             # TYPE warp34_arc_router_pii_pinned_total counter\n\
-             warp34_arc_router_pii_pinned_total {}\n\
-             # HELP warp34_arc_router_warm_kv_local_total Requests kept local by warm KV prefix boundary\n\
-             # TYPE warp34_arc_router_warm_kv_local_total counter\n\
-             warp34_arc_router_warm_kv_local_total {}\n\
-             # HELP warp34_arc_router_latency_ms_mean Mean ARC-1.0 routing latency in milliseconds\n\
+             # HELP warp34_arc_router_intake_cloud_total Requests sent to cloud by intake tier assessment\n\
+             # TYPE warp34_arc_router_intake_cloud_total counter\n\
+             warp34_arc_router_intake_cloud_total {}\n\
+             # HELP warp34_arc_router_observation_spill_total Requests escalated to cloud by lexical struggle observation\n\
+             # TYPE warp34_arc_router_observation_spill_total counter\n\
+             warp34_arc_router_observation_spill_total {}\n\
+             # HELP warp34_arc_router_latency_ms_mean Mean cascade routing latency in milliseconds\n\
              # TYPE warp34_arc_router_latency_ms_mean gauge\n\
              warp34_arc_router_latency_ms_mean {:.3}\n\
-             # HELP warp34_arc_router_effort_total Requests by ARC-1.0 selected reasoning effort\n\
+             # HELP warp34_arc_router_effort_total Requests by cascade-selected reasoning effort\n\
              # TYPE warp34_arc_router_effort_total counter\n\
              warp34_arc_router_effort_total{{effort=\"none\"}} {}\n\
              warp34_arc_router_effort_total{{effort=\"low\"}} {}\n\
@@ -752,8 +742,8 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
             rm.total_requests,
             rm.local_requests,
             rm.cloud_requests,
-            rm.pii_pinned_requests,
-            rm.warm_kv_stayed_local,
+            rm.intake_cloud_requests,
+            rm.observation_spill_requests,
             rm.mean_router_latency_ms,
             rm.effort_none,
             rm.effort_low,
@@ -3955,7 +3945,7 @@ mod tests {
             p_pass: 0.72,
             local_p_pass: 0.72,
             reasoning_effort: effort.to_string(),
-            basis: RoutingBasis::PreferLocal,
+            basis: RoutingBasis::CascadeLocal,
             pii_triggered: Vec::new(),
             latency_ms: 1.5,
         };

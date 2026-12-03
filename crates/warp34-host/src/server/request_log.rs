@@ -554,7 +554,7 @@ mod tests {
             p_pass: 0.5657123,
             local_p_pass: 0.5657123,
             reasoning_effort: "medium".into(),
-            basis: RoutingBasis::CloudSpillover,
+            basis: RoutingBasis::CascadeObservationSpill,
             pii_triggered: vec!["email".into()],
             latency_ms: 5.14159,
         };
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(row["api"], "chat");
         assert_eq!(row["target"], "local");
         assert!(row["cloud_model"].is_null());
-        assert_eq!(row["basis"], "cloud_spillover");
+        assert_eq!(row["basis"], "cascade_observation_spill");
         assert_eq!(row["p_pass"], 0.5657);
         assert_eq!(row["local_p_pass"], 0.5657);
         assert_eq!(row["turn_event"], "tool_result");

@@ -1724,86 +1724,32 @@ pub(crate) fn run_serve(
             ) as crate::server::DpEngineLoader
         })
         .collect();
-    let router_spec = serve.router_model.clone().or_else(|| {
-        (!serve.router_cloud_models.is_empty())
-            .then(|| crate::arc_router::DEFAULT_ARC_ROUTER_MODEL.to_string())
-    });
+    // Cascade router: enabled when cloud spillover candidates are configured. No ARC model is
+    // loaded — intake self-assessment runs on the served workhorse's in-process decision readout
+    // and observation is the GPU-free lexical struggle scorer.
     let mut router_banner: Option<String> = None;
-    if let Some(ref spec) = router_spec {
-        let router_dir = crate::hub::resolve_model(
-            spec,
-            &crate::hub::HubOptions {
-                revision: None,
-                offline,
-            },
-            crate::hub::ModelRole::Target,
-        )
-        .map_err(|e| format!("resolve ARC router model `{spec}`: {e}"))?;
-        let policy_label = serve.router_policy.as_deref().unwrap_or("local-first");
-        let min_p =
-            serve
-                .router_min_p_pass
-                .unwrap_or(crate::arc_router::policy::default_min_p_pass_for(
-                    policy_label,
-                ));
-        let policy = crate::arc_router::policy::RoutingPolicy::from_args(
-            policy_label,
-            min_p,
-            serve.router_value_usd,
-        )?;
-        let pin_pii_classes: std::collections::HashSet<String> =
-            match serve.router_pin_pii.as_deref() {
-                Some(raw) if raw.eq_ignore_ascii_case("none") || raw.trim().is_empty() => {
-                    std::collections::HashSet::new()
-                }
-                Some(raw) => raw
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                None => [
-                    "credential",
-                    "government_id",
-                    "financial_account",
-                    "payment_card",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            };
-        let pii_count = pin_pii_classes.len();
+    if serve.router_model.is_some() || !serve.router_cloud_models.is_empty() {
+        if let Some(p) = serve.router_policy.as_deref()
+            && !p.trim().eq_ignore_ascii_case("cascade")
+        {
+            return Err(format!(
+                "invalid --router-policy `{p}`: the ARC P(pass) policies were removed; only `cascade` is supported"
+            ));
+        }
         let router = crate::arc_router::ArcRouter::load(crate::arc_router::ArcRouterConfig {
-            model_dir: router_dir,
-            device_id: 0,
-            // Infer the calibrated LocalProfile from the backbone checkpoint id, not the served
-            // alias: `--served-model-name router` (or any custom name) would otherwise fall to
-            // the default profile and silently drop the model's logit-bias calibration.
-            local_model_name: checkpoint_label.clone(),
-            local_logit_bias: serve.router_local_bias,
             cloud_model_filter: serve.router_cloud_models.clone(),
-            policy,
             local_base_effort: serve
                 .options
                 .reasoning_effort
                 .clone()
                 .unwrap_or_else(|| "high".to_string()),
-            pin_pii_classes,
             offline,
             struggle_model_path: None,
+            struggle_operating_point: crate::arc_router::DEFAULT_STRUGGLE_OPERATING_POINT
+                .to_string(),
         })?;
-        let pii_label = if pii_count == 0 {
-            "off".to_string()
-        } else {
-            format!("{pii_count} classes")
-        };
-        let local_bias_label = if router.local_logit_bias().abs() > 1e-6 {
-            format!(" (bias={:+.2})", router.local_logit_bias())
-        } else {
-            String::new()
-        };
         router_banner = Some(format!(
-            "model=\"{model}-router\", policy={policy_label}, local_slot={}{local_bias_label}, cloud={}, pin_pii={pii_label}",
-            router.local_slot_name(),
+            "model=\"{model}-router\", policy=cascade, cloud={}",
             router.cloud_summary(),
         ));
         serve.options.arc_router = Some(std::sync::Arc::new(router));

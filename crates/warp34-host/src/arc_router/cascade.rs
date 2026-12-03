@@ -131,7 +131,6 @@ pub struct CascadeInput<'a> {
     pub struggle_threshold: f64,
     pub event: TurnEvent,
     pub held_target: Option<&'a HeldTarget>,
-    pub pii_pinned: bool,
     pub cloud_candidates: &'a [CloudCandidate],
     pub local_base_effort: String,
 }
@@ -187,19 +186,16 @@ fn candidate_for_tier<'a>(
         .or_else(|| candidates.first())
 }
 
-/// Pure cascade decision. Order: PII pin -> sticky cloud hold -> intake tier -> observation
-/// escalation -> default local. No downgrade from a cloud hold (caller commits holds only after
-/// a turn succeeds).
+/// Pure cascade decision. Order: sticky cloud hold -> intake tier -> observation escalation ->
+/// default local. No downgrade from a cloud hold (caller commits holds only after a turn
+/// succeeds).
 pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
-    if input.pii_pinned {
-        return local_decision(input, RoutingBasis::PiiPinnedLocal);
-    }
-    // Sticky cloud hold: stay on the held cloud model for the rest of the turn.
-    if let Some(HeldTarget::Cloud(wire)) = input.held_target {
-        if let Some(cand) = input.cloud_candidates.iter().find(|c| &c.wire == wire) {
-            return cloud_decision(input, cand, RoutingBasis::SessionHeld);
-        }
-        // Held cloud gone/ineligible: fall through to intake/observation rather than fail local.
+    // Sticky cloud hold: stay on the held cloud model for the rest of the turn. A held cloud
+    // that is gone/ineligible falls through to intake/observation rather than failing local.
+    if let Some(HeldTarget::Cloud(wire)) = input.held_target
+        && let Some(cand) = input.cloud_candidates.iter().find(|c| &c.wire == wire)
+    {
+        return cloud_decision(input, cand, RoutingBasis::SessionHeld);
     }
     // Intake: the assessor's tier sets the starting lane.
     if let Some(tier) = input.intake_tier {
@@ -230,7 +226,7 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arc_router::heads::LEGS;
+    use crate::arc_router::policy::LEGS;
     use crate::arc_router::registry::{ProviderEndpoint, WireDialect};
 
     fn cand(slot: usize, wire: &str) -> CloudCandidate {
@@ -258,7 +254,6 @@ mod tests {
             struggle_threshold: 0.53,
             event: TurnEvent::ToolResult,
             held_target: None,
-            pii_pinned: false,
             cloud_candidates: candidates,
             local_base_effort: "medium".to_string(),
         }
@@ -335,18 +330,6 @@ mod tests {
             RouteTarget::Local => panic!("cloud hold must not downgrade mid-turn"),
         }
         assert_eq!(d.basis, RoutingBasis::SessionHeld);
-    }
-
-    #[test]
-    fn pii_pin_forces_local_over_everything() {
-        let cands = [cand(1, "std")];
-        let mut input = base_input(&cands);
-        input.pii_pinned = true;
-        input.intake_tier = Some(Tier::Frontier);
-        input.struggle_score = 0.99;
-        let d = decide_cascade(&input);
-        assert!(matches!(d.target, RouteTarget::Local));
-        assert_eq!(d.basis, RoutingBasis::PiiPinnedLocal);
     }
 
     #[test]
