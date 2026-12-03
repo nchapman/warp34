@@ -669,7 +669,7 @@ impl UpstreamProxy {
 
     /// Returns true if `protocol` can be forwarded natively to `endpoint`.
     ///
-    /// Lockdown: ARC cloud spillover speaks OpenAI Chat Completions only. Responses
+    /// Lockdown: Cascade cloud spillover speaks OpenAI Chat Completions only. Responses
     /// and Anthropic ingress are served locally; a cloud-bound decision for them is
     /// rejected with a 503 at the HTTP layer, never translated.
     pub fn supports_protocol(endpoint: &ProviderEndpoint, protocol: ApiProtocol) -> bool {
@@ -680,7 +680,7 @@ impl UpstreamProxy {
     /// OpenAI Chat Completions only, so fail fast instead of translating or silently
     /// queueing the request locally.
     pub fn unsupported_spillover(protocol: ApiProtocol) -> Response {
-        let message = "ARC cloud spillover supports OpenAI Chat Completions only; this request \
+        let message = "Cascade cloud spillover supports OpenAI Chat Completions only; this request \
              would route to cloud but its ingress API cannot spill. Retry when local capacity \
              frees up, or run without --router-cloud-models for local-only serving.";
         let payload = match protocol {
@@ -702,7 +702,7 @@ impl UpstreamProxy {
     }
 
     /// Returns the `x-opencode-session` header value required by `opencode-go` endpoints,
-    /// reusing the ARC router's stable conversation `session_key` when available so multi-turn
+    /// reusing the cascade router's stable conversation `session_key` when available so multi-turn
     /// spillover requests retain upstream session affinity and prompt caching.
     ///
     /// The key is scoped per upstream `wire_model`: OpenCode Go binds a session to the model (and
@@ -779,7 +779,7 @@ impl UpstreamProxy {
             Ok(r) => r,
             Err(e) => {
                 let err_msg = format!(
-                    "ARC cloud upstream ({}) request failed: {}",
+                    "Cascade cloud upstream ({}) request failed: {}",
                     endpoint.provider_id,
                     e.without_url()
                 );
@@ -835,7 +835,7 @@ impl UpstreamProxy {
             let preview: String = String::from_utf8_lossy(&buf).chars().take(500).collect();
             let truncated = buf.len() > 8192 || preview.len() >= 500;
             let record = serde_json::json!({
-                "event": "arc.upstream_error",
+                "event": "cascade.upstream_error",
                 "level": if status.as_u16() >= 500 { "error" } else { "warn" },
                 "timestamp_unix_ms": std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

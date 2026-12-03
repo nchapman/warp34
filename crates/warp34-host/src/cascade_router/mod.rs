@@ -1,6 +1,6 @@
 //! Native cascade local/cloud router for `warp34 serve`.
 //!
-//! Two validated signals replace the retired ARC-1.0 `P(pass)`/question-head router:
+//! Two validated signals replace the retired `P(pass)`/question-head router:
 //! - **Intake**: the loaded workhorse self-assesses the task's capability tier
 //!   (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision readout — no extra model,
 //!   no HTTP.
@@ -27,7 +27,7 @@ use cascade::{
     is_affirmation, is_trivial_acknowledgment, parse_intake_tier,
 };
 use input::{
-    ApiProtocol, SerializedArcInput, TurnEvent, derive_prefix_session_key_from_serialized,
+    ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
     serialize_request,
 };
 use lexical::StruggleModel;
@@ -49,7 +49,7 @@ use std::{
 pub const DEFAULT_STRUGGLE_OPERATING_POINT: &str = "p80";
 
 #[derive(Debug, Clone)]
-pub struct ArcRouterConfig {
+pub struct CascadeRouterConfig {
     pub cloud_model_filter: Vec<String>,
     /// User-configured base reasoning effort honored for local turns.
     pub local_base_effort: String,
@@ -285,7 +285,7 @@ impl SessionHoldMap {
     }
 }
 
-pub struct ArcRouter {
+pub struct CascadeRouter {
     cloud_candidates: Vec<CloudCandidate>,
     cloud_candidates_by_proto: [Arc<[CloudCandidate]>; 3],
     empty_candidates: Arc<[CloudCandidate]>,
@@ -308,8 +308,8 @@ fn proto_index(protocol: ApiProtocol) -> usize {
     }
 }
 
-impl ArcRouter {
-    pub fn load(cfg: ArcRouterConfig) -> Result<Self, String> {
+impl CascadeRouter {
+    pub fn load(cfg: CascadeRouterConfig) -> Result<Self, String> {
         // Fail fast on an invalid local effort: it is forwarded verbatim into every local turn.
         let local_base_effort = if cfg.local_base_effort.trim().eq_ignore_ascii_case("off") {
             "none".to_string()
@@ -452,7 +452,7 @@ impl ArcRouter {
     pub async fn route_serialized(
         &self,
         protocol: ApiProtocol,
-        canonical: SerializedArcInput,
+        canonical: SerializedCascadeInput,
         _warm_local_kv: bool,
         allow_cloud: bool,
         session_key: Option<&str>,
@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn struggle_operating_point_validated_and_selects_threshold() {
-        let base = || ArcRouterConfig {
+        let base = || CascadeRouterConfig {
             cloud_model_filter: vec![],
             local_base_effort: "high".to_string(),
             offline: true,
@@ -651,24 +651,24 @@ mod tests {
             struggle_operating_point: "p80".to_string(),
         };
         // Default p80 loads and selects its exported threshold.
-        let r = ArcRouter::load(base()).unwrap();
+        let r = CascadeRouter::load(base()).unwrap();
         let p80 = r.struggle_model.thresholds.get("p80").unwrap().threshold;
         assert!((r.struggle_threshold - p80).abs() < 1e-9);
         // A higher operating point selects a strictly higher escalation threshold.
         let mut cfg = base();
         cfg.struggle_operating_point = "p95".to_string();
-        let r95 = ArcRouter::load(cfg).unwrap();
+        let r95 = CascadeRouter::load(cfg).unwrap();
         assert!(r95.struggle_threshold > p80);
         // An unknown point fails fast (listing valid points) rather than silently falling back.
         let mut cfg = base();
         cfg.struggle_operating_point = "p99".to_string();
-        let err = ArcRouter::load(cfg).err().expect("p99 should fail");
+        let err = CascadeRouter::load(cfg).err().expect("p99 should fail");
         assert!(err.contains("p99") && err.contains("p80"), "err: {err}");
     }
 
     #[tokio::test]
     async fn trivial_fast_path_respects_cloud_hold_and_attachments() {
-        let router = ArcRouter::load(ArcRouterConfig {
+        let router = CascadeRouter::load(CascadeRouterConfig {
             cloud_model_filter: vec![],
             local_base_effort: "high".to_string(),
             offline: true,
@@ -676,8 +676,8 @@ mod tests {
             struggle_operating_point: "p80".to_string(),
         })
         .unwrap();
-        let ack = || SerializedArcInput {
-            blocks: vec![input::ArcRoleBlock {
+        let ack = || SerializedCascadeInput {
+            blocks: vec![input::CascadeRoleBlock {
                 role: "user".to_string(),
                 content: r#"[{"type":"text","text":"ok"}]"#.to_string(),
             }],
@@ -722,8 +722,8 @@ mod tests {
         assert_ne!(d.basis, RoutingBasis::CascadeTrivialLocal);
 
         // A pleasantry ("thanks") on a cloud-held session still fast-path local (task done).
-        let thanks = SerializedArcInput {
-            blocks: vec![input::ArcRoleBlock {
+        let thanks = SerializedCascadeInput {
+            blocks: vec![input::CascadeRoleBlock {
                 role: "user".to_string(),
                 content: r#"[{"type":"text","text":"Thanks, that's clear."}]"#.to_string(),
             }],

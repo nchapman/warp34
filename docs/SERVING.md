@@ -218,7 +218,7 @@ is lost on restart; a partially delivered stream cannot be transparently retried
 
 `serve --router` enables the in-process **cascade router** (no extra GPU model). It routes each
 request to the local workhorse or a configured cloud model and is the only router policy
-(`--router-policy cascade`; any other value is rejected — the ARC `P(pass)` policies were removed).
+(`--router-policy cascade`; any other value is rejected — the `P(pass)` policies were removed).
 
 - **Intake** — on each task boundary (the opening request or a new human turn) the loaded model
   self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision
@@ -239,7 +239,7 @@ Bare `--router` stays local-only (no cloud spend). Spillover is **Chat-Completio
 Point clients at the `"<model>-router"` alias. Every routed response carries `x-warp34-route*`
 transparency headers (`x-warp34-route`, `x-warp34-route-basis`, `x-warp34-route-latency-ms`); bases
 include `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`, `session_held`,
-and `cascade_local`. PII pinning was dropped with the old ARC head — prompt content ships to
+and `cascade_local`. PII pinning was dropped with the old PII head — prompt content ships to
 configured cloud providers unguarded, so only configure providers you trust.
 
 ## CLI scope and intentional omissions

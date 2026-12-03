@@ -7,7 +7,7 @@
 //! - Provider base URL and wire dialect (`OpenAiChatCompat`, `AnthropicMessages`, `OpenAiResponses`)
 //! - API key from the provider's `models.dev` `env` list (with automatic fallback to `openrouter`
 //!   when `OPENROUTER_API_KEY` is set and the direct provider key is not)
-//! - Live 4-tuple pricing `[input, cache_read, cache_write, output]` (USD/Mtok) for ARC scoring
+//! - Live 4-tuple pricing `[input, cache_read, cache_write, output]` (USD/Mtok) for cascade scoring
 //! - Capabilities (`tool_call`, vision `image`, `limit.context`) and valid `reasoning_options` efforts
 
 use serde::Deserialize;

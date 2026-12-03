@@ -149,9 +149,9 @@ pressure can block new requests even while KV capacity remains available.
 ### Cascade router
 
 When `--router` is enabled, the cascade router emits Prometheus counters (all prefixed
-`warp34_arc_router_`) and a JSON `arc_router` block:
+`warp34_cascade_router_`) and a JSON `cascade_router` block:
 
-- `warp34_arc_router_requests_total`, `..._local_total`, `..._cloud_total`: total routed requests
+- `warp34_cascade_router_requests_total`, `..._local_total`, `..._cloud_total`: total routed requests
   and the local/cloud split.
 - `..._intake_cloud_total`: requests sent to cloud by intake tier assessment.
 - `..._observation_spill_total`: requests escalated to cloud by lexical struggle observation.
@@ -160,10 +160,10 @@ When `--router` is enabled, the cascade router emits Prometheus counters (all pr
 - `..._fallbacks_total`: fail-open fallbacks to local; `..._cloud_errors_total`: upstream cloud
   proxy errors.
 
-The JSON `arc_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
+The JSON `cascade_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
 `intake_cloud_requests`, `observation_spill_requests`, `effort_none/low/medium/high`,
 `mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
-spend. Each routed request also logs a content-free `arc.route` line (target, basis, effort, latency,
+spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort, latency,
 upstream status) — see [Per-turn Docker logs](#per-turn-docker-logs).
 
 ## Dashboard behavior

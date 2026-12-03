@@ -30,10 +30,10 @@ pub(super) fn http_error(endpoint: &str, status: u16) {
 /// survive in aggregate counters. This mirrors the `x-warp34-route*` response headers so a
 /// single `docker logs` stream shows why each routed request went local or cloud.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn arc_route(
+pub(super) fn cascade_route(
     api: &'static str,
     model: &str,
-    decision: &crate::arc_router::policy::RoutingDecision,
+    decision: &crate::cascade_router::policy::RoutingDecision,
     turn_event: &'static str,
     turn_count: usize,
     blocks: usize,
@@ -45,7 +45,7 @@ pub(super) fn arc_route(
     upstream_status: Option<u16>,
     upstream_error: bool,
 ) {
-    emit(&arc_route_record(
+    emit(&cascade_route_record(
         api,
         model,
         decision,
@@ -63,10 +63,10 @@ pub(super) fn arc_route(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn arc_route_record(
+fn cascade_route_record(
     api: &'static str,
     model: &str,
-    decision: &crate::arc_router::policy::RoutingDecision,
+    decision: &crate::cascade_router::policy::RoutingDecision,
     turn_event: &'static str,
     turn_count: usize,
     blocks: usize,
@@ -78,7 +78,7 @@ fn arc_route_record(
     upstream_status: Option<u16>,
     upstream_error: bool,
 ) -> Value {
-    use crate::arc_router::policy::RouteTarget;
+    use crate::cascade_router::policy::RouteTarget;
     let (target, cloud_model) = match &decision.target {
         RouteTarget::Local => ("local".to_string(), None),
         RouteTarget::Cloud(cloud) => (format!("cloud:{}", cloud.wire), Some(cloud.name.clone())),
@@ -94,7 +94,7 @@ fn arc_route_record(
         (x * 10_000.0).round() / 10_000.0
     }
     json!({
-        "event": "arc.route",
+        "event": "cascade.route",
         "timestamp_unix_ms": timestamp_ms(),
         "level": level,
         "api": api,
@@ -546,8 +546,8 @@ mod tests {
     }
 
     #[test]
-    fn arc_route_record_mirrors_routing_headers() {
-        use crate::arc_router::policy::{RouteTarget, RoutingBasis, RoutingDecision};
+    fn cascade_route_record_mirrors_routing_headers() {
+        use crate::cascade_router::policy::{RouteTarget, RoutingBasis, RoutingDecision};
         let decision = RoutingDecision {
             target: RouteTarget::Local,
             p_pass: 0.5657123,
@@ -556,7 +556,7 @@ mod tests {
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 5.14159,
         };
-        let row = arc_route_record(
+        let row = cascade_route_record(
             "chat",
             "ornith-1.5-35b-a3b-router",
             &decision,
@@ -571,7 +571,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(row["event"], "arc.route");
+        assert_eq!(row["event"], "cascade.route");
         assert_eq!(row["level"], "info");
         assert_eq!(row["api"], "chat");
         assert_eq!(row["target"], "local");
@@ -589,7 +589,7 @@ mod tests {
         assert!(row["upstream_status"].is_null());
 
         // Upstream 400s surface as warnings, transport errors (or 5xx) as errors.
-        let warn = arc_route_record(
+        let warn = cascade_route_record(
             "chat",
             "m",
             &decision,
@@ -606,7 +606,7 @@ mod tests {
         );
         assert_eq!(warn["level"], "warn");
         assert_eq!(warn["upstream_status"], 400);
-        let err = arc_route_record(
+        let err = cascade_route_record(
             "chat",
             "m",
             &decision,

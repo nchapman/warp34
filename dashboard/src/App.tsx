@@ -45,7 +45,7 @@ import {
   recentHistogram,
   uptime,
   usd,
-  type ArcRouterMetrics,
+  type CascadeRouterMetrics,
   type Pool,
   type Snapshot,
 } from "./metrics";
@@ -73,11 +73,11 @@ const ROUTER_CLOUD_PALETTE = [
   "#38bdf8",
 ];
 
-function ArcRouterCard({
+function CascadeRouterCard({
   router,
   localModel,
 }: {
-  router: ArcRouterMetrics;
+  router: CascadeRouterMetrics;
   localModel: string;
 }) {
   const total = router.total_requests;
@@ -761,8 +761,11 @@ function Overview({ state }: { state: MetricsState }) {
           </CardContent>
         </Card>
       </div>
-      {latest?.arc_router && (
-        <ArcRouterCard router={latest.arc_router} localModel={latest.model} />
+      {latest?.cascade_router && (
+        <CascadeRouterCard
+          router={latest.cascade_router}
+          localModel={latest.model}
+        />
       )}
       <div className="bottom-line">
         <span>
@@ -1213,7 +1216,7 @@ function DashboardShell({ state }: { state: MetricsState }) {
             element={
               <Playground
                 model={latest?.model ?? null}
-                routerEnabled={Boolean(latest?.arc_router)}
+                routerEnabled={Boolean(latest?.cascade_router)}
                 imageMode={isImageModel}
                 loraAdapters={latest?.config.lora_adapters}
                 maxContextTokens={
@@ -1230,7 +1233,7 @@ function DashboardShell({ state }: { state: MetricsState }) {
             element={
               <Playground
                 model={latest?.model ?? null}
-                routerEnabled={Boolean(latest?.arc_router)}
+                routerEnabled={Boolean(latest?.cascade_router)}
                 imageMode={isImageModel}
                 loraAdapters={latest?.config.lora_adapters}
                 maxContextTokens={

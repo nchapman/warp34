@@ -1724,7 +1724,7 @@ pub(crate) fn run_serve(
             ) as crate::server::DpEngineLoader
         })
         .collect();
-    // Cascade router: enabled when cloud spillover candidates are configured. No ARC model is
+    // Cascade router: enabled when cloud spillover candidates are configured. No extra GPU model is
     // loaded — intake self-assessment runs on the served workhorse's in-process decision readout
     // and observation is the GPU-free lexical struggle scorer.
     let mut router_banner: Option<String> = None;
@@ -1733,29 +1733,31 @@ pub(crate) fn run_serve(
             && !p.trim().eq_ignore_ascii_case("cascade")
         {
             return Err(format!(
-                "invalid --router-policy `{p}`: the ARC P(pass) policies were removed; only `cascade` is supported"
+                "invalid --router-policy `{p}`: the P(pass) policies were removed; only `cascade` is supported"
             ));
         }
         let struggle_point = serve
             .router_struggle_operating_point
             .clone()
-            .unwrap_or_else(|| crate::arc_router::DEFAULT_STRUGGLE_OPERATING_POINT.to_string());
-        let router = crate::arc_router::ArcRouter::load(crate::arc_router::ArcRouterConfig {
-            cloud_model_filter: serve.router_cloud_models.clone(),
-            local_base_effort: serve
-                .options
-                .reasoning_effort
-                .clone()
-                .unwrap_or_else(|| "high".to_string()),
-            offline,
-            struggle_model_path: None,
-            struggle_operating_point: struggle_point.clone(),
-        })?;
+            .unwrap_or_else(|| crate::cascade_router::DEFAULT_STRUGGLE_OPERATING_POINT.to_string());
+        let router = crate::cascade_router::CascadeRouter::load(
+            crate::cascade_router::CascadeRouterConfig {
+                cloud_model_filter: serve.router_cloud_models.clone(),
+                local_base_effort: serve
+                    .options
+                    .reasoning_effort
+                    .clone()
+                    .unwrap_or_else(|| "high".to_string()),
+                offline,
+                struggle_model_path: None,
+                struggle_operating_point: struggle_point.clone(),
+            },
+        )?;
         router_banner = Some(format!(
             "model=\"{model}-router\", policy=cascade, struggle={struggle_point}, cloud={}",
             router.cloud_summary(),
         ));
-        serve.options.arc_router = Some(std::sync::Arc::new(router));
+        serve.options.cascade_router = Some(std::sync::Arc::new(router));
     }
     let state = crate::server::OpenAiServerState::from_loaders_with_options(
         model,

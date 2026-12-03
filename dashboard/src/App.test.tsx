@@ -302,14 +302,14 @@ describe("dashboard states", () => {
     expect(screen.getByText("2 LoRAs")).toBeVisible();
     expect(screen.getByText("LoRA: sql-expert, code-review")).toBeVisible();
   });
-  it("renders ARC Router per-model split and cloud spend when enabled", () => {
+  it("renders Cascade Router per-model split and cloud spend when enabled", () => {
     render(
       <Dashboard
         state={{
           history: [
             snapshot({
               model: "Ternary-Bonsai-2.5-27B",
-              arc_router: {
+              cascade_router: {
                 total_requests: 100,
                 local_requests: 30,
                 cloud_requests: 70,

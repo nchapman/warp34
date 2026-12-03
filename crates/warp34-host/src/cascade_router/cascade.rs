@@ -1,6 +1,6 @@
 //! Cascade router decision core: intake capability tier + mid-trajectory lexical observation.
 //!
-//! Replaces the ARC `P(pass)`/question-head decision (validated unfaithful for struggle
+//! Replaces the `P(pass)`/question-head decision (validated unfaithful for struggle
 //! observation) with two validated signals:
 //! - **Intake** (`TurnEvent::TaskStart`): the loaded workhorse self-assesses the task via its
 //!   own in-process decision readout (`/v1/decisions` semantics) into a capability tier
@@ -9,7 +9,7 @@
 //!   scorer over exposed reasoning escalates a held-local session to cloud when off-track.
 //!
 //! Sticky session holds and no-downgrade-until-turn-complete are preserved by the caller
-//! (`ArcRouter::commit_session_hold`). PII pinning was dropped with the ARC PII head; cloud
+//! (`CascadeRouter::commit_session_hold`). PII pinning was dropped with the PII head; cloud
 //! spills ship prompt content unguarded (a lightweight credential detector is a follow-up).
 
 use std::future::Future;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::input::{ArcRoleBlock, TurnEvent};
+use super::input::{CascadeRoleBlock, TurnEvent};
 use super::policy::{
     CloudCandidate, CloudRouteTarget, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
     remote_tier_label,
@@ -283,7 +283,7 @@ pub fn is_affirmation(content: &str) -> bool {
 /// Extract exposed assistant reasoning from serialized role blocks for the observation scorer.
 /// The serializer embeds reasoning as `thinking` parts; we also accept raw assistant content so
 /// the signal degrades gracefully when reasoning is not separated.
-pub fn extract_reasoning(blocks: &[ArcRoleBlock]) -> String {
+pub fn extract_reasoning(blocks: &[CascadeRoleBlock]) -> String {
     let mut out = String::new();
     for b in blocks {
         if b.role != "assistant" {
@@ -403,8 +403,8 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arc_router::policy::LEGS;
-    use crate::arc_router::registry::{ProviderEndpoint, WireDialect};
+    use crate::cascade_router::policy::LEGS;
+    use crate::cascade_router::registry::{ProviderEndpoint, WireDialect};
 
     fn cand(slot: usize, wire: &str) -> CloudCandidate {
         CloudCandidate {
@@ -601,19 +601,19 @@ mod tests {
     #[test]
     fn extract_reasoning_joins_assistant_blocks_only() {
         let blocks = vec![
-            ArcRoleBlock {
+            CascadeRoleBlock {
                 role: "user".into(),
                 content: "do the task".into(),
             },
-            ArcRoleBlock {
+            CascadeRoleBlock {
                 role: "assistant".into(),
                 content: "hmm let me think".into(),
             },
-            ArcRoleBlock {
+            CascadeRoleBlock {
                 role: "tool".into(),
                 content: "error".into(),
             },
-            ArcRoleBlock {
+            CascadeRoleBlock {
                 role: "assistant".into(),
                 content: "wait that failed".into(),
             },

@@ -51,7 +51,7 @@ pub struct OpenAiServerState {
     extra_workers: Vec<EngineWorker>,
     dp_router: Arc<crate::dp_router::DpRouterCore>,
     dp_prefix_pool: Option<Arc<crate::dp_prefix_pool::SharedDpPrefixPool>>,
-    pub arc_router: Option<Arc<crate::arc_router::ArcRouter>>,
+    pub cascade_router: Option<Arc<crate::cascade_router::CascadeRouter>>,
     pub metrics: Arc<crate::telemetry::Telemetry>,
     next_request_id: AtomicU64,
     pub allow_remote_images: bool,
@@ -130,7 +130,7 @@ impl OpenAiServerState {
             max_num_seqs: options.max_num_seqs,
             ..SchedulerConfig::default()
         };
-        let track_dp1_prefixes = options.arc_router.is_some();
+        let track_dp1_prefixes = options.cascade_router.is_some();
         let mut workers = if dp_size == 1 {
             let loader = loaders.into_iter().next().unwrap();
             let dir = Arc::clone(&dp_router.prefix_dir);
@@ -214,7 +214,7 @@ impl OpenAiServerState {
         unshared.reasoning_effort_budget = options.reasoning_effort_budget;
         unshared.max_num_seqs = options.max_num_seqs;
         unshared.dp_prefix_pool = shared_l2_pool;
-        unshared.arc_router = options.arc_router;
+        unshared.cascade_router = options.cascade_router;
         Ok(state)
     }
 
@@ -282,7 +282,7 @@ impl OpenAiServerState {
             extra_workers,
             dp_router,
             dp_prefix_pool: None,
-            arc_router: None,
+            cascade_router: None,
             allow_remote_images,
             response_store: crate::responses_api::ResponseStore::default(),
             constraint_factory,
@@ -390,7 +390,7 @@ impl OpenAiServerState {
         };
         let routing_tokens = mm_key.as_deref().unwrap_or(prompt_tokens);
         if self.extra_workers.is_empty() {
-            if self.arc_router.is_some()
+            if self.cascade_router.is_some()
                 && let Some(k) = pin_session_key.or(record_after_select_key)
             {
                 let prefix_hash =
@@ -452,7 +452,7 @@ impl OpenAiServerState {
         prompt_tokens: &[i32],
         images: &[crate::vision::PreprocessedImage],
     ) {
-        if !self.extra_workers.is_empty() || self.arc_router.is_some() {
+        if !self.extra_workers.is_empty() || self.cascade_router.is_some() {
             let mm_key = if !images.is_empty()
                 && let Some(vcfg) = self.worker.vision_config.as_ref()
             {
@@ -491,11 +491,11 @@ impl OpenAiServerState {
     /// (`/v1/decisions` semantics), so intake self-assessment runs internally with no HTTP and no
     /// extra model. A `Weak` self-reference avoids a state -> router -> assessor -> state cycle.
     pub fn attach_cascade_intake_assessor(self: &Arc<Self>) {
-        let Some(router) = &self.arc_router else {
+        let Some(router) = &self.cascade_router else {
             return;
         };
         let weak = Arc::downgrade(self);
-        let assessor: crate::arc_router::cascade::IntakeAssessor = Arc::new(move |body| {
+        let assessor: crate::cascade_router::cascade::IntakeAssessor = Arc::new(move |body| {
             let weak = weak.clone();
             Box::pin(async move {
                 let s = weak
@@ -662,7 +662,7 @@ async fn models(State(s): State<Arc<OpenAiServerState>>) -> Json<Value> {
         "owned_by": "warp34",
         "max_model_len": max_model_len,
     }));
-    if let Some(router) = &s.arc_router {
+    if let Some(router) = &s.cascade_router {
         data.push(json!({
             "id": format!("{}-router", s.model_name),
             "object": "model",
@@ -708,41 +708,41 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
             st.entries, st.used_bytes, st.publishes, st.hits, st.hydrated_tokens
         );
     }
-    if let Some(router) = &s.arc_router {
+    if let Some(router) = &s.cascade_router {
         use std::fmt::Write as _;
         let rm = router.metrics().snapshot();
         let _ = writeln!(
             body,
-            "# HELP warp34_arc_router_requests_total Total requests routed by the cascade router\n\
-             # TYPE warp34_arc_router_requests_total counter\n\
-             warp34_arc_router_requests_total {}\n\
-             # HELP warp34_arc_router_local_total Requests routed locally by the cascade router\n\
-             # TYPE warp34_arc_router_local_total counter\n\
-             warp34_arc_router_local_total {}\n\
-             # HELP warp34_arc_router_cloud_total Requests spilled to cloud by the cascade router\n\
-             # TYPE warp34_arc_router_cloud_total counter\n\
-             warp34_arc_router_cloud_total {}\n\
-             # HELP warp34_arc_router_intake_cloud_total Requests sent to cloud by intake tier assessment\n\
-             # TYPE warp34_arc_router_intake_cloud_total counter\n\
-             warp34_arc_router_intake_cloud_total {}\n\
-             # HELP warp34_arc_router_observation_spill_total Requests escalated to cloud by lexical struggle observation\n\
-             # TYPE warp34_arc_router_observation_spill_total counter\n\
-             warp34_arc_router_observation_spill_total {}\n\
-             # HELP warp34_arc_router_latency_ms_mean Mean cascade routing latency in milliseconds\n\
-             # TYPE warp34_arc_router_latency_ms_mean gauge\n\
-             warp34_arc_router_latency_ms_mean {:.3}\n\
-             # HELP warp34_arc_router_effort_total Requests by cascade-selected reasoning effort\n\
-             # TYPE warp34_arc_router_effort_total counter\n\
-             warp34_arc_router_effort_total{{effort=\"none\"}} {}\n\
-             warp34_arc_router_effort_total{{effort=\"low\"}} {}\n\
-             warp34_arc_router_effort_total{{effort=\"medium\"}} {}\n\
-             warp34_arc_router_effort_total{{effort=\"high\"}} {}\n\
-             # HELP warp34_arc_router_fallbacks_total Router fail-open fallbacks to local\n\
-             # TYPE warp34_arc_router_fallbacks_total counter\n\
-             warp34_arc_router_fallbacks_total {}\n\
-             # HELP warp34_arc_router_cloud_errors_total Upstream cloud proxy errors\n\
-             # TYPE warp34_arc_router_cloud_errors_total counter\n\
-             warp34_arc_router_cloud_errors_total {}",
+            "# HELP warp34_cascade_router_requests_total Total requests routed by the cascade router\n\
+             # TYPE warp34_cascade_router_requests_total counter\n\
+             warp34_cascade_router_requests_total {}\n\
+             # HELP warp34_cascade_router_local_total Requests routed locally by the cascade router\n\
+             # TYPE warp34_cascade_router_local_total counter\n\
+             warp34_cascade_router_local_total {}\n\
+             # HELP warp34_cascade_router_cloud_total Requests spilled to cloud by the cascade router\n\
+             # TYPE warp34_cascade_router_cloud_total counter\n\
+             warp34_cascade_router_cloud_total {}\n\
+             # HELP warp34_cascade_router_intake_cloud_total Requests sent to cloud by intake tier assessment\n\
+             # TYPE warp34_cascade_router_intake_cloud_total counter\n\
+             warp34_cascade_router_intake_cloud_total {}\n\
+             # HELP warp34_cascade_router_observation_spill_total Requests escalated to cloud by lexical struggle observation\n\
+             # TYPE warp34_cascade_router_observation_spill_total counter\n\
+             warp34_cascade_router_observation_spill_total {}\n\
+             # HELP warp34_cascade_router_latency_ms_mean Mean cascade routing latency in milliseconds\n\
+             # TYPE warp34_cascade_router_latency_ms_mean gauge\n\
+             warp34_cascade_router_latency_ms_mean {:.3}\n\
+             # HELP warp34_cascade_router_effort_total Requests by cascade-selected reasoning effort\n\
+             # TYPE warp34_cascade_router_effort_total counter\n\
+             warp34_cascade_router_effort_total{{effort=\"none\"}} {}\n\
+             warp34_cascade_router_effort_total{{effort=\"low\"}} {}\n\
+             warp34_cascade_router_effort_total{{effort=\"medium\"}} {}\n\
+             warp34_cascade_router_effort_total{{effort=\"high\"}} {}\n\
+             # HELP warp34_cascade_router_fallbacks_total Router fail-open fallbacks to local\n\
+             # TYPE warp34_cascade_router_fallbacks_total counter\n\
+             warp34_cascade_router_fallbacks_total {}\n\
+             # HELP warp34_cascade_router_cloud_errors_total Upstream cloud proxy errors\n\
+             # TYPE warp34_cascade_router_cloud_errors_total counter\n\
+             warp34_cascade_router_cloud_errors_total {}",
             rm.total_requests,
             rm.local_requests,
             rm.cloud_requests,
@@ -767,11 +767,11 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
 }
 async fn metrics_json(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
     let mut val = serde_json::to_value(s.snapshot_metrics()).unwrap_or_else(|_| json!({}));
-    if let Some(router) = &s.arc_router
+    if let Some(router) = &s.cascade_router
         && let Some(obj) = val.as_object_mut()
     {
         obj.insert(
-            "arc_router".to_string(),
+            "cascade_router".to_string(),
             serde_json::to_value(router.metrics().snapshot()).unwrap_or(Value::Null),
         );
     }
@@ -1409,30 +1409,28 @@ fn prepare(
 }
 enum ArcRouteOutcome {
     Proxied(Response),
-    Local(crate::arc_router::policy::RoutingDecision),
+    Local(crate::cascade_router::policy::RoutingDecision),
 }
 
 /// Returns `true` when the request `"model"` targets the cascade router (`*-router`, `*/router`,
-/// or a canonical router alias `router` / `auto` / `arc` / `arc-router`). Requests matching the
+/// or a canonical router alias `router` / `auto`). Requests matching the
 /// served `base_model` name itself (even if it happens to end in `-router`) or any non-router name
 /// return `false` and run local-only.
-pub(crate) fn is_arc_router_model(model: &str, base_model: &str) -> bool {
+pub(crate) fn is_cascade_router_model(model: &str, base_model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     let base = base_model.trim().to_ascii_lowercase();
     if !base.is_empty() && m == base {
         return false;
     }
-    matches!(m.as_str(), "router" | "auto" | "arc" | "arc-router")
-        || m.ends_with("-router")
-        || m.ends_with("/router")
+    matches!(m.as_str(), "router" | "auto") || m.ends_with("-router") || m.ends_with("/router")
 }
 
-fn attach_arc_headers(
+fn attach_cascade_headers(
     mut resp: Response,
-    decision: Option<&crate::arc_router::policy::RoutingDecision>,
+    decision: Option<&crate::cascade_router::policy::RoutingDecision>,
 ) -> Response {
     if let Some(d) = decision {
-        crate::arc_router::apply_routing_headers(resp.headers_mut(), d);
+        crate::cascade_router::apply_routing_headers(resp.headers_mut(), d);
     }
     resp
 }
@@ -1449,9 +1447,9 @@ struct RequestSessionAffinity {
 
 impl OpenAiServerState {
     #[allow(clippy::too_many_arguments)]
-    async fn maybe_arc_route(
+    async fn maybe_cascade_route(
         &self,
-        protocol: crate::arc_router::input::ApiProtocol,
+        protocol: crate::cascade_router::input::ApiProtocol,
         bypass_header: bool,
         explicit_session_key: Option<String>,
         force_local: bool,
@@ -1467,18 +1465,18 @@ impl OpenAiServerState {
                 },
             ))
         };
-        let Some(router) = &self.arc_router else {
+        let Some(router) = &self.cascade_router else {
             return passthrough(explicit_session_key);
         };
         if bypass_header {
             return passthrough(explicit_session_key);
         }
         // Only invoke the cascade when the caller targets a router model (`*-router` / `router` /
-        // `auto` / `arc`); requests for the base local model or a LoRA adapter run local-only.
+        // `auto`); requests for the base local model or a LoRA adapter run local-only.
         let Some(req_model) = body.get("model").and_then(Value::as_str) else {
             return passthrough(explicit_session_key);
         };
-        if !is_arc_router_model(req_model, &self.model_name)
+        if !is_cascade_router_model(req_model, &self.model_name)
             || self.worker.lora_registry.resolve_name(req_model).is_some()
         {
             return passthrough(explicit_session_key);
@@ -1501,14 +1499,16 @@ impl OpenAiServerState {
         let taken_body = std::mem::take(body);
         let need_derived_session = explicit_session_key.is_none();
         let (restored_body, canonical, derived) = tokio::task::spawn_blocking(move || {
-            let canonical = crate::arc_router::input::serialize_request_with_prior_history(
+            let canonical = crate::cascade_router::input::serialize_request_with_prior_history(
                 protocol,
                 &taken_body,
                 prior_chat_messages.as_deref(),
             );
             let derived = need_derived_session
                 .then(|| {
-                    crate::arc_router::input::derive_prefix_session_key_from_serialized(&canonical)
+                    crate::cascade_router::input::derive_prefix_session_key_from_serialized(
+                        &canonical,
+                    )
                 })
                 .flatten();
             (taken_body, canonical, derived)
@@ -1517,23 +1517,23 @@ impl OpenAiServerState {
         .map_err(|e| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("ARC serialize join error: {e}"),
+                format!("Cascade serialize join error: {e}"),
             )
         })?;
         *body = restored_body;
 
-        // Content-free shape metadata for the `arc.route` structured log line (extracted
+        // Content-free shape metadata for the `cascade.route` structured log line (extracted
         // before `canonical` moves into the router). `prompt_chars` is a length only, so no
         // request content ever reaches the logs.
         let api_str = match protocol {
-            crate::arc_router::input::ApiProtocol::OpenAiChat => "chat",
-            crate::arc_router::input::ApiProtocol::OpenAiResponses => "responses",
-            crate::arc_router::input::ApiProtocol::AnthropicMessages => "messages",
+            crate::cascade_router::input::ApiProtocol::OpenAiChat => "chat",
+            crate::cascade_router::input::ApiProtocol::OpenAiResponses => "responses",
+            crate::cascade_router::input::ApiProtocol::AnthropicMessages => "messages",
         };
         let turn_event_str = match canonical.event {
-            crate::arc_router::input::TurnEvent::TaskStart => "task_start",
-            crate::arc_router::input::TurnEvent::UserMessage => "user_message",
-            crate::arc_router::input::TurnEvent::ToolResult => "tool_result",
+            crate::cascade_router::input::TurnEvent::TaskStart => "task_start",
+            crate::cascade_router::input::TurnEvent::UserMessage => "user_message",
+            crate::cascade_router::input::TurnEvent::ToolResult => "tool_result",
         };
         let log_turn_count = canonical.turn_count;
         let log_blocks = canonical.blocks.len();
@@ -1592,10 +1592,10 @@ impl OpenAiServerState {
             Err(e) => {
                 // Fail open to local inference on transient router errors so serving never breaks.
                 router.metrics().record_fallback();
-                eprintln!("[warp34-arc] router fallback to local: {e}");
+                eprintln!("[warp34-cascade] router fallback to local: {e}");
                 if let Some(obj) = body.as_object_mut()
                     && let Some(m) = obj.get("model").and_then(Value::as_str)
-                    && is_arc_router_model(m, &self.model_name)
+                    && is_cascade_router_model(m, &self.model_name)
                 {
                     obj.insert("model".to_string(), Value::String(self.model_name.clone()));
                 }
@@ -1606,11 +1606,11 @@ impl OpenAiServerState {
         // Lockdown: cloud spillover is OpenAI Chat Completions only. A cloud-bound
         // decision on any other ingress API fail-fasts with a 503 instead of being
         // translated or silently queued locally.
-        if let crate::arc_router::policy::RouteTarget::Cloud(_) = &decision.target
-            && protocol != crate::arc_router::input::ApiProtocol::OpenAiChat
+        if let crate::cascade_router::policy::RouteTarget::Cloud(_) = &decision.target
+            && protocol != crate::cascade_router::input::ApiProtocol::OpenAiChat
         {
-            let resp = crate::arc_router::proxy::UpstreamProxy::unsupported_spillover(protocol);
-            super::request_log::arc_route(
+            let resp = crate::cascade_router::proxy::UpstreamProxy::unsupported_spillover(protocol);
+            super::request_log::cascade_route(
                 api_str,
                 &log_model,
                 &decision,
@@ -1631,16 +1631,16 @@ impl OpenAiServerState {
             return Ok((Some(ArcRouteOutcome::Proxied(resp)), affinity));
         }
 
-        if let crate::arc_router::policy::RouteTarget::Cloud(cloud) = &decision.target
+        if let crate::cascade_router::policy::RouteTarget::Cloud(cloud) = &decision.target
             && let Some(proxy) = router.proxy()
-            && crate::arc_router::proxy::UpstreamProxy::is_routable(
+            && crate::cascade_router::proxy::UpstreamProxy::is_routable(
                 &cloud.endpoint,
                 cloud.fallback_endpoint.as_ref(),
                 protocol,
             )
         {
             let taken_body = std::mem::take(body);
-            let endpoint = crate::arc_router::proxy::UpstreamProxy::endpoint_for_protocol(
+            let endpoint = crate::cascade_router::proxy::UpstreamProxy::endpoint_for_protocol(
                 &cloud.endpoint,
                 cloud.fallback_endpoint.as_ref(),
                 protocol,
@@ -1659,7 +1659,7 @@ impl OpenAiServerState {
                 )
                 .await;
             let upstream_status = resp.status().as_u16();
-            super::request_log::arc_route(
+            super::request_log::cascade_route(
                 api_str,
                 &log_model,
                 &decision,
@@ -1687,7 +1687,7 @@ impl OpenAiServerState {
 
         // Local target: commit hold, rewrite virtual `"router"` / `"auto"` model aliases to the
         // served local model, and apply cascade reasoning effort when the caller didn't specify one.
-        super::request_log::arc_route(
+        super::request_log::cascade_route(
             api_str,
             &log_model,
             &decision,
@@ -1705,15 +1705,15 @@ impl OpenAiServerState {
         if let Some(key) = session_key {
             router.commit_session_hold(key, &decision);
         }
-        self.apply_local_arc_decision_to_body(protocol, body, &decision);
+        self.apply_local_cascade_decision_to_body(protocol, body, &decision);
         Ok((Some(ArcRouteOutcome::Local(decision)), affinity))
     }
 
-    fn apply_local_arc_decision_to_body(
+    fn apply_local_cascade_decision_to_body(
         &self,
-        protocol: crate::arc_router::input::ApiProtocol,
+        protocol: crate::cascade_router::input::ApiProtocol,
         body: &mut Value,
-        decision: &crate::arc_router::policy::RoutingDecision,
+        decision: &crate::cascade_router::policy::RoutingDecision,
     ) {
         let has_explicit_effort = body.get("reasoning_effort").is_some_and(|v| !v.is_null())
             || body
@@ -1745,7 +1745,7 @@ impl OpenAiServerState {
                 .pointer("/chat_template_kwargs/enable_thinking")
                 .is_some_and(|v| !v.is_null());
         let is_forced_anthropic_tool = protocol
-            == crate::arc_router::input::ApiProtocol::AnthropicMessages
+            == crate::cascade_router::input::ApiProtocol::AnthropicMessages
             && body
                 .pointer("/tool_choice/type")
                 .and_then(Value::as_str)
@@ -1755,19 +1755,19 @@ impl OpenAiServerState {
             return;
         };
         if let Some(m) = obj.get("model").and_then(Value::as_str)
-            && is_arc_router_model(m, &self.model_name)
+            && is_cascade_router_model(m, &self.model_name)
         {
             obj.insert("model".to_string(), Value::String(self.model_name.clone()));
         }
         if !has_explicit_effort {
             match protocol {
-                crate::arc_router::input::ApiProtocol::OpenAiChat => {
+                crate::cascade_router::input::ApiProtocol::OpenAiChat => {
                     obj.insert(
                         "reasoning_effort".to_string(),
                         Value::String(decision.reasoning_effort.clone()),
                     );
                 }
-                crate::arc_router::input::ApiProtocol::OpenAiResponses => {
+                crate::cascade_router::input::ApiProtocol::OpenAiResponses => {
                     let reasoning = obj.entry("reasoning").or_insert_with(|| json!({}));
                     if !reasoning.is_object() {
                         *reasoning = json!({});
@@ -1779,7 +1779,7 @@ impl OpenAiServerState {
                         );
                     }
                 }
-                crate::arc_router::input::ApiProtocol::AnthropicMessages => {
+                crate::cascade_router::input::ApiProtocol::AnthropicMessages => {
                     // Per Anthropic's Messages spec, omitting `thinking` disables thinking on
                     // hybrid models; on mandatory-thinking local models (`requires_thinking`),
                     // forward the cascade's effort via `output_config.effort` unless `tool_choice`
@@ -1798,7 +1798,7 @@ impl OpenAiServerState {
                     }
                 }
             }
-        } else if protocol == crate::arc_router::input::ApiProtocol::AnthropicMessages
+        } else if protocol == crate::cascade_router::input::ApiProtocol::AnthropicMessages
             && !is_forced_anthropic_tool
             && obj
                 .get("thinking")
@@ -1848,10 +1848,10 @@ async fn generate(
         .filter(|s| !s.is_empty())
         .map(|s| format!("sess:{s}"));
     let (mut json, body_len) = read_json_with_len(&s, request).await?;
-    let (arc_decision, affinity) = if chat {
+    let (cascade_decision, affinity) = if chat {
         let (outcome, aff) = s
-            .maybe_arc_route(
-                crate::arc_router::input::ApiProtocol::OpenAiChat,
+            .maybe_cascade_route(
+                crate::cascade_router::input::ApiProtocol::OpenAiChat,
                 bypass_router,
                 header_session,
                 false,
@@ -1986,20 +1986,20 @@ async fn generate(
             }
             yield Ok(Event::default().data("[DONE]"));
         };
-        Ok(attach_arc_headers(
+        Ok(attach_cascade_headers(
             Sse::new(events)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response(),
-            arc_decision.as_ref(),
+            cascade_decision.as_ref(),
         ))
     } else {
         let mut output = std::pin::pin!(output);
         while let Some(item) = output.next().await {
             match item {
                 Output::Complete(value) => {
-                    return Ok(attach_arc_headers(
+                    return Ok(attach_cascade_headers(
                         Json(value).into_response(),
-                        arc_decision.as_ref(),
+                        cascade_decision.as_ref(),
                     ));
                 }
                 Output::Error(err) => {
@@ -2609,12 +2609,12 @@ async fn responses_create(
     let store_enabled = body.get("store").and_then(Value::as_bool).unwrap_or(false);
     let invalid_local_state = (prev_resp_id.is_some() && !has_local_prev_resp)
         || (store_enabled && caller_scope.is_none());
-    let (arc_decision, affinity) = if invalid_local_state {
+    let (cascade_decision, affinity) = if invalid_local_state {
         (None, RequestSessionAffinity::default())
     } else {
         let (outcome, aff) = s
-            .maybe_arc_route(
-                crate::arc_router::input::ApiProtocol::OpenAiResponses,
+            .maybe_cascade_route(
+                crate::cascade_router::input::ApiProtocol::OpenAiResponses,
                 bypass_router,
                 explicit_session,
                 prev_resp_id.is_some() || store_enabled,
@@ -2835,11 +2835,11 @@ async fn responses_create(
             log.finish(finish, hit_limit);
             yield Ok(Event::default().event(ev_name).data(payload.to_string()));
         };
-        Ok(attach_arc_headers(
+        Ok(attach_cascade_headers(
             Sse::new(events)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response(),
-            arc_decision.as_ref(),
+            cascade_decision.as_ref(),
         ))
     } else {
         let _admission = admission;
@@ -2965,9 +2965,9 @@ async fn responses_create(
             history,
         );
         log.finish(finish, hit_limit);
-        Ok(attach_arc_headers(
+        Ok(attach_cascade_headers(
             Json(resp).into_response(),
-            arc_decision.as_ref(),
+            cascade_decision.as_ref(),
         ))
     }
 }
@@ -2989,8 +2989,8 @@ async fn anthropic_messages(
         .map(|s| format!("sess:{s}"));
     let mut body = read_json(&s, request).await.map_err(to_anthropic_err)?;
     let (outcome, affinity) = s
-        .maybe_arc_route(
-            crate::arc_router::input::ApiProtocol::AnthropicMessages,
+        .maybe_cascade_route(
+            crate::cascade_router::input::ApiProtocol::AnthropicMessages,
             bypass_router,
             header_session,
             false,
@@ -2999,7 +2999,7 @@ async fn anthropic_messages(
         )
         .await
         .map_err(to_anthropic_err)?;
-    let arc_decision = match outcome {
+    let cascade_decision = match outcome {
         Some(ArcRouteOutcome::Proxied(resp)) => return Ok(resp),
         Some(ArcRouteOutcome::Local(d)) => Some(d),
         None => None,
@@ -3194,11 +3194,11 @@ async fn anthropic_messages(
                 yield Ok(Event::default().event(ev_name).data(payload.to_string()));
             }
         };
-        Ok(attach_arc_headers(
+        Ok(attach_cascade_headers(
             Sse::new(events)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response(),
-            arc_decision.as_ref(),
+            cascade_decision.as_ref(),
         ))
     } else {
         let _admission = admission;
@@ -3321,9 +3321,9 @@ async fn anthropic_messages(
         let (reason, _) =
             crate::anthropic_api::resolve_stop_reason(&turn, finish, matched_stop.as_deref());
         log.finish(reason, hit_limit);
-        Ok(attach_arc_headers(
+        Ok(attach_cascade_headers(
             Json(msg).into_response(),
-            arc_decision.as_ref(),
+            cascade_decision.as_ref(),
         ))
     }
 }
@@ -3922,8 +3922,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_local_arc_decision_preserves_thinking_and_protocol_contracts() {
-        use crate::arc_router::{
+    fn apply_local_cascade_decision_preserves_thinking_and_protocol_contracts() {
+        use crate::cascade_router::{
             input::ApiProtocol,
             policy::{RouteTarget, RoutingBasis, RoutingDecision},
         };
@@ -3953,25 +3953,24 @@ mod tests {
             latency_ms: 1.5,
         };
 
-        assert!(super::is_arc_router_model("router", "bonsai-27b"));
-        assert!(super::is_arc_router_model("auto", "bonsai-27b"));
-        assert!(super::is_arc_router_model("arc", "bonsai-27b"));
-        assert!(super::is_arc_router_model("arc-router", "bonsai-27b"));
-        assert!(super::is_arc_router_model(
+        assert!(super::is_cascade_router_model("router", "bonsai-27b"));
+        assert!(super::is_cascade_router_model("auto", "bonsai-27b"));
+        assert!(!super::is_cascade_router_model("arc", "bonsai-27b"));
+        assert!(super::is_cascade_router_model(
             "bonsai-27b-router",
             "bonsai-27b"
         ));
-        assert!(super::is_arc_router_model(
+        assert!(super::is_cascade_router_model(
             "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ-router",
             "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ"
         ));
-        assert!(!super::is_arc_router_model("bonsai-27b", "bonsai-27b"));
-        assert!(!super::is_arc_router_model(
+        assert!(!super::is_cascade_router_model("bonsai-27b", "bonsai-27b"));
+        assert!(!super::is_cascade_router_model(
             "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ",
             "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ"
         ));
-        assert!(!super::is_arc_router_model("foo-router", "foo-router"));
-        assert!(super::is_arc_router_model(
+        assert!(!super::is_cascade_router_model("foo-router", "foo-router"));
+        assert!(super::is_cascade_router_model(
             "foo-router-router",
             "foo-router"
         ));
@@ -3981,7 +3980,7 @@ mod tests {
             "input": "solve",
             "reasoning": {"summary": "auto"}
         });
-        bonsai_state.apply_local_arc_decision_to_body(
+        bonsai_state.apply_local_cascade_decision_to_body(
             ApiProtocol::OpenAiResponses,
             &mut resp_body,
             &make_decision("medium"),
@@ -3996,7 +3995,7 @@ mod tests {
             "max_tokens": 2048,
             "messages": [{"role": "user", "content": "solve"}]
         });
-        hybrid_state.apply_local_arc_decision_to_body(
+        hybrid_state.apply_local_cascade_decision_to_body(
             ApiProtocol::AnthropicMessages,
             &mut anth_omitted_hybrid,
             &make_decision("high"),
@@ -4008,7 +4007,7 @@ mod tests {
             "max_tokens": 2048,
             "messages": [{"role": "user", "content": "solve"}]
         });
-        bonsai_state.apply_local_arc_decision_to_body(
+        bonsai_state.apply_local_cascade_decision_to_body(
             ApiProtocol::AnthropicMessages,
             &mut anth_omitted_bonsai,
             &make_decision("high"),
@@ -4022,7 +4021,7 @@ mod tests {
             "tool_choice": {"type": "any"},
             "messages": [{"role": "user", "content": "call tool"}]
         });
-        bonsai_state.apply_local_arc_decision_to_body(
+        bonsai_state.apply_local_cascade_decision_to_body(
             ApiProtocol::AnthropicMessages,
             &mut anth_forced_bonsai,
             &make_decision("high"),
@@ -4036,7 +4035,7 @@ mod tests {
             "thinking": {"type": "adaptive"},
             "messages": [{"role": "user", "content": "hi"}]
         });
-        hybrid_state.apply_local_arc_decision_to_body(
+        hybrid_state.apply_local_cascade_decision_to_body(
             ApiProtocol::AnthropicMessages,
             &mut anth_adapt_hybrid,
             &make_decision("none"),
@@ -4049,7 +4048,7 @@ mod tests {
             "thinking": {"type": "adaptive"},
             "messages": [{"role": "user", "content": "hi"}]
         });
-        bonsai_state.apply_local_arc_decision_to_body(
+        bonsai_state.apply_local_cascade_decision_to_body(
             ApiProtocol::AnthropicMessages,
             &mut anth_adapt_bonsai,
             &make_decision("none"),

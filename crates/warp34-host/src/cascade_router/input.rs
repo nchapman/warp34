@@ -1,5 +1,5 @@
-//! Canonical `arc-role-blocks-v2` request serializer for OpenAI Chat Completions,
-//! OpenAI Responses, and Anthropic Messages payloads, aligned with `rayline-arc-input`.
+//! Canonical `cascade-role-blocks-v2` request serializer for OpenAI Chat Completions,
+//! OpenAI Responses, and Anthropic Messages payloads, aligned with the Rayline input format.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -16,19 +16,19 @@ pub enum ApiProtocol {
 
 /// One canonical role block (`<|im_start|>{role}\n{canonical_json}<|im_end|>\n`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArcRoleBlock {
+pub struct CascadeRoleBlock {
     pub role: String,
     pub content: String,
 }
 
-impl ArcRoleBlock {
+impl CascadeRoleBlock {
     /// Returns the exact ChatML-framed role block text fed to the encoder tokenizer.
     pub fn serialized(&self) -> String {
         format!("<|im_start|>{}\n{}<|im_end|>\n", self.role, self.content)
     }
 }
 
-/// Turn boundary classification matching `rayline-arc-decide`:
+/// Turn boundary classification matching the Rayline decide scheme:
 /// - `TaskStart`: opening request (no prior assistant turn).
 /// - `ToolResult`: continuation where the latest message is a tool result (`role: "tool"`,
 ///   Responses `function_call_output`, or Anthropic `tool_result` blocks).
@@ -42,8 +42,8 @@ pub enum TurnEvent {
 
 /// Serialized cascade router input plus lightweight metadata extracted from the request.
 #[derive(Debug, Clone)]
-pub struct SerializedArcInput {
-    pub blocks: Vec<ArcRoleBlock>,
+pub struct SerializedCascadeInput {
+    pub blocks: Vec<CascadeRoleBlock>,
     pub last_role: String,
     pub has_tools: bool,
     pub has_images: bool,
@@ -51,8 +51,8 @@ pub struct SerializedArcInput {
     pub event: TurnEvent,
 }
 
-impl SerializedArcInput {
-    /// Concatenated `arc-role-blocks-v2` text across all blocks.
+impl SerializedCascadeInput {
+    /// Concatenated `cascade-role-blocks-v2` text across all blocks.
     pub fn serialized_text(&self) -> String {
         let mut out = String::new();
         for b in &self.blocks {
@@ -591,8 +591,8 @@ fn collect_openai_chat_messages(messages: &[Value], canonical: &mut Vec<Canonica
 }
 
 /// Serializes an incoming OpenAI / Responses / Anthropic JSON request into canonical
-/// `arc-role-blocks-v2` role blocks matching `rayline-arc-input`.
-pub fn serialize_request(protocol: ApiProtocol, raw: &Value) -> SerializedArcInput {
+/// `cascade-role-blocks-v2` role blocks matching the Rayline input format.
+pub fn serialize_request(protocol: ApiProtocol, raw: &Value) -> SerializedCascadeInput {
     serialize_request_with_prior_history(protocol, raw, None)
 }
 
@@ -603,7 +603,7 @@ pub fn serialize_request_with_prior_history(
     protocol: ApiProtocol,
     raw: &Value,
     prior_chat_messages: Option<&[Value]>,
-) -> SerializedArcInput {
+) -> SerializedCascadeInput {
     let tool_defs = extract_tool_definitions(raw);
     let has_tools = !tool_defs.is_empty();
     let mut canonical: Vec<CanonicalMessage> = Vec::new();
@@ -680,16 +680,16 @@ pub fn serialize_request_with_prior_history(
         TurnEvent::UserMessage
     };
 
-    let mut blocks: Vec<ArcRoleBlock> = canonical
+    let mut blocks: Vec<CascadeRoleBlock> = canonical
         .into_iter()
-        .map(|m| ArcRoleBlock {
+        .map(|m| CascadeRoleBlock {
             role: m.role,
             content: canonical_json_dumps(&Value::Array(m.parts)),
         })
         .collect();
 
     if blocks.is_empty() {
-        blocks.push(ArcRoleBlock {
+        blocks.push(CascadeRoleBlock {
             role: "user".to_string(),
             content: canonical_json_dumps(&json!([{ "type": "text", "text": "" }])),
         });
@@ -700,7 +700,7 @@ pub fn serialize_request_with_prior_history(
         .last()
         .map_or_else(|| "user".to_string(), |b| b.role.clone());
 
-    SerializedArcInput {
+    SerializedCascadeInput {
         blocks,
         last_role,
         has_tools,
@@ -711,10 +711,10 @@ pub fn serialize_request_with_prior_history(
 }
 
 /// Derives a collision-resistant 128-bit fallback session key (`pfx:<32-hex>`) from an already
-/// serialized [`SerializedArcInput`] (leading `system` + first `user` block) so callers never run
+/// serialized [`SerializedCascadeInput`] (leading `system` + first `user` block) so callers never run
 /// [`serialize_request`] twice on the same request.
 pub fn derive_prefix_session_key_from_serialized(
-    serialized: &SerializedArcInput,
+    serialized: &SerializedCascadeInput,
 ) -> Option<(String, bool)> {
     let mut hasher = Sha256::new();
     let mut hashed_any = false;

@@ -40,7 +40,7 @@ pub struct ServeOptions {
     /// Request routing policy when serving multiple data-parallel (`--dp > 1`) replicas.
     pub dp_routing: crate::dp_router::DpRoutingPolicy,
     /// Optional native cascade hybrid local/cloud router (`--router`).
-    pub arc_router: Option<std::sync::Arc<crate::arc_router::ArcRouter>>,
+    pub cascade_router: Option<std::sync::Arc<crate::cascade_router::CascadeRouter>>,
 }
 
 impl Default for ServeOptions {
@@ -55,7 +55,7 @@ impl Default for ServeOptions {
             reasoning_budget_message: None,
             reasoning_effort_budget: true,
             dp_routing: crate::dp_router::DpRoutingPolicy::Prefix,
-            arc_router: None,
+            cascade_router: None,
         }
     }
 }

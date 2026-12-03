@@ -143,9 +143,9 @@ describe("shared metric derivations", () => {
       { time: 140, value: 1 },
     ]);
   });
-  it("validates optional arc_router snapshots", () => {
+  it("validates optional cascade_router snapshots", () => {
     const withRouter = snapshot({
-      arc_router: {
+      cascade_router: {
         total_requests: 104,
         local_requests: 33,
         cloud_requests: 71,
@@ -181,11 +181,13 @@ describe("shared metric derivations", () => {
         ],
       },
     });
-    expect(parseSnapshot(withRouter).arc_router?.total_spend_usd).toBe(1.68);
+    expect(parseSnapshot(withRouter).cascade_router?.total_spend_usd).toBe(
+      1.68,
+    );
     expect(() =>
       parseSnapshot({
         ...withRouter,
-        arc_router: { ...withRouter.arc_router, total_spend_usd: -1 },
+        cascade_router: { ...withRouter.cascade_router, total_spend_usd: -1 },
       }),
     ).toThrow();
   });

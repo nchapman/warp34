@@ -1027,14 +1027,14 @@ describe("Playground UI integration", () => {
     expect(JSON.parse(rawEditor.value).model).toBe("sql-expert");
   });
 
-  it("lets users switch between direct local model and <model>-router in Playground when ARC router is enabled", async () => {
+  it("lets users switch between direct local model and <model>-router in Playground when cascade router is enabled", async () => {
     render(
       <Dashboard
         state={{
           history: [
             snapshot({
               model: "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ",
-              arc_router: {
+              cascade_router: {
                 total_requests: 0,
                 local_requests: 0,
                 cloud_requests: 0,

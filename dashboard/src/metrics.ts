@@ -16,7 +16,7 @@ export interface CheckpointPoolStats {
   host_capacity: number;
   host_used: number;
 }
-export interface ArcRouterModelStats {
+export interface CascadeRouterModelStats {
   model: string;
   is_local: boolean;
   requests: number;
@@ -25,7 +25,7 @@ export interface ArcRouterModelStats {
   cached_tokens: number;
   spend_usd: number;
 }
-export interface ArcRouterMetrics {
+export interface CascadeRouterMetrics {
   total_requests: number;
   local_requests: number;
   cloud_requests: number;
@@ -39,7 +39,7 @@ export interface ArcRouterMetrics {
   cloud_upstream_errors: number;
   mean_router_latency_ms: number;
   total_spend_usd: number;
-  models: ArcRouterModelStats[];
+  models: CascadeRouterModelStats[];
 }
 export interface Snapshot {
   schema_version: 1;
@@ -85,7 +85,7 @@ export interface Snapshot {
     client_error: number;
     server_error: number;
   };
-  arc_router?: ArcRouterMetrics;
+  cascade_router?: CascadeRouterMetrics;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -111,7 +111,7 @@ function isCheckpointPoolStats(value: unknown): boolean {
     "host_used",
   ]);
 }
-function isArcRouterModelStats(value: unknown): boolean {
+function isCascadeRouterModelStats(value: unknown): boolean {
   return (
     isRecord(value) &&
     typeof value.model === "string" &&
@@ -125,7 +125,7 @@ function isArcRouterModelStats(value: unknown): boolean {
     ])
   );
 }
-function isArcRouterMetrics(value: unknown): boolean {
+function isCascadeRouterMetrics(value: unknown): boolean {
   return (
     isRecord(value) &&
     hasNumbers(value, [
@@ -144,7 +144,7 @@ function isArcRouterMetrics(value: unknown): boolean {
       "total_spend_usd",
     ]) &&
     Array.isArray(value.models) &&
-    value.models.every(isArcRouterModelStats)
+    value.models.every(isCascadeRouterModelStats)
   );
 }
 function isHistogram(value: unknown): boolean {
@@ -212,7 +212,8 @@ export function parseSnapshot(value: unknown): Snapshot {
     isRecord(speculation) &&
     (speculation.draft_tokens === null || isNumber(speculation.draft_tokens)) &&
     hasNumbers(http_responses, ["success", "client_error", "server_error"]) &&
-    (value.arc_router === undefined || isArcRouterMetrics(value.arc_router));
+    (value.cascade_router === undefined ||
+      isCascadeRouterMetrics(value.cascade_router));
   if (!valid)
     throw new Error(
       "Unsupported metrics response; refresh after upgrading the server",

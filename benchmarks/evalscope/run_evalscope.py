@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Managed warp34 + EvalScope evaluation runner for base-model & ARC-router sweeps.
+"""Managed warp34 + EvalScope evaluation runner for base-model & cascade-router sweeps.
 
 Boots `warp34 serve` on the selected GPU(s), runs a standardized EvalScope suite
 (`ifeval`, `gpqa_diamond`, `math_500`, `aime25`) via the OpenAI-compatible chat API,
 captures `/api/metrics` deltas per benchmark (decode tok/s, prompt/output tokens, and
-ARC router local/cloud split + USD spend when `--router` is enabled), and writes
+cascade router local/cloud split + USD spend when `--router` is enabled), and writes
 `summary.json` + `summary.md`.
 """
 
@@ -89,7 +89,7 @@ def build_preset_suites(
             {"dataset": "aime25", "limit": None, "dataset_args": {}},
         ]
     elif preset == "router":
-        # ARC-1.0-aligned deterministic router calibration suite (no external LLM judge/simulator):
+        # Deterministic router calibration suite (no external LLM judge/simulator):
         # 50 LiveCodeBench (v5_v6) + 100 BFCL-v4 (5x20) + 50 GPQA Diamond + 50 SWE-bench Verified Mini.
         # (`terminal_bench_v2_1` is opt-in via `--tasks terminal_bench_v2_1` due to 1.5h+ Harbor timeout noise.)
         specs = [
@@ -254,7 +254,7 @@ def extract_evalscope_score(
 
 
 def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) -> dict[str, Any]:
-    """Computes local engine + MTP + ARC router deltas between two `/api/metrics` snapshots."""
+    """Computes local engine + MTP + cascade router deltas between two `/api/metrics` snapshots."""
     tok_b = before.get("tokens") or {}
     tok_a = after.get("tokens") or {}
     req_b = before.get("requests") or {}
@@ -285,8 +285,8 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
         "speculation_draft_tokens": spec_drafted,
         "mtp_accept_rate": round(spec_accepted / spec_drafted, 4) if spec_drafted > 0 else None,
     }
-    ar_after = after.get("arc_router")
-    ar_before = before.get("arc_router") or {}
+    ar_after = after.get("cascade_router")
+    ar_before = before.get("cascade_router") or {}
     if isinstance(ar_after, dict):
         b_models = {m["model"]: m for m in (ar_before.get("models") or []) if "model" in m}
         model_deltas = []
@@ -305,7 +305,7 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
                         "spend_usd": round(float(m.get("spend_usd", 0.0)) - float(bm.get("spend_usd", 0.0)), 6),
                     }
                 )
-        out["arc_router"] = {
+        out["cascade_router"] = {
             "total_requests": int(ar_after.get("total_requests", 0)) - int(ar_before.get("total_requests", 0)),
             "local_requests": int(ar_after.get("local_requests", 0)) - int(ar_before.get("local_requests", 0)),
             "cloud_requests": int(ar_after.get("cloud_requests", 0)) - int(ar_before.get("cloud_requests", 0)),
@@ -423,7 +423,7 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
         out_toks = c_out if c_out is not None else perf["local_generation_tokens"]
         mtp_acc = perf.get("mtp_accept_rate")
         mtp_str = f"{100.0 * mtp_acc:.1f}%" if isinstance(mtp_acc, (int, float)) else "—"
-        ar = perf.get("arc_router")
+        ar = perf.get("cascade_router")
         if ar and ar["total_requests"] > 0:
             cloud_pct = f"{100.0 * ar['cloud_requests'] / ar['total_requests']:.1f}%"
             spend = f"${ar['spend_usd']:.4f}"
@@ -438,7 +438,7 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
         mean_pct = sum(scores) / len(scores)
         ov_mtp = summary["overall_telemetry"].get("mtp_accept_rate")
         ov_mtp_str = f"{100.0 * ov_mtp:.1f}%" if isinstance(ov_mtp, (int, float)) else "—"
-        ov_ar = summary["overall_telemetry"].get("arc_router")
+        ov_ar = summary["overall_telemetry"].get("cascade_router")
         if ov_ar and ov_ar["total_requests"] > 0:
             ov_cloud = f"{100.0 * ov_ar['cloud_requests'] / ov_ar['total_requests']:.1f}%"
             ov_spend = f"${ov_ar['spend_usd']:.4f}"
@@ -507,9 +507,9 @@ def run_compare(dirs: list[str]) -> int:
                 cells.append(f"{pct:.2f}%")
             else:
                 cells.append("—")
-            if t and "arc_router" in t.get("telemetry", {}):
+            if t and "cascade_router" in t.get("telemetry", {}):
                 has_router = True
-                total_spend += t["telemetry"]["arc_router"]["spend_usd"]
+                total_spend += t["telemetry"]["cascade_router"]["spend_usd"]
         avg_s = f"**{sum(vals) / len(vals):.2f}%**" if vals else "—"
         spend_s = f"${total_spend:.4f}" if has_router else "—"
         n400 = audit.get("http_400", 0)
@@ -567,7 +567,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--offline", action="store_true", default=True, help="Pass --offline to warp34 serve")
     ap.add_argument("--online-hub", action="store_true", help="Allow HF Hub network checks in warp34 serve")
-    ap.add_argument("--router", action="store_true", help="Enable native ARC-1.0 router")
+    ap.add_argument("--router", action="store_true", help="Enable native cascade router")
     ap.add_argument("--router-cloud-models", default=None, help="--router-cloud-models value when --router is set")
     ap.add_argument("--router-policy", default=None, help="--router-policy (prefer-local, sage, swift)")
     ap.add_argument("--router-min-p-pass", type=float, default=None)

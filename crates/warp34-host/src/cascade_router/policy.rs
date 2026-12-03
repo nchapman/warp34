@@ -1,10 +1,10 @@
 //! Cascade router types and cloud-candidate resolution via the `models.dev` registry.
 //!
-//! The old ARC-1.0 `P(pass)` / Stage-1/2 / PII decision logic has been removed; routing is now
+//! The old `P(pass)` / Stage-1/2 / PII decision logic has been removed; routing is now
 //! the cascade (intake capability tier + lexical struggle observation, see [`cascade`]). What
 //! remains here is the routing target/decision vocabulary and the resolution of swappable cloud
 //! candidates into the two generalized remote tiers (`standard` / `frontier`). Tier inference is
-//! driven by explicit tier prefixes, model-ID tokens, and live `models.dev` pricing — no ARC
+//! driven by explicit tier prefixes, model-ID tokens, and live `models.dev` pricing — no
 //! runtime catalog or GPU model is involved.
 
 use super::registry::{
@@ -239,7 +239,7 @@ pub enum RouteTarget {
 }
 
 /// The cascade's routing decision. `p_pass`/`local_p_pass` now carry the lexical struggle score
-/// (the observation signal) for transparency headers; there is no ARC `P(pass)`.
+/// (the observation signal) for transparency headers; there is no `P(pass)`.
 #[derive(Debug, Clone)]
 pub struct RoutingDecision {
     pub target: RouteTarget,

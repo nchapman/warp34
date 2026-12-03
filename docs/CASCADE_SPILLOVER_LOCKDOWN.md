@@ -1,4 +1,4 @@
-# ARC Cloud Spillover — Chat-Completions Lockdown (Decision Record)
+# Cascade Cloud Spillover — Chat-Completions Lockdown (Decision Record)
 
 > **Status:** adopted on `fix/arc-router-spillover` (`ec46a10`). Supersedes the
 > universal cross-dialect router plan formerly in `ARC_UNIVERSAL_ROUTER_PLAN.md`.
@@ -6,11 +6,11 @@
 ## Problem (still real)
 
 Clients (pi, OpenCode, Claude Code, Codex CLI) see one logical model
-(`<alias>-router`) while ARC-1.0 multiplexes local GPU turns and heterogeneous
+(`<alias>-router`) while the cascade router multiplexes local GPU turns and heterogeneous
 cloud models. Clients therefore replay model-bound continuation state
 (encrypted `reasoning_details`, Anthropic thinking signatures, foreign tool-call
 ID formats) across backends, causing cross-model 400s. The cross-model history
-sanitizer in `arc_router/proxy.rs` (encrypted-reasoning stripping, thinking-
+sanitizer in `cascade_router/proxy.rs` (encrypted-reasoning stripping, thinking-
 signature removal, tool-ID normalization, vision downgrade) addresses this and
 is retained.
 

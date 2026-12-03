@@ -1,10 +1,10 @@
 //! Serialization parity and cascade routing integration tests for the native cascade router.
 //!
-//! The ARC-1.0 encoder/heads/`P(pass)` goldens were removed with the old router; what remains
+//! The encoder/heads/`P(pass)` goldens were removed with the old router; what remains
 //! verifies the request serializer (role blocks the cascade observes) and the cascade decision
 //! flow end to end.
 
-use warp34_host::arc_router::{
+use warp34_host::cascade_router::{
     cascade::{CascadeInput, Tier, decide_cascade, extract_reasoning},
     input::{ApiProtocol, TurnEvent, serialize_request},
     policy::{CloudCandidate, HeldTarget, RouteTarget, RoutingBasis},
