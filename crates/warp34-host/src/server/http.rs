@@ -1603,11 +1603,15 @@ impl OpenAiServerState {
             }
         };
 
-        // Lockdown: cloud spillover is OpenAI Chat Completions only. A cloud-bound
-        // decision on any other ingress API fail-fasts with a 503 instead of being
-        // translated or silently queued locally.
-        if let crate::cascade_router::policy::RouteTarget::Cloud(_) = &decision.target
-            && protocol != crate::cascade_router::input::ApiProtocol::OpenAiChat
+        // Protocol-matched spillover: a cloud-bound decision forwards only when a cloud
+        // endpoint speaks this request's ingress API. A cross-protocol pairing fail-fasts with
+        // an ingress-shaped error instead of being translated or silently queued locally.
+        if let crate::cascade_router::policy::RouteTarget::Cloud(cloud) = &decision.target
+            && !crate::cascade_router::proxy::UpstreamProxy::is_routable(
+                &cloud.endpoint,
+                cloud.fallback_endpoint.as_ref(),
+                protocol,
+            )
         {
             let resp = crate::cascade_router::proxy::UpstreamProxy::unsupported_spillover(protocol);
             super::request_log::cascade_route(
@@ -1648,6 +1652,7 @@ impl OpenAiServerState {
             let (resp, is_err) = proxy
                 .forward(
                     endpoint,
+                    protocol,
                     taken_body,
                     &cloud.wire,
                     &cloud.name,

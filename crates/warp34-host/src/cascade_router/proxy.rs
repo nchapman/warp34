@@ -458,11 +458,22 @@ fn sanitize_cross_model_history(body: &mut Value, capabilities: Option<&ModelCap
 /// `stream_options.include_usage` for streaming OpenAI-compatible Chat requests.
 fn prepare_upstream_body(
     body: &mut Value,
+    protocol: ApiProtocol,
     wire_model: &str,
     dialect: WireDialect,
     selected_effort: Option<&str>,
     capabilities: Option<&ModelCapabilities>,
 ) {
+    if protocol != ApiProtocol::OpenAiChat {
+        // Native Responses / Anthropic Messages passthrough: the caller already speaks the
+        // endpoint's wire protocol, so only pin the model (and apply cross-model history
+        // sanitization). No Chat-style reasoning/thinking/stream_options injection.
+        sanitize_cross_model_history(body, capabilities);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(wire_model.to_string()));
+        }
+        return;
+    }
     sanitize_cross_model_history(body, capabilities);
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -669,20 +680,34 @@ impl UpstreamProxy {
 
     /// Returns true if `protocol` can be forwarded natively to `endpoint`.
     ///
-    /// Lockdown: Cascade cloud spillover speaks OpenAI Chat Completions only. Responses
-    /// and Anthropic ingress are served locally; a cloud-bound decision for them is
-    /// rejected with a 503 at the HTTP layer, never translated.
+    /// Spillover is protocol-matched: the ingress API must equal the cloud endpoint's wire
+    /// dialect (OpenAI Chat -> a chat-capable endpoint, OpenAI Responses -> a `/responses`
+    /// endpoint, Anthropic Messages -> an Anthropic-native endpoint). A cross-protocol pairing
+    /// is rejected with an ingress-shaped error at the HTTP layer, never translated.
     pub fn supports_protocol(endpoint: &ProviderEndpoint, protocol: ApiProtocol) -> bool {
-        protocol == ApiProtocol::OpenAiChat && endpoint.dialect != WireDialect::AnthropicNative
+        match protocol {
+            ApiProtocol::OpenAiChat => matches!(
+                endpoint.dialect,
+                WireDialect::OpenAiChatCompat | WireDialect::OpenAiNative | WireDialect::OpenRouter
+            ),
+            ApiProtocol::OpenAiResponses => {
+                matches!(
+                    endpoint.dialect,
+                    WireDialect::OpenAiNative | WireDialect::OpenRouter
+                )
+            }
+            ApiProtocol::AnthropicMessages => endpoint.dialect == WireDialect::AnthropicNative,
+        }
     }
 
-    /// Ingress-shaped 503 for a cloud-bound decision on a non-Chat API: spillover is
-    /// OpenAI Chat Completions only, so fail fast instead of translating or silently
-    /// queueing the request locally.
+    /// Ingress-shaped error for a cloud-bound decision whose ingress API does not match the
+    /// selected cloud endpoint's protocol: spillover is protocol-matched, so fail fast instead
+    /// of translating across APIs or silently queueing the request locally.
     pub fn unsupported_spillover(protocol: ApiProtocol) -> Response {
-        let message = "Cascade cloud spillover supports OpenAI Chat Completions only; this request \
-             would route to cloud but its ingress API cannot spill. Retry when local capacity \
-             frees up, or run without --router-cloud-models for local-only serving.";
+        let message = "Cascade cloud spillover requires the ingress API to match the cloud \
+             endpoint's protocol; this request would route to a cloud endpoint that does not \
+             speak its ingress API. Configure a cloud model that serves this API, or run \
+             without --router-cloud-models for local-only serving.";
         let payload = match protocol {
             ApiProtocol::AnthropicMessages => serde_json::json!({
                 "type": "error",
@@ -738,6 +763,7 @@ impl UpstreamProxy {
     pub async fn forward(
         &self,
         endpoint: &ProviderEndpoint,
+        protocol: ApiProtocol,
         mut body: Value,
         wire_model: &str,
         model_display_name: &str,
@@ -748,14 +774,20 @@ impl UpstreamProxy {
         session_key: Option<&str>,
     ) -> (Response, bool) {
         let base = endpoint.base_url.trim_end_matches('/');
-        let url = if base.ends_with("/chat/completions") {
+        let path = match protocol {
+            ApiProtocol::OpenAiChat => "/chat/completions",
+            ApiProtocol::OpenAiResponses => "/responses",
+            ApiProtocol::AnthropicMessages => "/messages",
+        };
+        let url = if base.ends_with(path) {
             base.to_string()
         } else {
-            format!("{base}/chat/completions")
+            format!("{base}{path}")
         };
 
         prepare_upstream_body(
             &mut body,
+            protocol,
             wire_model,
             endpoint.dialect,
             Some(decision.reasoning_effort.as_str()),
@@ -763,7 +795,14 @@ impl UpstreamProxy {
         );
 
         let mut req = self.client.post(&url).json(&body);
-        if let Some(key) = &endpoint.api_key {
+        if endpoint.dialect == WireDialect::AnthropicNative {
+            // Anthropic Messages authenticates with `x-api-key` + a required version header,
+            // not a bearer token.
+            if let Some(key) = &endpoint.api_key {
+                req = req.header("x-api-key", key);
+            }
+            req = req.header("anthropic-version", "2023-06-01");
+        } else if let Some(key) = &endpoint.api_key {
             req = req.bearer_auth(key);
         }
         if endpoint.dialect == WireDialect::OpenRouter {
@@ -1001,6 +1040,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut chat_stream,
+            ApiProtocol::OpenAiChat,
             "anthropic/claude-sonnet-4.6",
             WireDialect::OpenRouter,
             Some("high"),
@@ -1023,6 +1063,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut explicit_effort,
+            ApiProtocol::OpenAiChat,
             "gpt-5.4",
             WireDialect::OpenAiNative,
             Some("high"),
@@ -1046,6 +1087,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut or_toggle_off,
+            ApiProtocol::OpenAiChat,
             "deepseek/deepseek-v4-pro",
             WireDialect::OpenRouter,
             Some("none"),
@@ -1060,6 +1102,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut compat_toggle_off,
+            ApiProtocol::OpenAiChat,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
             Some("none"),
@@ -1073,6 +1116,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut compat_high,
+            ApiProtocol::OpenAiChat,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1096,6 +1140,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut qwen,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1110,6 +1155,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut unknown,
+            ApiProtocol::OpenAiChat,
             "custom-gw/chat-model",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1130,6 +1176,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut toggle,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1145,6 +1192,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut caller,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1161,6 +1209,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut huge,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1179,6 +1228,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut budget_plus_effort,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1194,6 +1244,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut zero,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1209,6 +1260,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut effort_only,
+            ApiProtocol::OpenAiChat,
             "qwen3.8-max",
             WireDialect::OpenAiChatCompat,
             Some("high"),
@@ -1228,6 +1280,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut openai_chat,
+            ApiProtocol::OpenAiChat,
             "gpt-5.4",
             WireDialect::OpenAiNative,
             Some("high"),
@@ -1246,6 +1299,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut or_summary,
+            ApiProtocol::OpenAiChat,
             "anthropic/claude-sonnet-4.6",
             WireDialect::OpenRouter,
             Some("medium"),
@@ -1275,6 +1329,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut spark_to_gemini,
+            ApiProtocol::OpenAiChat,
             "gemini-4-argon",
             WireDialect::OpenAiChatCompat,
             Some("medium"),
@@ -1296,6 +1351,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut plain,
+            ApiProtocol::OpenAiChat,
             "gemini-4-argon",
             WireDialect::OpenAiChatCompat,
             Some("medium"),
@@ -1323,6 +1379,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut body,
+            ApiProtocol::OpenAiChat,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
             Some("medium"),
@@ -1348,6 +1405,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut body,
+            ApiProtocol::OpenAiChat,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
             Some("medium"),
@@ -1377,6 +1435,7 @@ mod tests {
         });
         prepare_upstream_body(
             &mut body,
+            ApiProtocol::OpenAiChat,
             "deepseek-v4-pro",
             WireDialect::OpenAiChatCompat,
             Some("medium"),
@@ -1397,7 +1456,8 @@ mod tests {
             api_key: Some("k".into()),
             env_hint: "OPENCODE_API_KEY".into(),
         };
-        // Chat ingress routes natively; non-Chat ingress never spills.
+        // Protocol-matched spillover: Chat ingress routes to Chat-capable endpoints; Responses
+        // and Anthropic ingress do not pair with a Chat-only endpoint.
         assert_eq!(
             UpstreamProxy::endpoint_for_protocol(&chat, None, ApiProtocol::OpenAiChat).base_url,
             chat.base_url
@@ -1411,8 +1471,26 @@ mod tests {
             assert!(!UpstreamProxy::supports_protocol(&chat, proto));
             assert!(!UpstreamProxy::is_routable(&chat, None, proto));
         }
-        // Anthropic-native endpoints never serve Chat directly; a Chat-capable fallback
-        // bridges them (config resolution rejects native-only entries at startup).
+        // Responses ingress needs a `/responses`-capable endpoint (native OpenAI / OpenRouter).
+        let native_openai = ProviderEndpoint {
+            dialect: WireDialect::OpenAiNative,
+            ..chat.clone()
+        };
+        assert!(UpstreamProxy::supports_protocol(
+            &native_openai,
+            ApiProtocol::OpenAiResponses
+        ));
+        assert!(UpstreamProxy::supports_protocol(
+            &native_openai,
+            ApiProtocol::OpenAiChat
+        ));
+        assert!(!UpstreamProxy::supports_protocol(
+            &native_openai,
+            ApiProtocol::AnthropicMessages
+        ));
+        // Anthropic-native endpoints serve Anthropic ingress natively and never pair with Chat
+        // or Responses ingress; a Chat-capable fallback bridges Chat ingress (config resolution
+        // rejects native-only entries at startup).
         let native = ProviderEndpoint {
             base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
             dialect: WireDialect::AnthropicNative,
@@ -1422,10 +1500,23 @@ mod tests {
             &native,
             ApiProtocol::OpenAiChat
         ));
+        assert!(UpstreamProxy::supports_protocol(
+            &native,
+            ApiProtocol::AnthropicMessages
+        ));
+        assert!(!UpstreamProxy::supports_protocol(
+            &native,
+            ApiProtocol::OpenAiResponses
+        ));
         assert!(!UpstreamProxy::is_routable(
             &native,
             None,
             ApiProtocol::OpenAiChat
+        ));
+        assert!(UpstreamProxy::is_routable(
+            &native,
+            None,
+            ApiProtocol::AnthropicMessages
         ));
         assert_eq!(
             UpstreamProxy::endpoint_for_protocol(&native, Some(&chat), ApiProtocol::OpenAiChat)

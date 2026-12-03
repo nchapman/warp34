@@ -332,26 +332,29 @@ impl CascadeRouter {
             Some(UpstreamProxy::new()?)
         };
         let empty_candidates: Arc<[CloudCandidate]> = Arc::from(Vec::new());
-        // Cloud spillover speaks OpenAI Chat Completions only. Every ingress protocol decides
-        // against the same Chat-routable candidates; the HTTP layer fail-fasts non-Chat requests
-        // with a 503 instead of silently queueing them locally.
+        // Protocol-matched spillover: each ingress protocol decides only against cloud candidates
+        // whose endpoint natively speaks that API, so a cross-protocol pairing never selects a
+        // cloud target (the HTTP layer fail-fasts any remaining mismatch with an ingress-shaped
+        // error instead of translating across APIs or silently queueing the request locally).
         let cloud_candidates_by_proto = if proxy.is_some() {
-            let filtered: Vec<CloudCandidate> = cloud_candidates
-                .iter()
-                .filter(|c| {
-                    UpstreamProxy::is_routable(
-                        &c.endpoint,
-                        c.fallback_endpoint.as_ref(),
-                        ApiProtocol::OpenAiChat,
-                    )
-                })
-                .cloned()
-                .collect();
-            let chat_candidates: Arc<[CloudCandidate]> = Arc::from(filtered);
+            let per_protocol = |protocol: ApiProtocol| {
+                let filtered: Vec<CloudCandidate> = cloud_candidates
+                    .iter()
+                    .filter(|c| {
+                        UpstreamProxy::is_routable(
+                            &c.endpoint,
+                            c.fallback_endpoint.as_ref(),
+                            protocol,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                Arc::from(filtered) as Arc<[CloudCandidate]>
+            };
             [
-                Arc::clone(&chat_candidates),
-                Arc::clone(&chat_candidates),
-                chat_candidates,
+                per_protocol(ApiProtocol::OpenAiChat),
+                per_protocol(ApiProtocol::OpenAiResponses),
+                per_protocol(ApiProtocol::AnthropicMessages),
             ]
         } else {
             [

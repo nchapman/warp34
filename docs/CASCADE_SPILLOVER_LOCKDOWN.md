@@ -1,6 +1,7 @@
-# Cascade Cloud Spillover — Chat-Completions Lockdown (Decision Record)
+# Cascade Cloud Spillover — Protocol-Matched Lockdown (Decision Record)
 
-> **Status:** adopted on `fix/arc-router-spillover` (`ec46a10`). Supersedes the
+> **Status:** adopted on `fix/arc-router-spillover` (`ec46a10`), relaxed to protocol-matched
+> spillover (Chat / Responses / Anthropic each spill to their own matching endpoint). Supersedes the
 > universal cross-dialect router plan formerly in `ARC_UNIVERSAL_ROUTER_PLAN.md`.
 
 ## Problem (still real)
@@ -31,25 +32,28 @@ the N+M adapter count understates the protocol-state-machine complexity.
 audit fixes are archived on branch `archive/universal-router` (`4c75136`,
 parent `f71a871`) — retrievable, not deleted.
 
-## Adopted solution: wire-protocol lock
+## Adopted solution: wire-protocol lock (no translation)
 
-Spillover speaks **OpenAI Chat Completions only** — a protocol lock, not a
-vendor lock. Any Chat-speaking provider qualifies (OpenRouter, opencode,
-Gemini-openai, custom OpenAI-compatible gateways).
+Spillover is **protocol-matched**: the ingress API must equal the cloud endpoint's wire dialect — a
+protocol lock, not a vendor lock, and **never a translation**. OpenAI Chat spills to any
+Chat-speaking endpoint (OpenRouter, opencode, Gemini-openai, custom OpenAI-compatible gateways);
+OpenAI Responses spills to a `/responses` endpoint (native OpenAI / OpenRouter); Anthropic
+Messages spills to an Anthropic-native endpoint. This is native passthrough per protocol — the
+universal-hub translation remains rejected for the audit reasons above.
 
-1. **Egress:** native Chat passthrough bodies to `{base}/chat/completions`;
-   usage/spend accounting on raw bytes. Per-model `models.dev` overrides still
-   resolve endpoints; an Anthropic-native primary with a provider-level Chat
-   bridge fallback routes through the bridge.
-2. **Startup fail-fast:** a `--router-cloud-models` entry resolving to an
-   Anthropic-native endpoint with **no** Chat bridge is a config error naming
-   the entry (`policy.rs`).
-3. **Ingress fail-fast:** `/v1/messages` and `/v1/responses` remain fully served
-   locally, but a cloud-bound decision on those ingresses returns an
-   ingress-shaped **503** (`server/http.rs`) — never translated, never silently
-   queued locally, not counted as an upstream cloud error.
-4. **Stateless only:** no `previous_response_id` / server-state continuation
-   across the cloud boundary.
+1. **Egress:** native passthrough bodies to `{base}/chat/completions`, `{base}/responses`, or
+   `{base}/messages` per the ingress protocol; Anthropic-native uses `x-api-key` +
+   `anthropic-version` auth. Usage/spend accounting on raw bytes. Per-model `models.dev`
+   overrides still resolve endpoints; an Anthropic-native primary with a provider-level Chat
+   bridge fallback routes Chat ingress through the bridge.
+2. **Startup fail-fast:** a `--router-cloud-models` entry resolving to an Anthropic-native
+   endpoint with **no** Chat bridge is a config error naming the entry (`policy.rs`).
+3. **Ingress fail-fast:** each ingress protocol decides only against cloud candidates that natively
+   speak it. A cloud-bound decision with no protocol match returns an ingress-shaped **503**
+   (`server/http.rs`) — never translated, never silently queued locally, not counted as an
+   upstream cloud error.
+4. **Stateless only:** no `previous_response_id` / server-state continuation across the cloud
+   boundary.
 
 Native safety-signal rendering was kept from the audit: Anthropic `refusal`
 stop_reason outranks partial tool calls; Responses `content_filter` renders

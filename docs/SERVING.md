@@ -233,8 +233,11 @@ Cloud candidates are configured with `--router-cloud-models` (e.g.
 `openrouter/anthropic/claude-sonnet-4.6,openrouter/anthropic/claude-opus-4.6`, or
 `alibaba-token-plan/qwen3.8-max`); endpoints, pricing, and the `standard`/`frontier` tier are resolved
 via [`models.dev`](https://models.dev/). `--router-cloud-urls` adds custom OpenAI-compatible endpoints.
-Bare `--router` stays local-only (no cloud spend). Spillover is **Chat-Completions-only**: cloud-bound
-`/v1/messages` and `/v1/responses` fail fast with an ingress-shaped `503`.
+Bare `--router` stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
+request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses`
+endpoint (native OpenAI / OpenRouter), and an Anthropic Messages request to an Anthropic-native
+endpoint. Each ingress protocol decides only against cloud candidates that natively speak it; a
+cross-protocol pairing fails fast with an ingress-shaped `503` (never translated across APIs).
 
 Point clients at the `"<model>-router"` alias. Every routed response carries `x-warp34-route*`
 transparency headers (`x-warp34-route`, `x-warp34-route-basis`, `x-warp34-route-latency-ms`); bases
