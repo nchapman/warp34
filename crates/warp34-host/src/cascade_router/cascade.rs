@@ -135,7 +135,16 @@ pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
 pub fn parse_intake_assessment(resp: &Value) -> Option<(Tier, f64)> {
     let ans = resp.get("answers")?.get("tier")?;
     if let Some(choice) = ans.get("choice").and_then(Value::as_str) {
-        return Tier::parse(choice).map(|t| (t, 1.0));
+        let tier = Tier::parse(choice)?;
+        // The readout answers choice questions with both `choice` and `probabilities`; prefer the
+        // chosen tier's actual probability over a hard-coded 1.0 so the telemetry is meaningful.
+        let confidence = ans
+            .get("probabilities")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(tier.label()))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        return Some((tier, confidence));
     }
     if let Some(probs) = ans.get("probabilities").and_then(Value::as_object) {
         let best = probs
@@ -468,7 +477,7 @@ mod tests {
         let choice = json!({"answers": {"tier": {"type": "choice", "choice": "STANDARD", "probabilities": {"LOCAL": 0.07, "STANDARD": 0.9, "FRONTIER": 0.03}}}});
         assert_eq!(parse_intake_tier(&choice), Some(Tier::Standard));
         assert_eq!(parse_intake_tier(&json!({})), None);
-        // Assessment carries the chosen tier's confidence (max probability; 1.0 for an explicit label).
+        // Assessment carries the chosen tier's confidence (its probability; 1.0 only when absent).
         assert_eq!(parse_intake_assessment(&resp), Some((Tier::Standard, 0.8)));
         assert_eq!(
             parse_intake_assessment(&gen_resp),
@@ -476,7 +485,7 @@ mod tests {
         );
         assert_eq!(
             parse_intake_assessment(&choice),
-            Some((Tier::Standard, 1.0))
+            Some((Tier::Standard, 0.9))
         );
         assert_eq!(parse_intake_assessment(&json!({})), None);
         assert_eq!(Tier::Standard.label(), "STANDARD");

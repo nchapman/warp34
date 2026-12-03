@@ -1653,7 +1653,7 @@ impl OpenAiServerState {
                     &cloud.name,
                     cloud.prices,
                     Some(&cloud.capabilities),
-                    router.metrics_arc(),
+                    router.metrics_handle(),
                     &decision,
                     session_key,
                 )

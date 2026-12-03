@@ -408,7 +408,7 @@ impl CascadeRouter {
         }
     }
 
-    pub fn metrics_arc(&self) -> Arc<RouterMetrics> {
+    pub fn metrics_handle(&self) -> Arc<RouterMetrics> {
         Arc::clone(&self.metrics)
     }
 
@@ -506,7 +506,7 @@ impl CascadeRouter {
             && is_trivial_acknowledgment(&task_text)
             && (!cloud_held || !is_affirmation(&task_text));
         let (intake_tier, intake_confidence) = if trivial_local {
-            (Some(Tier::Local), Some(1.0))
+            (Some(Tier::Local), None)
         } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
