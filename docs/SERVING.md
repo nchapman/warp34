@@ -247,9 +247,8 @@ cross-protocol pairing fails fast with an ingress-shaped `503` (never translated
 
 Point clients at the router alias: `"<model>-router"`, `"<model>/router"`, or the bare `router` / `auto`
 model names. Every routed response carries `x-warp34-route*` transparency headers (`x-warp34-route`,
-`x-warp34-route-basis`, `x-warp34-route-effort`, `x-warp34-route-latency-ms`; plus the legacy-named
-`x-warp34-route-p-pass` / `x-warp34-route-local-p-pass`, which carry the lexical struggle score — the
-`P(pass)` name predates the cascade router and is kept for wire compatibility); bases include
+`x-warp34-route-basis`, `x-warp34-route-struggle-score`, `x-warp34-route-effort`,
+`x-warp34-route-latency-ms`); bases include
 `cascade_trivial_local`, `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`,
 `session_held`, and `cascade_local`. PII pinning was dropped with the old PII head — prompt content ships to
 configured cloud providers unguarded, so only configure providers you trust.

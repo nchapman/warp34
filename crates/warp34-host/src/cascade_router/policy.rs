@@ -238,13 +238,12 @@ pub enum RouteTarget {
     Cloud(Box<CloudRouteTarget>),
 }
 
-/// The cascade's routing decision. `p_pass`/`local_p_pass` now carry the lexical struggle score
-/// (the observation signal) for transparency headers; there is no `P(pass)`.
+/// The cascade's routing decision. `struggle_score` is the lexical observation signal
+/// (the two fields formerly named `p_pass`/`local_p_pass` both carried it; there is no `P(pass)`).
 #[derive(Debug, Clone)]
 pub struct RoutingDecision {
     pub target: RouteTarget,
-    pub p_pass: f64,
-    pub local_p_pass: f64,
+    pub struggle_score: f64,
     pub reasoning_effort: String,
     pub basis: RoutingBasis,
     pub latency_ms: f64,

@@ -339,8 +339,7 @@ pub struct CascadeInput<'a> {
 fn local_decision(input: &CascadeInput<'_>, basis: RoutingBasis) -> RoutingDecision {
     RoutingDecision {
         target: RouteTarget::Local,
-        p_pass: input.struggle_score,
-        local_p_pass: input.struggle_score,
+        struggle_score: input.struggle_score,
         reasoning_effort: input.local_base_effort.clone(),
         basis,
         latency_ms: 0.0,
@@ -368,8 +367,7 @@ fn cloud_decision(
 ) -> RoutingDecision {
     RoutingDecision {
         target: RouteTarget::Cloud(Box::new(cloud_target(cand))),
-        p_pass: input.struggle_score,
-        local_p_pass: input.struggle_score,
+        struggle_score: input.struggle_score,
         reasoning_effort: "high".to_string(),
         basis,
         latency_ms: 0.0,

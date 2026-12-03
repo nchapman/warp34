@@ -598,10 +598,9 @@ pub fn apply_routing_headers(headers: &mut HeaderMap, decision: &RoutingDecision
             "x-warp34-route-basis",
             decision.basis.as_header_str().to_string(),
         ),
-        ("x-warp34-route-p-pass", format!("{:.4}", decision.p_pass)),
         (
-            "x-warp34-route-local-p-pass",
-            format!("{:.4}", decision.local_p_pass),
+            "x-warp34-route-struggle-score",
+            format!("{:.4}", decision.struggle_score),
         ),
         ("x-warp34-route-effort", decision.reasoning_effort.clone()),
         (
@@ -628,8 +627,7 @@ mod tests {
         let metrics = RouterMetrics::default();
         let make = |effort: &str| RoutingDecision {
             target: RouteTarget::Local,
-            p_pass: 0.8,
-            local_p_pass: 0.8,
+            struggle_score: 0.8,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,

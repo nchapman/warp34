@@ -3951,8 +3951,7 @@ mod tests {
 
         let make_decision = |effort: &str| RoutingDecision {
             target: RouteTarget::Local,
-            p_pass: 0.72,
-            local_p_pass: 0.72,
+            struggle_score: 0.72,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,
