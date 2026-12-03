@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
     CascadeInput, IntakeAssessor, Tier, build_intake_request, decide_cascade, extract_reasoning,
-    is_affirmation, is_trivial_acknowledgment, parse_intake_tier,
+    is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
 };
 use input::{
     ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
@@ -505,8 +505,8 @@ impl CascadeRouter {
             && !canonical.has_images
             && is_trivial_acknowledgment(&task_text)
             && (!cloud_held || !is_affirmation(&task_text));
-        let intake_tier = if trivial_local {
-            Some(Tier::Local)
+        let (intake_tier, intake_confidence) = if trivial_local {
+            (Some(Tier::Local), Some(1.0))
         } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
@@ -514,17 +514,20 @@ impl CascadeRouter {
                     match assessor(build_intake_request(&task_text, prior_assistant.as_deref()))
                         .await
                     {
-                        Ok(resp) => parse_intake_tier(&resp),
+                        Ok(resp) => match parse_intake_assessment(&resp) {
+                            Some((tier, confidence)) => (Some(tier), Some(confidence)),
+                            None => (None, None),
+                        },
                         Err(e) => {
                             eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
-                            None
+                            (None, None)
                         }
                     }
                 }
-                None => None,
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
         let mut decision = decide_cascade(&CascadeInput {
             intake_tier,
@@ -538,6 +541,8 @@ impl CascadeRouter {
         if trivial_local {
             decision.basis = RoutingBasis::CascadeTrivialLocal;
         }
+        decision.intake_tier = intake_tier.map(Tier::label);
+        decision.intake_confidence = intake_confidence;
         decision.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.metrics.record(&decision);
         Ok(decision)
@@ -625,6 +630,8 @@ mod tests {
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,
+            intake_tier: None,
+            intake_confidence: None,
         };
         metrics.record(&make("none"));
         metrics.record(&make("minimal"));

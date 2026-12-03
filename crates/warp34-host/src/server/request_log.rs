@@ -104,6 +104,8 @@ fn cascade_route_record(
         "basis": decision.basis.as_header_str(),
         "p_pass": round4(decision.p_pass),
         "local_p_pass": round4(decision.local_p_pass),
+        "intake_tier": decision.intake_tier,
+        "intake_confidence": decision.intake_confidence.map(round4),
         "reasoning_effort": decision.reasoning_effort,
         "turn_event": turn_event,
         "turn_count": turn_count,
@@ -555,6 +557,8 @@ mod tests {
             reasoning_effort: "medium".into(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 5.14159,
+            intake_tier: Some("STANDARD"),
+            intake_confidence: Some(0.8123456),
         };
         let row = cascade_route_record(
             "chat",
@@ -579,6 +583,8 @@ mod tests {
         assert_eq!(row["basis"], "cascade_local");
         assert_eq!(row["p_pass"], 0.5657);
         assert_eq!(row["local_p_pass"], 0.5657);
+        assert_eq!(row["intake_tier"], "STANDARD");
+        assert_eq!(row["intake_confidence"], 0.8123);
         assert_eq!(row["turn_event"], "tool_result");
         assert_eq!(row["turn_count"], 2);
         assert_eq!(row["prompt_chars"], 91234);

@@ -3951,6 +3951,8 @@ mod tests {
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,
+            intake_tier: None,
+            intake_confidence: None,
         };
 
         assert!(super::is_cascade_router_model("router", "bonsai-27b"));

@@ -248,6 +248,10 @@ pub struct RoutingDecision {
     pub reasoning_effort: String,
     pub basis: RoutingBasis,
     pub latency_ms: f64,
+    /// Intake-assessed tier label (LOCAL/STANDARD/FRONTIER) for the new human turn, if any.
+    pub intake_tier: Option<&'static str>,
+    /// Confidence of the intake assessment (chosen tier probability; 1.0 for explicit choice).
+    pub intake_confidence: Option<f64>,
 }
 
 #[cfg(test)]

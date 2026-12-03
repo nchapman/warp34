@@ -56,6 +56,15 @@ impl Tier {
             Self::Frontier => Some("frontier"),
         }
     }
+
+    /// Uppercase tier label for routing logs/telemetry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "LOCAL",
+            Self::Standard => "STANDARD",
+            Self::Frontier => "FRONTIER",
+        }
+    }
 }
 
 /// The intake question: the workhorse picks the cheapest capable tier for the task. Mirrors the
@@ -117,22 +126,29 @@ fn tail_truncate(s: &str, max_chars: usize) -> String {
 /// Parse the chosen tier from a `/v1/decisions` adapter response. Prefers the readout's `choice`
 /// label, then the highest-probability candidate, then a generation-model `noul`/`score` string.
 pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
+    parse_intake_assessment(resp).map(|(tier, _)| tier)
+}
+
+/// Parses the intake readout into the assessed tier and its confidence (the chosen
+/// tier's probability, or `1.0` for an explicit choice/noul/score label). `None` when
+/// the readout carries no usable tier.
+pub fn parse_intake_assessment(resp: &Value) -> Option<(Tier, f64)> {
     let ans = resp.get("answers")?.get("tier")?;
     if let Some(choice) = ans.get("choice").and_then(Value::as_str) {
-        return Tier::parse(choice);
+        return Tier::parse(choice).map(|t| (t, 1.0));
     }
     if let Some(probs) = ans.get("probabilities").and_then(Value::as_object) {
         let best = probs
             .iter()
             .filter_map(|(k, v)| v.as_f64().map(|p| (k.as_str(), p)))
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
-        return Tier::parse(best.0);
+        return Tier::parse(best.0).map(|t| (t, best.1));
     }
     if let Some(label) = ans.get("noul").and_then(Value::as_str) {
-        return Tier::parse(label);
+        return Tier::parse(label).map(|t| (t, 1.0));
     }
     if let Some(label) = ans.get("score").and_then(Value::as_str) {
-        return Tier::parse(label);
+        return Tier::parse(label).map(|t| (t, 1.0));
     }
     None
 }
@@ -319,6 +335,8 @@ fn local_decision(input: &CascadeInput<'_>, basis: RoutingBasis) -> RoutingDecis
         reasoning_effort: input.local_base_effort.clone(),
         basis,
         latency_ms: 0.0,
+        intake_tier: None,
+        intake_confidence: None,
     }
 }
 
@@ -346,6 +364,8 @@ fn cloud_decision(
         reasoning_effort: "high".to_string(),
         basis,
         latency_ms: 0.0,
+        intake_tier: None,
+        intake_confidence: None,
     }
 }
 
@@ -448,6 +468,18 @@ mod tests {
         let choice = json!({"answers": {"tier": {"type": "choice", "choice": "STANDARD", "probabilities": {"LOCAL": 0.07, "STANDARD": 0.9, "FRONTIER": 0.03}}}});
         assert_eq!(parse_intake_tier(&choice), Some(Tier::Standard));
         assert_eq!(parse_intake_tier(&json!({})), None);
+        // Assessment carries the chosen tier's confidence (max probability; 1.0 for an explicit label).
+        assert_eq!(parse_intake_assessment(&resp), Some((Tier::Standard, 0.8)));
+        assert_eq!(
+            parse_intake_assessment(&gen_resp),
+            Some((Tier::Frontier, 1.0))
+        );
+        assert_eq!(
+            parse_intake_assessment(&choice),
+            Some((Tier::Standard, 1.0))
+        );
+        assert_eq!(parse_intake_assessment(&json!({})), None);
+        assert_eq!(Tier::Standard.label(), "STANDARD");
     }
 
     #[test]
