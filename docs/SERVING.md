@@ -219,9 +219,9 @@ is lost on restart; a partially delivered stream cannot be transparently retried
 `serve --router` enables the in-process **cascade router** (no extra GPU model). It routes each
 request to the local workhorse or a configured cloud model and is the only router policy
 (`--router-policy cascade`; any other value is rejected — the `P(pass)` policies were removed).
-This feature is experimental: both routing signals are still being calibrated per workhorse
-(intake self-assessment is unreliable on agent-scaffolding prompts, and the lexical struggle model
-under-scores some workhorses' confusion), so genuine local failures are not yet reliably escalated.
+This feature is experimental: the routing signals are still being calibrated per workhorse (the
+struggle model is trained on Flash-Next traces and may under- or over-score other workhorses), so
+escalation thresholds may need tuning per model.
 
 - **Trivial turns** — pure chat pleasantries ("thanks") skip the intake readout and stay local
   (basis `cascade_trivial_local`); answer-shaped acks ("yes"/"ok") on a cloud-held session and
