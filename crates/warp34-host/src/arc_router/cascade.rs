@@ -9,7 +9,8 @@
 //!   scorer over exposed reasoning escalates a held-local session to cloud when off-track.
 //!
 //! Sticky session holds and no-downgrade-until-turn-complete are preserved by the caller
-//! (`ArcRouter::commit_session_hold`); PII pinning still forces local.
+//! (`ArcRouter::commit_session_hold`). PII pinning was dropped with the ARC PII head; cloud
+//! spills ship prompt content unguarded (a lightweight credential detector is a follow-up).
 
 use std::future::Future;
 use std::pin::Pin;

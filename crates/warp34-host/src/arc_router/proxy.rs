@@ -468,6 +468,9 @@ fn prepare_upstream_body(
         return;
     };
     obj.insert("model".to_string(), Value::String(wire_model.to_string()));
+    // Preserve a caller-set thinking budget before local extensions are stripped so a
+    // budget-capable upstream can honor it instead of the effort-derived default.
+    let caller_thinking_budget = obj.get("thinking_budget").and_then(Value::as_u64);
     for local_ext in [
         "chat_template_kwargs",
         "thinking_budget",
@@ -559,15 +562,22 @@ fn prepare_upstream_body(
                 let declares_effort = capabilities.is_some_and(|c| !c.effort_values.is_empty());
                 if declares_effort && !toggle_off {
                     obj.insert("reasoning_effort".to_string(), Value::String(effort));
-                } else if supports_reasoning && !toggle_off {
-                    // Reasoning models that declare no `effort` values (e.g. qwen3.8-max via
-                    // token-plan) still accept a `thinking_budget`. Bound it so a non-streaming
-                    // spill does not wait on an unbounded default thinking chain.
-                    let budget: u64 = match effort.as_str() {
+                } else if wire_model.to_ascii_lowercase().contains("qwen")
+                    && capabilities.is_some_and(|c| c.supports_reasoning && !c.supports_toggle)
+                    && !toggle_off
+                {
+                    // Qwen thinking models accept a `thinking_budget` even when models.dev lists no
+                    // effort values (e.g. qwen3.8-max via token-plan). Bound it so a non-streaming
+                    // spill does not wait on an unbounded default thinking chain. The budget is
+                    // independent of `max_tokens` (which caps the answer, not the thinking chain).
+                    // Non-qwen / unknown / toggle-only gateways are left untouched to avoid 400s on
+                    // unrecognized fields.
+                    let default_budget: u64 = match effort.as_str() {
                         "low" => 1024,
                         "medium" => 2048,
                         _ => 4096,
                     };
+                    let budget = caller_thinking_budget.unwrap_or(default_budget).max(1);
                     obj.entry("thinking_budget").or_insert(Value::from(budget));
                 }
             }
@@ -1044,6 +1054,78 @@ mod tests {
             Some(&toggle_caps),
         );
         assert_eq!(compat_high["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn qwen_thinking_budget_is_gated_and_honors_caller() {
+        // Qwen reasoning models without declared effort values get a bounded thinking_budget.
+        let qwen_caps = ModelCapabilities {
+            effort_values: vec![],
+            supports_toggle: false,
+            supports_reasoning: true,
+            ..ModelCapabilities::default()
+        };
+        let mut qwen = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut qwen,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(qwen["thinking_budget"], 4096);
+
+        // Unknown / non-qwen gateways are left untouched (no unrecognized field -> no 400).
+        let mut unknown = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut unknown,
+            "custom-gw/chat-model",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&ModelCapabilities::default()),
+        );
+        assert!(unknown.get("thinking_budget").is_none());
+
+        // Toggle-only models control reasoning via `enabled`, not a token budget.
+        let toggle_caps = ModelCapabilities {
+            effort_values: vec![],
+            supports_toggle: true,
+            supports_reasoning: true,
+            ..ModelCapabilities::default()
+        };
+        let mut toggle = serde_json::json!({
+            "model": "router",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut toggle,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&toggle_caps),
+        );
+        assert!(toggle.get("thinking_budget").is_none());
+
+        // A caller-set thinking budget is honored over the effort-derived default.
+        let mut caller = serde_json::json!({
+            "model": "router",
+            "thinking_budget": 512,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_upstream_body(
+            &mut caller,
+            "qwen3.8-max",
+            WireDialect::OpenAiChatCompat,
+            Some("high"),
+            Some(&qwen_caps),
+        );
+        assert_eq!(caller["thinking_budget"], 512);
     }
 
     #[test]
