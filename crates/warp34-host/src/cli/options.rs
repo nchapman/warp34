@@ -174,7 +174,7 @@ Serving Options (warp34 serve):
   --reasoning-budget-message <text>   Transition text injected before </think> on budget exhaustion ("" for none)
   --no-reasoning-effort-budget        Disable automatic OpenRouter % thinking caps (minimal=10%, low=20%,
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
-  --router                            Enable the native cascade router (intake tier + lexical struggle observation)
+  --router                            Enable the native cascade router, experimental (intake tier + lexical struggle observation)
   --router-policy <policy>            Routing policy: cascade (the only policy; intake capability tier + lexical observation)
   --router-cloud-models <csv|auto|none> Cloud models as provider/model, openrouter/vendor/model, https://host/v1#model, or standard=/frontier= (aliases: sonnet=/opus=) prefix (default: none = local-only; auto = detect from env keys)
   --router-struggle-operating-point <p50|p70|p80|p90|p95> Lexical observation escalation aggressiveness (default: p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)

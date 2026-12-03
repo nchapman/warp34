@@ -108,7 +108,7 @@ function CascadeRouterCard({
     >
       <CardHeader className="flex flex-row items-center justify-between gap-2">
         <CardTitle>
-          <h2 id="router-title">Router</h2>
+          <h2 id="router-title">Router (experimental)</h2>
         </CardTitle>
         <span className="muted numeric">
           {total > 0

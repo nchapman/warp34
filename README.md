@@ -8,7 +8,7 @@ A [fast](#performance) single-binary inference engine for **Qwen 3.5–3.8 Flash
 [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__89-76b900.svg)](docs/HARDWARE.md)
 [![Models on HF](https://img.shields.io/badge/Hugging%20Face-nchapman%2Fmodels-ffd21e.svg)](https://huggingface.co/nchapman/models)
 
-[Quickstart](#quickstart) · [Models](#pick-a-model-for-your-gpu) · [Images](#image-generation--editing) · [Performance](#performance) · [APIs & Agents](#apis--coding-agents) · [Hybrid Routing](#hybrid-localcloud-routing---router) · [Docs](#documentation)
+[Quickstart](#quickstart) · [Models](#pick-a-model-for-your-gpu) · [Images](#image-generation--editing) · [Performance](#performance) · [APIs & Agents](#apis--coding-agents) · [Hybrid Routing](#hybrid-localcloud-routing---router-experimental) · [Docs](#documentation)
 
 Written in Rust and CUDA with zero Python and zero NCCL. Built specifically for Qwen's hybrid Gated DeltaNet + full-attention LLMs and `Qwen-Image-2.1` diffusion on RTX 30-series (`sm_86`) and RTX 40-series (`sm_89`) GPUs.
 
@@ -190,7 +190,7 @@ claude --model "nchapman/Qwen3.8-27B-W4A16-HGPTQ"
 
 Common flags (`--tp 2`, `--draft-model`, `--lora-modules`, `--api-key-env`, `--offline`, Docker non-root/multi-GPU) and terminal chat (`warp34 chat`) are documented in [`docs/SERVING.md`](docs/SERVING.md).
 
-### Hybrid Local/Cloud Routing (`--router`)
+### Hybrid Local/Cloud Routing (`--router`, experimental)
 
 `warp34 serve` includes an optional in-process **cascade router** with no extra GPU model. On each new task the loaded workhorse self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision readout, and a GPU-free lexical struggle scorer (TF-IDF + logistic regression over exposed reasoning, cross-validated fail-AUC `0.769`) escalates a held-local session to cloud when it goes off-track. Easy turns stay on your local GPU; hard turns spill to cloud models using live pricing and endpoints auto-detected via [`models.dev`](https://models.dev/):
 
@@ -203,7 +203,8 @@ warp34 serve nchapman/Ternary-Bonsai-2.5-27B-warp34 --router \
 Point any client at the router model alias (`"<model>-router"`) and track per-model splits and live cloud spend on the `/` dashboard. Bare `--router` (without `--router-cloud-models`) stays local-only, so no cloud spend occurs unless you explicitly configure cloud models (or pass `--router-cloud-models auto`). Intake re-assesses on each new human turn (with the prior assistant response as context), and the sticky cloud hold applies only within an agent tool-loop — so a trivial follow-up in a long-lived chat returns to local instead of riding cloud forever.
 
 - **Best fit:** Multi-turn coding agents (DeepSWE, Terminal-Bench, SWE-bench), STEM reasoning QA (GPQA Diamond), and multimodal vision QA (MMMU-Pro).
-- **Limitations:** The struggle signal marks *hard* tasks, not necessarily *rescuable* ones; the frontier cloud rescue ceiling on genuine local failures is still being measured. Cloud spillover is **Chat-Completions-only** (`/v1/chat/completions`); cloud-bound `/v1/messages` and `/v1/responses` fail fast with an ingress-shaped `503` rather than spilling. PII pinning was dropped with the old ARC head — prompt content ships to configured cloud providers unguarded, so only configure cloud providers you trust.
+- **Status (experimental):** Both routing signals are still being calibrated per workhorse. Intake self-assessment is unreliable on agent-scaffolding prompts (a task can assess `LOCAL` from its wrapped form but `STANDARD` from the raw problem), and the lexical struggle model, trained on Flash-Next traces, under-scores Ornith-9B confusion — so genuine local failures are not yet reliably escalated. The frontier rescue ceiling itself is real: on SWE-bench Verified `django__django-11087`, Ornith-1.5-9B fails (123 calls, no patch) while `qwen3.8-max` solves it cleanly (44 calls).
+- **Spillover is protocol-matched:** an OpenAI Chat request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses` endpoint, and an Anthropic Messages request to an Anthropic-native endpoint. A cross-protocol pairing fails fast with an ingress-shaped `503` rather than being translated across APIs. PII pinning was dropped with the old ARC head — prompt content ships to configured cloud providers unguarded, so only configure cloud providers you trust.
 
 ---
 

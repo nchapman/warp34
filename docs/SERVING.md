@@ -214,11 +214,14 @@ qualification procedure, not a claim that the repository configures a supervisor
 or that the hard-stop rehearsal has already passed. In-memory Responses history
 is lost on restart; a partially delivered stream cannot be transparently retried.
 
-## Hybrid local/cloud routing (`--router`)
+## Hybrid local/cloud routing (`--router`, experimental)
 
 `serve --router` enables the in-process **cascade router** (no extra GPU model). It routes each
 request to the local workhorse or a configured cloud model and is the only router policy
 (`--router-policy cascade`; any other value is rejected — the `P(pass)` policies were removed).
+This feature is experimental: both routing signals are still being calibrated per workhorse
+(intake self-assessment is unreliable on agent-scaffolding prompts, and the lexical struggle model
+under-scores some workhorses' confusion), so genuine local failures are not yet reliably escalated.
 
 - **Intake** — on each task boundary (the opening request or a new human turn) the loaded model
   self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision

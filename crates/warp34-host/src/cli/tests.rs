@@ -1601,7 +1601,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
             "preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)".to_string(),
         ),
         router_banner: Some(
-            "model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+            "experimental; model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
                 .to_string(),
         ),
         lora_adapters: Vec::new(),
@@ -1619,7 +1619,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
         "Vision       : preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)"
     ));
     assert!(banner.contains(
-        "Router       : model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+        "Router       : experimental; model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
     ));
     assert!(banner.contains("tq4_all (3.88x, 132B/row TQ4 all attention layers) [auto: stepped down from tq4 to fit full context]"));
     assert!(banner.contains("262144 tokens (16384 pages"));

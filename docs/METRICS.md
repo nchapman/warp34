@@ -163,8 +163,9 @@ When `--router` is enabled, the cascade router emits Prometheus counters (all pr
 The JSON `cascade_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
 `intake_cloud_requests`, `observation_spill_requests`, `effort_none/low/medium/high`,
 `mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
-spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort, latency,
-upstream status) — see [Per-turn Docker logs](#per-turn-docker-logs).
+spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort,
+latency, the intake-assessed `intake_tier`/`intake_confidence`, upstream status) — see
+[Per-turn Docker logs](#per-turn-docker-logs).
 
 ## Dashboard behavior
 

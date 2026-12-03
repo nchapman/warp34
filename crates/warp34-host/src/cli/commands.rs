@@ -1754,7 +1754,7 @@ pub(crate) fn run_serve(
             },
         )?;
         router_banner = Some(format!(
-            "model=\"{model}-router\", policy=cascade, struggle={struggle_point}, cloud={}",
+            "experimental; model=\"{model}-router\", policy=cascade, struggle={struggle_point}, cloud={}",
             router.cloud_summary(),
         ));
         serve.options.cascade_router = Some(std::sync::Arc::new(router));
