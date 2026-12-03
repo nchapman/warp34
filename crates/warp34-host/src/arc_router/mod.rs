@@ -10,6 +10,7 @@
 pub mod encoder;
 pub mod heads;
 pub mod input;
+pub mod lexical;
 pub mod policy;
 pub mod proxy;
 pub mod registry;
