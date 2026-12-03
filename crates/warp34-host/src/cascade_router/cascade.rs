@@ -322,6 +322,30 @@ pub fn extract_reasoning(blocks: &[CascadeRoleBlock]) -> String {
     out
 }
 
+/// Extracts the underlying task from agent scaffolding for intake assessment. Coding-agent
+/// harnesses (e.g. mini-swe-agent) wrap the real problem in role instructions and a recommended
+/// workflow; live calibration showed that scaffolding systematically biases the workhorse's
+/// self-assessment toward `LOCAL` (the same SWE task assesses `STANDARD` from the raw problem but
+/// `LOCAL` once wrapped, stable across samples and robust to an "ignore the scaffolding" rubric).
+/// When a delimited task block is present, assess that content rather than the instructions.
+/// Falls back to the full text when no delimiter is found.
+pub fn extract_intake_task(text: &str) -> String {
+    for tag in ["pr_description", "problem_statement", "task", "issue"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        if let Some(start) = text.find(&open) {
+            let rest = &text[start + open.len()..];
+            if let Some(end) = rest.find(&close) {
+                let inner = rest[..end].trim();
+                if !inner.is_empty() {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    text.to_string()
+}
+
 /// Inputs to the pure cascade decision (signals computed by the async caller).
 pub struct CascadeInput<'a> {
     /// Tier from the intake assessor; `Some` only on the intake turn.
@@ -663,5 +687,19 @@ mod tests {
             extract_reasoning(&blocks),
             "hmm let me think wait that failed"
         );
+    }
+
+    #[test]
+    fn extract_intake_task_strips_agent_scaffolding() {
+        let wrapped = "You are a helpful assistant.\n<pr_description>\nFix the deletion cascade bug.\n</pr_description>\n# Task Instructions\nfollow this workflow";
+        assert_eq!(
+            extract_intake_task(wrapped),
+            "Fix the deletion cascade bug."
+        );
+        // No delimiter (plain chat) -> unchanged, so trivial detection still works.
+        assert_eq!(extract_intake_task("thanks"), "thanks");
+        assert_eq!(extract_intake_task("refactor that"), "refactor that");
+        // Empty delimited block -> fall back to the full text.
+        assert_eq!(extract_intake_task("<task></task>"), "<task></task>");
     }
 }
