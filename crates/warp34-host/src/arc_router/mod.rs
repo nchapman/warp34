@@ -364,10 +364,28 @@ impl ArcRouter {
             Some(p) => StruggleModel::load(p)?,
             None => StruggleModel::from_json(include_str!("struggle_model.json"))?,
         };
-        let struggle_threshold = struggle_model
+        // Fail fast on an unknown operating point so a typo doesn't silently fall back to a
+        // miscalibrated threshold. Custom models without exported thresholds keep the 0.53 default.
+        let struggle_threshold = match struggle_model
             .thresholds
             .get(cfg.struggle_operating_point.as_str())
-            .map_or(0.53, |o| o.threshold);
+        {
+            Some(o) => o.threshold,
+            None if struggle_model.thresholds.is_empty() => 0.53,
+            None => {
+                let mut points: Vec<&str> = struggle_model
+                    .thresholds
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                points.sort_unstable();
+                return Err(format!(
+                    "invalid --router-struggle-operating-point `{}`: expected one of {}",
+                    cfg.struggle_operating_point,
+                    points.join(", ")
+                ));
+            }
+        };
         Ok(Self {
             cloud_candidates,
             cloud_candidates_by_proto,
@@ -603,5 +621,30 @@ mod tests {
         assert_eq!(snap.effort_low, 2);
         assert_eq!(snap.effort_medium, 1);
         assert_eq!(snap.effort_high, 3);
+    }
+
+    #[test]
+    fn struggle_operating_point_validated_and_selects_threshold() {
+        let base = || ArcRouterConfig {
+            cloud_model_filter: vec![],
+            local_base_effort: "high".to_string(),
+            offline: true,
+            struggle_model_path: None,
+            struggle_operating_point: "p80".to_string(),
+        };
+        // Default p80 loads and selects its exported threshold.
+        let r = ArcRouter::load(base()).unwrap();
+        let p80 = r.struggle_model.thresholds.get("p80").unwrap().threshold;
+        assert!((r.struggle_threshold - p80).abs() < 1e-9);
+        // A higher operating point selects a strictly higher escalation threshold.
+        let mut cfg = base();
+        cfg.struggle_operating_point = "p95".to_string();
+        let r95 = ArcRouter::load(cfg).unwrap();
+        assert!(r95.struggle_threshold > p80);
+        // An unknown point fails fast (listing valid points) rather than silently falling back.
+        let mut cfg = base();
+        cfg.struggle_operating_point = "p99".to_string();
+        let err = ArcRouter::load(cfg).err().expect("p99 should fail");
+        assert!(err.contains("p99") && err.contains("p80"), "err: {err}");
     }
 }

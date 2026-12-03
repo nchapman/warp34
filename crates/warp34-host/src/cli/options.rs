@@ -177,6 +177,7 @@ Serving Options (warp34 serve):
   --router                            Enable the native cascade router (intake tier + lexical struggle observation)
   --router-policy <policy>            Routing policy: cascade (the only policy; intake capability tier + lexical observation)
   --router-cloud-models <csv|auto|none> Cloud models as provider/model, openrouter/vendor/model, https://host/v1#model, or standard=/frontier= (aliases: sonnet=/opus=) prefix (default: none = local-only; auto = detect from env keys)
+  --router-struggle-operating-point <p50|p70|p80|p90|p95> Lexical observation escalation aggressiveness (default: p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
 
 Generation & Chat Options (warp34 chat / generate):
   -p, --prompt <text>                 Prompt text (omit in terminal with `warp34 chat` for interactive REPL)
@@ -300,6 +301,7 @@ pub(crate) struct ServeCliConfig {
     pub(crate) router_model: Option<String>,
     pub(crate) router_policy: Option<String>,
     pub(crate) router_cloud_models: Vec<String>,
+    pub(crate) router_struggle_operating_point: Option<String>,
     pub(crate) used: bool,
     pub(crate) rejected: Option<String>,
 }
@@ -420,6 +422,16 @@ impl ServeCliConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            return Ok(true);
+        }
+        if flag == "--router-struggle-operating-point" {
+            self.used = true;
+            *i += 1;
+            let value = args
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| "missing --router-struggle-operating-point value".to_string())?;
+            self.router_struggle_operating_point = Some(value);
             return Ok(true);
         }
         if !matches!(
