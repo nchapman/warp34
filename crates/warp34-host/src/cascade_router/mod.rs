@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, Tier, build_intake_request, decide_cascade, extract_intake_task,
-    extract_reasoning, is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
+    CascadeInput, IntakeAssessor, Tier, build_intake_request, decide_cascade, extract_reasoning,
+    is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
 };
 use input::{
     ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
@@ -477,14 +477,12 @@ impl CascadeRouter {
         let struggle_score = self.struggle_model.score(&reasoning);
         // Intake assesses the NEW user request (latest user block), with the prior assistant
         // response as context so referential follow-ups ("refactor that") resolve correctly.
-        let task_text = extract_intake_task(
-            &canonical
-                .blocks
-                .iter()
-                .rfind(|b| b.role == "user")
-                .map(|b| b.content.clone())
-                .unwrap_or_default(),
-        );
+        let task_text = canonical
+            .blocks
+            .iter()
+            .rfind(|b| b.role == "user")
+            .map(|b| b.content.clone())
+            .unwrap_or_default();
         let prior_assistant = canonical
             .blocks
             .iter()
