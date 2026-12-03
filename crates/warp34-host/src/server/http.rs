@@ -1454,6 +1454,7 @@ impl OpenAiServerState {
         explicit_session_key: Option<String>,
         force_local: bool,
         prior_chat_messages: Option<Vec<Value>>,
+        anthropic_beta: Option<&str>,
         body: &mut Value,
     ) -> Result<(Option<ArcRouteOutcome>, RequestSessionAffinity), ApiError> {
         let passthrough = |pin_session_key| {
@@ -1661,6 +1662,7 @@ impl OpenAiServerState {
                     router.metrics_handle(),
                     &decision,
                     session_key,
+                    anthropic_beta,
                 )
                 .await;
             let upstream_status = resp.status().as_u16();
@@ -1860,6 +1862,7 @@ async fn generate(
                 bypass_router,
                 header_session,
                 false,
+                None,
                 None,
                 &mut json,
             )
@@ -2624,6 +2627,7 @@ async fn responses_create(
                 explicit_session,
                 prev_resp_id.is_some() || store_enabled,
                 prev_resp_history,
+                None,
                 &mut body,
             )
             .await?;
@@ -2992,6 +2996,14 @@ async fn anthropic_messages(
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| format!("sess:{s}"));
+    // Client beta negotiation (e.g. `context-1m-2025-08-07`, interleaved thinking) must survive an
+    // Anthropic-native cloud spill; read it before the request body is consumed.
+    let anthropic_beta = request
+        .headers()
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let mut body = read_json(&s, request).await.map_err(to_anthropic_err)?;
     let (outcome, affinity) = s
         .maybe_cascade_route(
@@ -3000,6 +3012,7 @@ async fn anthropic_messages(
             header_session,
             false,
             None,
+            anthropic_beta.as_deref(),
             &mut body,
         )
         .await

@@ -569,9 +569,12 @@ def main() -> int:
     ap.add_argument("--online-hub", action="store_true", help="Allow HF Hub network checks in warp34 serve")
     ap.add_argument("--router", action="store_true", help="Enable native cascade router")
     ap.add_argument("--router-cloud-models", default=None, help="--router-cloud-models value when --router is set")
-    ap.add_argument("--router-policy", default=None, help="--router-policy (prefer-local, sage, swift)")
-    ap.add_argument("--router-min-p-pass", type=float, default=None)
-    ap.add_argument("--router-value", type=float, default=None)
+    ap.add_argument("--router-policy", default=None, help="--router-policy (cascade, the only policy)")
+    ap.add_argument(
+        "--router-struggle-operating-point",
+        default=None,
+        help="--router-struggle-operating-point (p50|p70|p80|p90|p95) when --router is set",
+    )
     ap.add_argument("--work-dir", required=False, default=None, help="Output directory")
     args = ap.parse_args()
 
@@ -639,10 +642,8 @@ def main() -> int:
             cmd += ["--router-cloud-models", args.router_cloud_models]
         if args.router_policy:
             cmd += ["--router-policy", args.router_policy]
-        if args.router_min_p_pass is not None:
-            cmd += ["--router-min-p-pass", str(args.router_min_p_pass)]
-        if args.router_value is not None:
-            cmd += ["--router-value", str(args.router_value)]
+        if args.router_struggle_operating_point:
+            cmd += ["--router-struggle-operating-point", args.router_struggle_operating_point]
 
     env = os.environ.copy()
     env["PATH"] = f"/opt/cuda/bin:{env.get('PATH', '')}"

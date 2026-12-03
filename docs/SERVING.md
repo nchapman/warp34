@@ -230,7 +230,7 @@ under-scores some workhorses' confusion), so genuine local failures are not yet 
   self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision
   readout, using the latest user request with the prior assistant response as truncated context.
 - **Observation** — a GPU-free lexical struggle scorer over exposed assistant reasoning escalates a
-  held-local session to cloud when it crosses the operating point.
+  held-local session to cloud when it crosses the operating point (`--router-struggle-operating-point`, one of `p50|p70|p80|p90|p95`).
 - **Sticky hold** — a cloud hold persists only across agent tool-loop (`ToolResult`) continuations
   (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
   chat returns to local.

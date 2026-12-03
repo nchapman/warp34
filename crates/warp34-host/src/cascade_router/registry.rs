@@ -574,8 +574,12 @@ impl ModelsDevRegistry {
         // gateways (e.g. `opencode-go`) pin each model to its native SDK + base URL.
         // Dialects without a warp34 egress translator yet (native Google GenAI `.../google/v1beta`)
         // keep the provider-level OpenAI-compat bridge, which serves those models via
-        // `/openai/v1/chat/completions`.
+        // `/openai/v1/chat/completions`. The override is only honored when the model actually
+        // belongs to the resolved provider: a model located through the OpenRouter fallback (or a
+        // prefix provider) is served by the provider we hold a key for, and its `provider.api`
+        // must not redirect the request — carrying this provider's key — to a foreign host.
         let prov_npm: Option<String> = self.providers.get(&provider_id).and_then(|p| p.npm.clone());
+        let model_owned_by_provider = direct_model.is_some();
         let (endpoint, fallback_endpoint) = self.apply_model_provider_override(
             ProviderEndpoint {
                 provider_id,
@@ -585,7 +589,9 @@ impl ModelsDevRegistry {
                 env_hint,
             },
             prov_npm.as_deref(),
-            raw_model.and_then(|m| m.provider.as_ref()),
+            raw_model
+                .filter(|_| model_owned_by_provider)
+                .and_then(|m| m.provider.as_ref()),
         );
 
         Ok(ResolvedCloudSpec {
@@ -995,6 +1001,50 @@ mod tests {
         assert_eq!(fb.dialect, WireDialect::OpenAiChatCompat);
         assert_eq!(fb.base_url, "https://opencode.ai/inference/go/openai/v1");
         assert_eq!(fb.api_key.as_deref(), Some("oc-key"));
+    }
+
+    /// A model reached through the OpenRouter fallback (only `OPENROUTER_API_KEY` set) belongs to
+    /// another provider. Its `provider.api` must not redirect the request — carrying the
+    /// OpenRouter key — to that provider's host; OpenRouter serves it at its own endpoint.
+    #[test]
+    fn per_model_override_is_not_applied_to_fallback_located_models() {
+        let json = r#"{
+            "openrouter": {
+                "id": "openrouter",
+                "api": "https://openrouter.ai/api/v1",
+                "npm": "@openrouter/ai-sdk-provider",
+                "env": ["OPENROUTER_API_KEY"],
+                "models": {}
+            },
+            "opencode-go": {
+                "id": "opencode-go",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "env": ["OPENCODE_API_KEY"],
+                "models": {
+                    "muse-spark-1.3-contributor": {
+                        "id": "muse-spark-1.3-contributor",
+                        "tool_call": true,
+                        "provider": {"npm": "@ai-sdk/openai", "api": "https://opencode.ai/inference/go/openai/v1"}
+                    }
+                }
+            }
+        }"#;
+        let reg = ModelsDevRegistry::from_json_bytes(json.as_bytes()).expect("parse");
+        let spec = reg
+            .resolve_spec("opencode-go/muse-spark-1.3-contributor", |k| {
+                (k == "OPENROUTER_API_KEY").then(|| "or-key".to_string())
+            })
+            .expect("resolve via openrouter fallback");
+        assert_eq!(spec.endpoint.provider_id, "openrouter");
+        assert_eq!(spec.endpoint.api_key.as_deref(), Some("or-key"));
+        assert_eq!(
+            spec.endpoint.base_url, "https://openrouter.ai/api/v1",
+            "foreign provider.api hijacked the OpenRouter endpoint"
+        );
+        assert_eq!(spec.endpoint.dialect, WireDialect::OpenRouter);
+        // Prices/capabilities still come from the located model.
+        assert!(spec.capabilities.tool_call);
     }
 
     #[test]

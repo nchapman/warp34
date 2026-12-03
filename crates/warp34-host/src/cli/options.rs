@@ -391,14 +391,9 @@ impl ServeCliConfig {
         }
         if flag == "--router" {
             self.used = true;
-            if let Some(next) = args.get(*i + 1)
-                && !next.starts_with('-')
-            {
-                *i += 1;
-                self.router_model = Some(next.clone());
-            } else {
-                self.router_model = Some("cascade".to_string());
-            }
+            // Pure flag: never consume the following token, so a positional model placed after
+            // `--router` is served rather than silently swallowed in favor of the default checkpoint.
+            self.router_model = Some("cascade".to_string());
             return Ok(true);
         }
         if flag == "--router-policy" {

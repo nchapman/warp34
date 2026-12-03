@@ -24,7 +24,7 @@ The 22 section numbers are stable inventory references. Readiness IDs group thei
   * **KV Cache Formats:** `--kv-format auto | tq4 | tq4_all | q8_0 | fp8 | fp16 | bf16` (default: `auto`, selecting `tq4` and auto-stepping down to `tq4_all` in `serve` when needed for full context; `fp8` requires `sm_89+`).
   * **Speculative Decoding & Context:** `--speculative auto | mtp | dflash2 | off` (default: `auto` in `serve`/`chat`/`generate`, `off` in `bench`/oracle), `--draft-model <id|path>`, `--mtp-k 1..3` (default 3), `-c` / `--ctx-size <auto|tokens>` or `--kv-pages <n>` (defaults to `auto` up to `256k` / `16,384` pages in `serve`, `16k` / `1,024` pages in `chat`, or `4k` / `256` pages in `generate`).
   * **Serving, Reasoning & LoRA Options:** `--api-key <val>` or `--api-key-env <NAME>`, `--served-model-name <alias>` (`--alias`, `-a`), `--no-webui`, `--lora <name=path_or_repo>` (`--lora-modules`, `--active-lora`), `--max-num-seqs <1..16>` (default 16), `--max-model-len <tokens>` (supports `k`/`M` suffixes), `--reasoning-effort <level>`, `--reasoning-budget <auto|off|n>`, `--reasoning-budget-message <text>`, `--no-reasoning-effort-budget`.
-  * **Cascade Router Options (experimental):** `--router`, `--router-policy cascade` (the only policy), `--router-cloud-models <csv|auto|none>` (including `https://host/v1#model` custom endpoints), `--router-struggle-operating-point <p50..p95>`.
+  * **Cascade Router Options (experimental):** `--router`, `--router-policy cascade` (the only policy), `--router-cloud-models <csv|auto|none>` (including `https://host/v1#model` custom endpoints), `--router-struggle-operating-point <p50|p70|p80|p90|p95>` (discrete exported points).
   * **Model Hub & Offline Options:** `--revision <ref>`, `--draft-revision <ref>`, `--offline` (reads strictly from `HF_HUB_CACHE`).
   * **Multimodal Options:** `--image <path|url>`, `--allow-remote-images` (SSRF-protected HTTP/HTTPS retrieval).
 
@@ -60,7 +60,7 @@ The 22 section numbers are stable inventory references. Readiness IDs group thei
   * In-process router with no extra GPU model: the loaded workhorse self-assesses a capability tier
     (`LOCAL`/`STANDARD`/`FRONTIER`) at each task boundary via its in-process decision readout, and a
     GPU-free lexical struggle scorer escalates a held-local session to cloud when it crosses the
-    operating point (`--router-struggle-operating-point p50..p95`). Pure pleasantries stay local via a
+    operating point (`--router-struggle-operating-point p50|p70|p80|p90|p95`). Pure pleasantries stay local via a
     fast path (`cascade_trivial_local`), and a cloud hold is sticky only across agent tool-loop turns.
   * Protocol-matched spillover: Chat / Responses / Anthropic ingress each spill only to cloud endpoints
     that natively speak that API (`--router-cloud-models`, resolved via `models.dev`); a cross-protocol

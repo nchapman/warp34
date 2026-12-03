@@ -91,7 +91,7 @@ struct UsageStreamTracker {
     prices: [f64; 4],
     is_sse: bool,
     is_anthropic: bool,
-    /// Incomplete SSE line carry-over across TCP chunk boundaries (bounded to 64 KiB).
+    /// Incomplete SSE line carry-over across TCP chunk boundaries (bounded to `MAX_SSE_LINE_BYTES`).
     sse_line_buf: Vec<u8>,
     sse_line_overflow: bool,
     /// Bounded non-SSE JSON body capture (up to 2 MiB) so large bodies never OOM.
@@ -772,6 +772,7 @@ impl UpstreamProxy {
         metrics: Arc<RouterMetrics>,
         decision: &RoutingDecision,
         session_key: Option<&str>,
+        anthropic_beta: Option<&str>,
     ) -> (Response, bool) {
         let base = endpoint.base_url.trim_end_matches('/');
         let path = match protocol {
@@ -802,6 +803,12 @@ impl UpstreamProxy {
                 req = req.header("x-api-key", key);
             }
             req = req.header("anthropic-version", "2023-06-01");
+            // Preserve the client's beta negotiation (e.g. `context-1m-2025-08-07`, interleaved
+            // thinking): dropping it would silently change the upstream contract for a spilled
+            // request that would have succeeded locally.
+            if let Some(beta) = anthropic_beta.filter(|b| !b.is_empty()) {
+                req = req.header("anthropic-beta", beta);
+            }
         } else if let Some(key) = &endpoint.api_key {
             req = req.bearer_auth(key);
         }

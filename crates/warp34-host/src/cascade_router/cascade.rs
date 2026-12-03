@@ -83,20 +83,26 @@ the single tier label.";
 /// Max chars of the prior assistant response carried into intake as context (tail-preserved) so a
 /// referential follow-up resolves without bloating the readout prompt.
 const PRIOR_CONTEXT_CHARS: usize = 2000;
+/// Cap on the new user request fed to the intake readout. The task statement leads, so the head
+/// is kept; a pasted file beyond this bound is left to the serving path, not the tier readout.
+const TASK_CONTEXT_CHARS: usize = 8000;
 
 /// Build the in-process `/v1/decisions` intake request for the NEW user request, optionally with
 /// the prior assistant response as context. Uses the adapter's `context` + `decisions` shape (a
 /// `choice` question over the three tiers). The question assesses the new request, not the prior
-/// turn, so a complex prior answer does not anchor a trivial follow-up toward cloud.
+/// turn, so a complex prior answer does not anchor a trivial follow-up toward cloud. Both inputs
+/// are serialized role-block parts; they are unwrapped to plain text (JSON markup would otherwise
+/// dominate the readout) and bounded so a pasted file keeps the readout prompt small.
 pub fn build_intake_request(task_text: &str, prior_assistant: Option<&str>) -> Value {
+    let task = head_truncate(&plain_text(task_text), TASK_CONTEXT_CHARS);
     let context = match prior_assistant
-        .map(|s| tail_truncate(s, PRIOR_CONTEXT_CHARS))
+        .map(|s| tail_truncate(&plain_text(s), PRIOR_CONTEXT_CHARS))
         .filter(|s| !s.is_empty())
     {
         Some(prior) => format!(
-            "[Prior assistant response — context only]\n{prior}\n\n[New user request]\n{task_text}"
+            "[Prior assistant response — context only]\n{prior}\n\n[New user request]\n{task}"
         ),
-        None => task_text.to_string(),
+        None => task,
     };
     json!({
         "context": context,
@@ -109,6 +115,18 @@ pub fn build_intake_request(task_text: &str, prior_assistant: Option<&str>) -> V
             "options": ["LOCAL", "STANDARD", "FRONTIER"]
         }]
     })
+}
+
+/// Keep the first `max_chars` characters of `s` (char-boundary safe), suffixed with an ellipsis
+/// when truncated. Intake keeps the head: the task statement leads, pasted files follow.
+fn head_truncate(s: &str, max_chars: usize) -> String {
+    let s = s.trim();
+    let n = s.chars().count();
+    if n <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    format!("{head}…")
 }
 
 /// Keep the last `max_chars` characters of `s` (char-boundary safe), prefixed with an ellipsis when
@@ -164,7 +182,7 @@ pub fn parse_intake_assessment(resp: &Value) -> Option<(Tier, f64)> {
 
 /// Extract plain text from a serialized role-block content string (a JSON array of
 /// `{"type":"text","text":...}` parts); falls back to the raw string when not part-shaped.
-fn plain_text(content: &str) -> String {
+pub fn plain_text(content: &str) -> String {
     if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(content) {
         let mut out = String::new();
         for p in &parts {
@@ -305,19 +323,50 @@ pub fn is_affirmation(content: &str) -> bool {
         .any(|w| AFFIRM.contains(&w))
 }
 
-/// Extract exposed assistant reasoning from serialized role blocks for the observation scorer.
-/// The serializer embeds reasoning as `thinking` parts; we also accept raw assistant content so
-/// the signal degrades gracefully when reasoning is not separated.
+/// Extracts the exposed reasoning from assistant blocks for the lexical struggle scorer. Block
+/// content is a serialized JSON parts array (`{"type":"thinking","thinking":...}` /
+/// `text` / `tool_use`); the scorer was trained on reasoning prose, so take the `thinking` (and
+/// visible `text`) fields and skip JSON markup and tool-call payloads, which would otherwise
+/// inject a constant markup floor and dilute the signal under L2 normalization. Falls back to
+/// the raw string when a block is not part-shaped (plain text).
 pub fn extract_reasoning(blocks: &[CascadeRoleBlock]) -> String {
     let mut out = String::new();
     for b in blocks {
         if b.role != "assistant" {
             continue;
         }
+        let text = thinking_and_text(b);
+        if text.is_empty() {
+            continue;
+        }
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(&b.content);
+        out.push_str(&text);
+    }
+    out
+}
+
+/// `thinking` + `text` fields of a serialized assistant parts array; raw string if not part-shaped.
+fn thinking_and_text(block: &CascadeRoleBlock) -> String {
+    let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(&block.content) else {
+        return block.content.clone();
+    };
+    let mut out = String::new();
+    for p in &parts {
+        let field = match p.get("type").and_then(Value::as_str) {
+            Some("thinking") => "thinking",
+            Some("text") => "text",
+            _ => continue,
+        };
+        if let Some(t) = p.get(field).and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(t);
+        }
     }
     out
 }
@@ -661,5 +710,63 @@ mod tests {
             extract_reasoning(&blocks),
             "hmm let me think wait that failed"
         );
+    }
+
+    /// Production blocks are serialized parts arrays, not plain text. The scorer must see the
+    /// reasoning prose, not the JSON markup or the tool-call payload (which for a coding agent
+    /// includes whole file contents): markup tokens appear in every block and would otherwise put a
+    /// constant floor under the score and dilute the signal under L2 normalization.
+    #[test]
+    fn extract_reasoning_unwraps_parts_and_skips_tool_payloads() {
+        let assistant = serde_json::json!([
+            {"type": "thinking", "thinking": "hmm the test still fails"},
+            {"type": "text", "text": "Let me look at the file."},
+            {"type": "tool_use", "id": "toolu_1", "name": "bash",
+             "input": {"cmd": "cat src/main.rs  # a very long file payload"}}
+        ])
+        .to_string();
+        let blocks = vec![
+            CascadeRoleBlock {
+                role: "user".into(),
+                content: serde_json::json!([{"type": "text", "text": "fix it"}]).to_string(),
+            },
+            CascadeRoleBlock {
+                role: "assistant".into(),
+                content: assistant,
+            },
+        ];
+        let out = extract_reasoning(&blocks);
+        assert_eq!(out, "hmm the test still fails Let me look at the file.");
+        for markup in ["\"type\"", "tool_use", "toolu_1", "main.rs"] {
+            assert!(!out.contains(markup), "leaked {markup}: {out}");
+        }
+    }
+
+    #[test]
+    fn intake_request_unwraps_parts_and_bounds_the_task() {
+        let task = serde_json::json!([
+            {"type": "text", "text": "Fix the deletion cascade bug."},
+            {"type": "image"}
+        ])
+        .to_string();
+        let prior = serde_json::json!([
+            {"type": "thinking", "thinking": "prior reasoning"},
+            {"type": "text", "text": "prior answer"}
+        ])
+        .to_string();
+        let req = build_intake_request(&task, Some(&prior));
+        let ctx = req["context"].as_str().unwrap();
+        assert!(ctx.contains("[New user request]\nFix the deletion cascade bug."));
+        assert!(ctx.contains("[Prior assistant response"));
+        assert!(
+            !ctx.contains("\"type\""),
+            "JSON markup leaked into intake: {ctx}"
+        );
+        // The task is head-truncated so a pasted file cannot overflow the readout.
+        let huge = "x".repeat(TASK_CONTEXT_CHARS + 500);
+        let req = build_intake_request(&huge, None);
+        let ctx = req["context"].as_str().unwrap();
+        assert!(ctx.ends_with('…'));
+        assert!(ctx.chars().count() <= TASK_CONTEXT_CHARS + 2);
     }
 }
