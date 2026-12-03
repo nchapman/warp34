@@ -223,6 +223,9 @@ This feature is experimental: both routing signals are still being calibrated pe
 (intake self-assessment is unreliable on agent-scaffolding prompts, and the lexical struggle model
 under-scores some workhorses' confusion), so genuine local failures are not yet reliably escalated.
 
+- **Trivial turns** — pure chat pleasantries ("thanks") skip the intake readout and stay local
+  (basis `cascade_trivial_local`); answer-shaped acks ("yes"/"ok") on a cloud-held session and
+  tool/image-bearing turns are excluded so an in-flight cloud task is not blindly downgraded.
 - **Intake** — on each task boundary (the opening request or a new human turn) the loaded model
   self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision
   readout, using the latest user request with the prior assistant response as truncated context.
@@ -235,17 +238,20 @@ under-scores some workhorses' confusion), so genuine local failures are not yet 
 Cloud candidates are configured with `--router-cloud-models` (e.g.
 `openrouter/anthropic/claude-sonnet-4.6,openrouter/anthropic/claude-opus-4.6`, or
 `alibaba-token-plan/qwen3.8-max`); endpoints, pricing, and the `standard`/`frontier` tier are resolved
-via [`models.dev`](https://models.dev/). `--router-cloud-urls` adds custom OpenAI-compatible endpoints.
-Bare `--router` stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
+via [`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
+`https://host/v1#model` form. Bare `--router` stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
 request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses`
 endpoint (native OpenAI / OpenRouter), and an Anthropic Messages request to an Anthropic-native
 endpoint. Each ingress protocol decides only against cloud candidates that natively speak it; a
 cross-protocol pairing fails fast with an ingress-shaped `503` (never translated across APIs).
 
-Point clients at the `"<model>-router"` alias. Every routed response carries `x-warp34-route*`
-transparency headers (`x-warp34-route`, `x-warp34-route-basis`, `x-warp34-route-latency-ms`); bases
-include `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`, `session_held`,
-and `cascade_local`. PII pinning was dropped with the old PII head — prompt content ships to
+Point clients at the router alias: `"<model>-router"`, `"<model>/router"`, or the bare `router` / `auto`
+model names. Every routed response carries `x-warp34-route*` transparency headers (`x-warp34-route`,
+`x-warp34-route-basis`, `x-warp34-route-effort`, `x-warp34-route-latency-ms`; plus the legacy-named
+`x-warp34-route-p-pass` / `x-warp34-route-local-p-pass`, which carry the lexical struggle score — the
+`P(pass)` name predates the cascade router and is kept for wire compatibility); bases include
+`cascade_trivial_local`, `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`,
+`session_held`, and `cascade_local`. PII pinning was dropped with the old PII head — prompt content ships to
 configured cloud providers unguarded, so only configure providers you trust.
 
 ## CLI scope and intentional omissions

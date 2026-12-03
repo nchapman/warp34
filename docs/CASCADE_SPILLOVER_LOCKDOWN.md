@@ -2,7 +2,8 @@
 
 > **Status:** adopted on `fix/arc-router-spillover` (`ec46a10`), relaxed to protocol-matched
 > spillover (Chat / Responses / Anthropic each spill to their own matching endpoint). Supersedes the
-> universal cross-dialect router plan formerly in `ARC_UNIVERSAL_ROUTER_PLAN.md`.
+> universal cross-dialect router plan (implementation and audit fixes archived on branch
+> `archive/universal-router`, `4c75136`; the plan document itself is no longer in the tree).
 
 ## Problem (still real)
 

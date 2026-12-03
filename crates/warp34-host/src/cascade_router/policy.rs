@@ -1,7 +1,7 @@
 //! Cascade router types and cloud-candidate resolution via the `models.dev` registry.
 //!
 //! The old `P(pass)` / Stage-1/2 / PII decision logic has been removed; routing is now
-//! the cascade (intake capability tier + lexical struggle observation, see [`cascade`]). What
+//! the cascade (intake capability tier + lexical struggle observation, see [`super::cascade`]). What
 //! remains here is the routing target/decision vocabulary and the resolution of swappable cloud
 //! candidates into the two generalized remote tiers (`standard` / `frontier`). Tier inference is
 //! driven by explicit tier prefixes, model-ID tokens, and live `models.dev` pricing — no

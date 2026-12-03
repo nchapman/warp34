@@ -164,8 +164,9 @@ The JSON `cascade_router` block mirrors these as `total_requests`, `local_reques
 `intake_cloud_requests`, `observation_spill_requests`, `effort_none/low/medium/high`,
 `mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
 spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort,
-latency, the intake-assessed `intake_tier`/`intake_confidence`, upstream status) — see
-[Per-turn Docker logs](#per-turn-docker-logs).
+latency, the intake-assessed `intake_tier`/`intake_confidence`, upstream status), and a failed cloud
+proxy attempt logs `cascade.upstream_error` (provider, wire model, upstream status, a 500-char error
+body preview — never request content) — see [Per-turn Docker logs](#per-turn-docker-logs).
 
 ## Dashboard behavior
 
