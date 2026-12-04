@@ -250,6 +250,57 @@ impl PageBitmap {
         None
     }
 
+    /// Counts free pages with index strictly `< limit`.
+    pub(crate) fn free_count_below(&self, limit: usize) -> usize {
+        let cap = limit.min(self.num_pages);
+        if cap == 0 || self.free_count == 0 {
+            return 0;
+        }
+        let full_words = cap / 64;
+        let rem = cap % 64;
+        let mut count = 0usize;
+        for &word in &self.words[..full_words] {
+            count += word.count_ones() as usize;
+        }
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            count += (self.words[full_words] & mask).count_ones() as usize;
+        }
+        count
+    }
+
+    /// Allocates the lowest-indexed free page strictly `< limit`, keeping
+    /// callers inside already-materialized slab prefixes and deterministic
+    /// across TP ranks.
+    pub(crate) fn alloc_below(&mut self, limit: usize) -> Option<i32> {
+        let cap = limit.min(self.num_pages);
+        if cap == 0 || self.free_count == 0 {
+            return None;
+        }
+        let full_words = cap / 64;
+        let rem = cap % 64;
+        for w in 0..full_words {
+            let word = self.words[w];
+            if word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                self.words[w] = word & !(1u64 << bit);
+                self.free_count -= 1;
+                return Some((w * 64 + bit) as i32);
+            }
+        }
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            let masked = self.words[full_words] & mask;
+            if masked != 0 {
+                let bit = masked.trailing_zeros() as usize;
+                self.words[full_words] &= !(1u64 << bit);
+                self.free_count -= 1;
+                return Some((full_words * 64 + bit) as i32);
+            }
+        }
+        None
+    }
+
     pub(crate) fn free(&mut self, page_id: i32) {
         if page_id < 0 {
             return;

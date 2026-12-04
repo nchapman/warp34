@@ -971,6 +971,32 @@ impl MambaRadixCache {
         false
     }
 
+    /// Returns `true` when `leaf_id` or any unlocked ancestor along a **unique** (single-child)
+    /// chain toward `ROOT` still holds an L1 VRAM KV page (crossing anchor checkpoints with
+    /// `mamba_value.is_some()`, but stopping at any branching ancestor with `children.len() > 1`).
+    /// Used as a final fallback in `evict_full_pages` so L1 VRAM pages in a unique ancestor can
+    /// never be permanently trapped behind a host-only leaf without disturbing shared branches.
+    fn unlocked_any_ancestor_has_vram_page(&self, leaf_id: RadixNodeId) -> bool {
+        let mut cur = leaf_id;
+        while cur != RadixNodeId::ROOT && self.nodes[cur.0].full_lock_ref == 0 {
+            if self.nodes[cur.0]
+                .value
+                .iter()
+                .any(|&p| !crate::cache::is_host_kv_page(p))
+            {
+                return true;
+            }
+            let Some(parent) = self.nodes[cur.0].parent else {
+                break;
+            };
+            if parent == RadixNodeId::ROOT || self.nodes[parent.0].children.len() > 1 {
+                break;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     /// Number of KV pages along `[nid .. ancestor_checkpoint)` from `nid`'s nearest
     /// ancestor with `mamba_value.is_some()` (or `ROOT` if none) down to `nid` (inclusive).
     pub fn pages_since_parent_checkpoint(&self, nid: RadixNodeId) -> usize {
@@ -1432,6 +1458,15 @@ impl MambaRadixCache {
                             && n.full_lock_ref == 0
                             && n.mamba_lock_ref == 0
                             && self.unlocked_chain_has_vram_page(nid)
+                    })
+                })
+                .or_else(|| {
+                    self.full_lru.iter().copied().find(|&nid| {
+                        let n = &self.nodes[nid.0];
+                        n.children.is_empty()
+                            && n.full_lock_ref == 0
+                            && n.mamba_lock_ref == 0
+                            && self.unlocked_any_ancestor_has_vram_page(nid)
                     })
                 });
             let Some(nid) = candidate else {
@@ -2390,6 +2425,38 @@ mod tests {
         let ev_l2 = radix.evict_host_pages(4);
         assert_eq!(ev_l2.freed_kv_pages.len(), 4);
         assert_eq!(radix.match_prefix(&turn1).matched_tokens, 64);
+        assert!(radix.sanity_check().is_ok());
+    }
+
+    #[test]
+    fn evict_full_pages_peels_host_only_leaf_to_reclaim_vram_ancestor() {
+        use crate::cache::{encode_host_kv_page, is_host_kv_page};
+        let mut radix = MambaRadixCache::new(16, 64);
+        // Parent anchor (64 tokens, 4 VRAM pages, mamba slot 1) + child leaf (32 tokens, 2 VRAM pages, mamba slot 2).
+        let p0: Vec<i32> = (1..=64).collect();
+        radix.insert(&p0, &[0, 1, 2, 3], &[], 1, 1);
+        let mut p1 = p0.clone();
+        p1.extend(65..=96);
+        radix.insert(&p1, &[0, 1, 2, 3, 4, 5], &[], 2, 2);
+
+        // Swap out ONLY the 2 leaf pages to L2 host RAM; the parent anchor still holds 4 VRAM pages.
+        let targets = radix.collect_swappable_vram_pages(2);
+        assert_eq!(targets.len(), 2);
+        let host_pids: Vec<i32> = (0..2).map(encode_host_kv_page).collect();
+        radix.apply_swapped_out_pages(&targets, &host_pids);
+
+        // `evict_full_pages(2)` must peel the host-only leaf and reclaim the ancestor's VRAM pages
+        // instead of stalling with 0 VRAM pages freed.
+        let ev = radix.evict_full_pages(2);
+        let freed_vram = ev
+            .freed_kv_pages
+            .iter()
+            .filter(|&&p| !is_host_kv_page(p))
+            .count();
+        assert!(
+            freed_vram >= 2,
+            "expected >= 2 VRAM pages reclaimed behind host-only leaf, got {freed_vram}"
+        );
         assert!(radix.sanity_check().is_ok());
     }
 }

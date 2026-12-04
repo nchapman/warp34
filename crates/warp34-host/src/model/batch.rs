@@ -35,6 +35,12 @@ impl Qwen3_5Engine {
     /// unlocked `MambaRadixCache` KV pages to L2 Host RAM (`HostKvSwapPool`), evicting the
     /// coldest L2-backed leaves if `HostKvSwapPool` is full, and falling back to destructive
     /// L1 leaf eviction (`evict_full_pages`) only when L2 Host swap is disabled or exhausted.
+    ///
+    /// To avoid multi-second synchronous `cudaHostAlloc` stalls on cold long-context prefills,
+    /// hot-path swap-out is bounded to already-materialized host slabs (allowing at most one
+    /// synchronous slab on the very first reclaim so small multi-turn evictions succeed
+    /// immediately), while a per-rank background pre-warmer pins additional slabs in parallel
+    /// behind GPU compute.
     fn reclaim_vram_kv_pages_from(&mut self, radix: &mut MambaRadixCache, needed_vram: usize) {
         let avail = self.ranks[0].kv_pool.free_count();
         if avail >= needed_vram {
@@ -50,65 +56,144 @@ impl Qwen3_5Engine {
         if max_host_pages > 0 {
             let desired_swap = deficit.max(64).min(max_host_pages);
             let mut targets = radix.collect_swappable_vram_pages(desired_swap);
-            let mut host_free = self
-                .ranks
-                .iter()
-                .map(|r| r.kv_pool.host_free_count())
-                .min()
-                .unwrap_or(0);
-            if !targets.is_empty() && host_free < targets.len() {
-                let ev_host = radix.evict_host_pages(targets.len() - host_free);
-                if !ev_host.freed_kv_pages.is_empty() || !ev_host.freed_mamba_slots.is_empty() {
-                    self.free_kv_pages(&ev_host.freed_kv_pages);
-                    self.free_state_slots(&ev_host.freed_mamba_slots);
-                }
-                host_free = self
+            let demand = targets.len();
+            if demand > 0 {
+                let slab_pages = self
+                    .ranks
+                    .iter()
+                    .map(|r| {
+                        r.kv_pool
+                            .host_swap
+                            .as_ref()
+                            .expect("max_host_pages > 0")
+                            .slab_pages
+                    })
+                    .min()
+                    .unwrap_or(crate::cache::HOST_KV_SLAB_PAGES)
+                    .max(1);
+                let min_installed_slabs = self
+                    .ranks
+                    .iter_mut()
+                    .map(|r| {
+                        r.kv_pool
+                            .host_swap
+                            .as_mut()
+                            .expect("max_host_pages > 0")
+                            .installed_prefix_slabs()
+                    })
+                    .min()
+                    .unwrap_or(0);
+                // Allow at most 1 synchronous slab on cold boot when the deficit fits in a
+                // single slab (preserving immediate L2 swap for small multi-turn evictions),
+                // and strictly 0 synchronous `cudaHostAlloc` calls on the hot path thereafter.
+                let page_limit = if min_installed_slabs == 0 && deficit <= slab_pages {
+                    slab_pages.min(max_host_pages)
+                } else {
+                    min_installed_slabs
+                        .saturating_mul(slab_pages)
+                        .min(max_host_pages)
+                };
+
+                let mut host_free = self
                     .ranks
                     .iter()
                     .map(|r| r.kv_pool.host_free_count())
                     .min()
                     .unwrap_or(0);
-                targets = radix.collect_swappable_vram_pages(desired_swap.min(host_free));
-            }
-            if !targets.is_empty() && host_free >= targets.len() {
-                let vram_pages: Vec<i32> = targets.iter().map(|&(_, _, pid)| pid).collect();
-                let mut per_rank_host: Vec<Vec<i32>> = Vec::with_capacity(self.ranks.len());
-                let mut ok = true;
-                for r in &mut self.ranks {
-                    let res = r
-                        .kv_pool
-                        .host_swap
-                        .as_mut()
-                        .expect("max_host_pages > 0")
-                        .swap_out_pages(
-                            &r.kv_pool.layers,
-                            r.kv_pool.num_pages,
-                            &vram_pages,
-                            &r.stream,
-                        );
-                    match res {
-                        Ok(hp) => per_rank_host.push(hp),
-                        Err(_) => {
-                            ok = false;
-                            break;
+                // Only evict cold L2 host pages when the materialized prefix can actually
+                // absorb this reclaim (`page_limit >= deficit`).
+                if page_limit >= deficit && host_free < demand {
+                    let ev_host = radix.evict_host_pages(demand - host_free);
+                    if !ev_host.freed_kv_pages.is_empty() || !ev_host.freed_mamba_slots.is_empty() {
+                        self.free_kv_pages(&ev_host.freed_kv_pages);
+                        self.free_state_slots(&ev_host.freed_mamba_slots);
+                    }
+                    host_free = self
+                        .ranks
+                        .iter()
+                        .map(|r| r.kv_pool.host_free_count())
+                        .min()
+                        .unwrap_or(0);
+                    targets = radix.collect_swappable_vram_pages(desired_swap.min(host_free));
+                }
+
+                let ready_free = self
+                    .ranks
+                    .iter()
+                    .map(|r| {
+                        r.kv_pool
+                            .host_swap
+                            .as_ref()
+                            .expect("max_host_pages > 0")
+                            .free_count_below(page_limit)
+                    })
+                    .min()
+                    .unwrap_or(0);
+                let used_host = max_host_pages.saturating_sub(host_free);
+                let prewarm_target_slabs = used_host
+                    .saturating_add(demand)
+                    .div_ceil(slab_pages)
+                    .saturating_add(crate::cache::HOST_KV_PREWARM_LOOKAHEAD_SLABS);
+
+                // Only demote when ready slabs cover the full deficit; otherwise skip partial
+                // swap-out (which `evict_full_pages` would immediately discard anyway), wake
+                // the background pre-warmer for the next reclaim, and fall through to fast L1
+                // eviction.
+                if ready_free >= deficit {
+                    targets.truncate(ready_free);
+                } else {
+                    targets.clear();
+                }
+                if !targets.is_empty() {
+                    let vram_pages: Vec<i32> = targets.iter().map(|&(_, _, pid)| pid).collect();
+                    let mut per_rank_host: Vec<Vec<i32>> = Vec::with_capacity(self.ranks.len());
+                    let mut ok = true;
+                    for r in &mut self.ranks {
+                        let res = r
+                            .kv_pool
+                            .host_swap
+                            .as_mut()
+                            .expect("max_host_pages > 0")
+                            .swap_out_pages_bounded(
+                                &r.kv_pool.layers,
+                                r.kv_pool.num_pages,
+                                &vram_pages,
+                                Some(page_limit),
+                                &r.stream,
+                            );
+                        match res {
+                            Ok(hp) => per_rank_host.push(hp),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && per_rank_host.windows(2).all(|w| w[0] == w[1]) {
+                        for r in &mut self.ranks {
+                            for &vp in &vram_pages {
+                                r.kv_pool.free_page(vp);
+                            }
+                        }
+                        radix.apply_swapped_out_pages(&targets, &per_rank_host[0]);
+                    } else {
+                        // Roll back allocated L2 host slots on any rank that succeeded; L1 VRAM
+                        // pages were only read (not freed yet), so TP=2 PageBitmaps stay in lockstep.
+                        for (r, hp) in self.ranks.iter_mut().zip(per_rank_host) {
+                            for h_pid in hp {
+                                r.kv_pool.free_page(h_pid);
+                            }
                         }
                     }
                 }
-                if ok && per_rank_host.windows(2).all(|w| w[0] == w[1]) {
-                    for r in &mut self.ranks {
-                        for &vp in &vram_pages {
-                            r.kv_pool.free_page(vp);
-                        }
-                    }
-                    radix.apply_swapped_out_pages(&targets, &per_rank_host[0]);
-                } else {
-                    // Roll back allocated L2 host slots on any rank that succeeded; L1 VRAM
-                    // pages were only read (not freed yet), so TP=2 PageBitmaps stay in lockstep.
-                    for (r, hp) in self.ranks.iter_mut().zip(per_rank_host) {
-                        for h_pid in hp {
-                            r.kv_pool.free_page(h_pid);
-                        }
-                    }
+
+                // Grow host slabs asynchronously across all ranks in parallel while GPU compute runs.
+                for r in &mut self.ranks {
+                    r.kv_pool
+                        .host_swap
+                        .as_mut()
+                        .expect("max_host_pages > 0")
+                        .request_prewarm(prewarm_target_slabs);
                 }
             }
         }

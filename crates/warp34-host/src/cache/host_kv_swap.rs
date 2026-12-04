@@ -10,7 +10,14 @@
 #[cfg(feature = "cuda")]
 use core::ffi::c_void;
 #[cfg(feature = "cuda")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
 #[cfg(feature = "cuda")]
 use warp34_kernels::ffi;
 
@@ -26,6 +33,10 @@ pub const HOST_KV_PAGE_BASE: i32 = 1_000_000;
 
 /// Number of KV pages per lazy-allocated L2 Host-RAM slab (`256` pages = `4,096` tokens).
 pub const HOST_KV_SLAB_PAGES: usize = 256;
+
+/// Extra L2 Host-RAM slabs pre-pinned asynchronously ahead of current demand once L2 swap
+/// becomes active, hiding `cudaHostAlloc` latency behind GPU prefill/decode compute.
+pub const HOST_KV_PREWARM_LOOKAHEAD_SLABS: usize = 4;
 
 /// Default process-wide L2 Host-RAM KV swap budget (`16 GiB`) across all tensor-parallel ranks.
 pub const DEFAULT_HOST_KV_SWAP_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
@@ -135,6 +146,9 @@ pub fn coalesce_swap_runs(
 static WARNED_KV_SWAP_PINNED_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "cuda")]
+static WARNED_KV_SWAP_PREWARM_ERROR: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "cuda")]
 enum HostKvSlab {
     Pinned(MappedHostBuffer),
     Pageable(Box<[u8]>),
@@ -188,6 +202,131 @@ struct HostKvLayerPlan {
     slab_comp_offset: usize,
 }
 
+#[cfg(feature = "cuda")]
+struct PrewarmState {
+    target_slabs: usize,
+    produced_slabs: usize,
+    ready: VecDeque<HostKvSlab>,
+    stop: bool,
+}
+
+#[cfg(feature = "cuda")]
+struct SlabPrewarmer {
+    shared: Arc<(Mutex<PrewarmState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "cuda")]
+impl SlabPrewarmer {
+    fn spawn(
+        device_id: i32,
+        slab_bytes: usize,
+        max_slabs: usize,
+        produced_slabs: usize,
+    ) -> Option<Self> {
+        let shared = Arc::new((
+            Mutex::new(PrewarmState {
+                target_slabs: produced_slabs.min(max_slabs),
+                produced_slabs: produced_slabs.min(max_slabs),
+                ready: VecDeque::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = match thread::Builder::new()
+            .name(format!("warp34-kv-prewarm-{device_id}"))
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !st.stop && st.produced_slabs >= st.target_slabs {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if st.stop {
+                        break;
+                    }
+                    drop(st);
+
+                    match HostKvSlab::alloc(device_id, slab_bytes) {
+                        Ok(slab) => {
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.stop {
+                                break;
+                            }
+                            if st.produced_slabs < max_slabs {
+                                st.produced_slabs += 1;
+                                st.ready.push_back(slab);
+                            }
+                        }
+                        Err(e) => {
+                            if !WARNED_KV_SWAP_PREWARM_ERROR.swap(true, Ordering::Relaxed) {
+                                eprintln!(
+                                    "warning: HostKvSwapPool prewarmer slab alloc failed on GPU {device_id}: {e}"
+                                );
+                            }
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.target_slabs = st.produced_slabs;
+                        }
+                    }
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                if !WARNED_KV_SWAP_PREWARM_ERROR.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "warning: failed to spawn HostKvSwapPool prewarmer thread on GPU {device_id}: {e}"
+                    );
+                }
+                return None;
+            }
+        };
+        Some(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn set_target(&self, target_slabs: usize, max_slabs: usize) {
+        let clamped = target_slabs.min(max_slabs);
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if clamped > st.target_slabs {
+            st.target_slabs = clamped;
+            cvar.notify_one();
+        }
+    }
+
+    fn note_sync_alloc(&self, max_slabs: usize) {
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.produced_slabs < max_slabs {
+            st.produced_slabs += 1;
+        }
+    }
+
+    fn drain_ready(&self) -> Vec<HostKvSlab> {
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.ready.drain(..).collect()
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for SlabPrewarmer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Lazy slab-allocated L2 Host-RAM KV page swap store paired with a rank's [`super::KvPool`].
 #[cfg(feature = "cuda")]
 pub struct HostKvSwapPool {
@@ -203,6 +342,7 @@ pub struct HostKvSwapPool {
     layer_plans: Vec<HostKvLayerPlan>,
     slabs: Vec<Option<HostKvSlab>>,
     free_pages: PageBitmap,
+    prewarmer: Option<SlabPrewarmer>,
 }
 
 #[cfg(feature = "cuda")]
@@ -265,6 +405,7 @@ impl HostKvSwapPool {
             layer_plans,
             slabs,
             free_pages: PageBitmap::new(max_pages),
+            prewarmer: None,
         }
     }
 
@@ -283,9 +424,74 @@ impl HostKvSwapPool {
         self.slabs.iter().filter(|s| s.is_some()).count()
     }
 
+    #[inline]
+    pub fn total_slabs(&self) -> usize {
+        self.slabs.len()
+    }
+
+    /// Installs any slabs completed by the background pre-warmer into the lowest
+    /// unallocated slab indices so the ready prefix grows monotonically.
+    pub fn drain_prewarmed_slabs(&mut self) {
+        let Some(prewarmer) = &self.prewarmer else {
+            return;
+        };
+        let ready = prewarmer.drain_ready();
+        if ready.is_empty() {
+            return;
+        }
+        let mut cursor = 0usize;
+        for slab in ready {
+            while cursor < self.slabs.len() && self.slabs[cursor].is_some() {
+                cursor += 1;
+            }
+            if cursor < self.slabs.len() {
+                self.slabs[cursor] = Some(slab);
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Number of contiguous slabs from index `0` that are already materialized in host RAM.
+    pub fn installed_prefix_slabs(&mut self) -> usize {
+        self.drain_prewarmed_slabs();
+        self.slabs.iter().take_while(|s| s.is_some()).count()
+    }
+
+    /// Counts free host pages with index strictly `< page_limit`.
+    #[inline]
+    pub fn free_count_below(&self, page_limit: usize) -> usize {
+        self.free_pages.free_count_below(page_limit)
+    }
+
+    /// Asynchronously pre-pins host slabs up to `target_slabs` on a background thread so
+    /// subsequent `reclaim_vram_kv_pages_from` calls do not stall prefill on `cudaHostAlloc`.
+    pub fn request_prewarm(&mut self, target_slabs: usize) {
+        self.drain_prewarmed_slabs();
+        let clamped = target_slabs.min(self.slabs.len());
+        if clamped <= self.allocated_slabs() || self.slab_bytes == 0 {
+            return;
+        }
+        if self.prewarmer.is_none() {
+            let allocated = self.slabs.iter().filter(|s| s.is_some()).count();
+            self.prewarmer =
+                SlabPrewarmer::spawn(self.device_id, self.slab_bytes, self.slabs.len(), allocated);
+        }
+        if let Some(prewarmer) = &self.prewarmer {
+            prewarmer.set_target(clamped, self.slabs.len());
+        }
+    }
+
     pub fn alloc_host_page(&mut self) -> Option<i32> {
         self.free_pages
             .alloc()
+            .map(|idx| encode_host_kv_page(idx as usize))
+    }
+
+    pub fn alloc_host_page_below(&mut self, page_limit: usize) -> Option<i32> {
+        self.free_pages
+            .alloc_below(page_limit)
             .map(|idx| encode_host_kv_page(idx as usize))
     }
 
@@ -308,7 +514,13 @@ impl HostKvSwapPool {
             ));
         }
         if self.slabs[slab_idx].is_none() {
+            self.drain_prewarmed_slabs();
+        }
+        if self.slabs[slab_idx].is_none() {
             self.slabs[slab_idx] = Some(HostKvSlab::alloc(self.device_id, self.slab_bytes)?);
+            if let Some(prewarmer) = &self.prewarmer {
+                prewarmer.note_sync_alloc(self.slabs.len());
+            }
         }
         Ok(self.slabs[slab_idx].as_mut().expect("slab initialized"))
     }
@@ -322,17 +534,35 @@ impl HostKvSwapPool {
         vram_pages: &[i32],
         stream: &CudaStream,
     ) -> Result<Vec<i32>> {
+        self.swap_out_pages_bounded(layers, total_vram_pages, vram_pages, None, stream)
+    }
+
+    /// Copies `vram_pages` (`0..num_pages`) from GPU VRAM into L2 Host-RAM pages strictly below
+    /// `page_limit` (when `Some`), avoiding synchronous `cudaHostAlloc` stalls on unmaterialized
+    /// slabs while keeping TP rank allocations deterministic.
+    pub fn swap_out_pages_bounded(
+        &mut self,
+        layers: &[KvLayerBuffer],
+        total_vram_pages: usize,
+        vram_pages: &[i32],
+        page_limit: Option<usize>,
+        stream: &CudaStream,
+    ) -> Result<Vec<i32>> {
         if vram_pages.is_empty() {
             return Ok(Vec::new());
         }
-        if self.free_count() < vram_pages.len() {
+        let avail = match page_limit {
+            Some(limit) => self.free_pages.free_count_below(limit),
+            None => self.free_count(),
+        };
+        if avail < vram_pages.len() {
             return Err(CudaError::with_detail(
                 -2,
                 "HostKvSwapPool exhausted",
                 format!(
                     "need {} host KV pages, only {} free",
                     vram_pages.len(),
-                    self.free_count()
+                    avail
                 ),
             ));
         }
@@ -348,7 +578,11 @@ impl HostKvSwapPool {
                     format!("vram_pid={vram_pid} not in 0..{total_vram_pages}"),
                 ));
             }
-            let host_pid = self.alloc_host_page().expect("checked free_count");
+            let host_pid = match page_limit {
+                Some(limit) => self.alloc_host_page_below(limit),
+                None => self.alloc_host_page(),
+            }
+            .expect("checked free_count");
             host_pages.push(host_pid);
         }
 
@@ -683,6 +917,80 @@ mod tests {
         assert_eq!(pages_tp1, pages_tp2);
         assert_eq!(pages_tp2 % HOST_KV_SLAB_PAGES, 0);
         assert!(pages_tp2 >= 40_000, "got {pages_tp2}");
+    }
+
+    #[test]
+    fn page_bitmap_bounded_prefix_allocation_reuses_low_indices_deterministically() {
+        let mut bm = crate::cache::PageBitmap::new(300);
+        assert_eq!(bm.free_count_below(0), 0);
+        assert_eq!(bm.free_count_below(70), 70);
+        assert_eq!(bm.free_count_below(500), 300);
+
+        // Allocate first 70 pages via bounded prefix; page 70 must stay unallocated.
+        for expected in 0..70 {
+            assert_eq!(bm.alloc_below(70), Some(expected));
+        }
+        assert_eq!(bm.free_count_below(70), 0);
+        assert_eq!(bm.alloc_below(70), None);
+        assert_eq!(bm.free_count(), 230);
+
+        // Advance the roving cursor past 70 via normal alloc(), then free page 5:
+        // alloc_below(70) must still find and reuse page 5 deterministically.
+        assert_eq!(bm.alloc(), Some(70));
+        bm.free(5);
+        assert_eq!(bm.free_count_below(70), 1);
+        assert_eq!(bm.alloc_below(70), Some(5));
+        assert_eq!(bm.alloc_below(70), None);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn host_kv_swap_background_prewarmer_materializes_slabs_for_bounded_swap() {
+        use crate::cache::{KvFormatPolicy, KvPool};
+        use std::time::{Duration, Instant};
+
+        let stream = CudaStream::new(0).expect("stream");
+        let mut pool = KvPool::new_target_full_attn(0, &[3, 7], 2, 256, 16, 8, KvFormatPolicy::Tq4)
+            .expect("KvPool");
+        // 512 pages = 2 slabs of 256 pages.
+        pool.enable_host_swap(HOST_KV_SLAB_PAGES * 2);
+        let swap = pool.host_swap.as_mut().unwrap();
+        assert_eq!(swap.installed_prefix_slabs(), 0);
+        assert_eq!(swap.total_slabs(), 2);
+
+        swap.request_prewarm(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while swap.installed_prefix_slabs() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(swap.installed_prefix_slabs(), 2);
+        assert_eq!(
+            swap.free_count_below(HOST_KV_SLAB_PAGES),
+            HOST_KV_SLAB_PAGES
+        );
+
+        // Bounded swap inside slab 0 succeeds and stays below page_limit.
+        let p0 = pool.alloc_page().unwrap();
+        let p1 = pool.alloc_page().unwrap();
+        let host_pids = pool
+            .host_swap
+            .as_mut()
+            .unwrap()
+            .swap_out_pages_bounded(
+                &pool.layers,
+                pool.num_pages,
+                &[p0, p1],
+                Some(HOST_KV_SLAB_PAGES),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(host_pids.len(), 2);
+        assert!(
+            host_pids
+                .iter()
+                .all(|&hp| decode_host_kv_page(hp).unwrap() < HOST_KV_SLAB_PAGES)
+        );
     }
 
     #[cfg(feature = "cuda")]
