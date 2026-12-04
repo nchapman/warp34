@@ -14,10 +14,10 @@ use serde_json::{Map, Value};
 /// both `chat_template.jinja` and `tokenizer_config.json["chat_template"]`.
 pub const DEFAULT_QWEN_CHAT_TEMPLATE: &str = include_str!("default_qwen_chat_template.jinja");
 
-/// Embedded fallback Qwen4 ChatML template (compact `hardt...answer`, `<|im_start|>tool`
+/// Released Qwen4 compatibility template (compact `<think>…</think>`, `<|im_start|>tool`
 /// tool turns, effort line). Used for `qwen4`/`qwen4_moe` checkpoints that ship no
 /// usable Jinja template; the checkpoint's own template still takes precedence.
-pub const DEFAULT_QWEN4_CHAT_TEMPLATE: &str = include_str!("default_qwen4_chat_template.jinja");
+pub const DEFAULT_QWEN4_CHAT_TEMPLATE: &str = include_str!("../vendor/qwen4/chat_template.jinja");
 
 /// Upper bound on a chat template's source size. The largest real Qwen templates
 /// are a few KB; this rejects pathological repository-controlled input before
@@ -415,7 +415,7 @@ impl ChatTemplate {
         }
         // Qwen4 effort set (`xhigh|high|low|off`): normalize before rendering so a
         // checkpoint template (which `raise_exception`s on other levels) and the
-        // embedded fallback (which maps them itself) render identical prompts.
+        // embedded fallback receive the same supported effort.
         if self.is_qwen4()
             && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
         {
@@ -822,7 +822,7 @@ mod tests {
                 "clamp {req}"
             );
             let mut kw = Map::new();
-            kw.insert("enable_thinking".into(), Value::Bool(true));
+            kw.insert("enable_thinking".into(), Value::Bool(expected != "off"));
             kw.insert("reasoning_effort".into(), Value::String(req.into()));
             let msgs = vec![qwen4_msg("user", "Hi")];
             let line = format!("Reasoning effort is set to {expected}.");
@@ -891,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen4_effort_line_merges_into_single_system_turn() {
+    fn test_qwen4_effort_turn_precedes_caller_system_turn() {
         let tmpl = ChatTemplate::default_qwen4();
         // No caller system message: exactly one leading system turn with the effort line.
         let out = tmpl
@@ -903,13 +903,12 @@ mod tests {
             "{out}"
         );
 
-        // Caller system message: the effort line is merged into it, still one system turn,
-        // and the system turn comes first.
+        // The reference opens a separate turn for the caller's instructions.
         let msgs = vec![qwen4_msg("system", "Be terse."), qwen4_msg("user", "Hi")];
         let out = tmpl.render(&msgs, None, true, &Map::new()).unwrap();
-        assert_eq!(out.matches("<|im_start|>system").count(), 1, "{out}");
+        assert_eq!(out.matches("<|im_start|>system").count(), 2, "{out}");
         assert!(
-            out.starts_with("<|im_start|>system\nReasoning effort is set to high.\nBe terse.\n<|im_end|>\n<|im_start|>user"),
+            out.starts_with("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user"),
             "{out}"
         );
     }

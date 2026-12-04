@@ -1053,53 +1053,12 @@ fn test_qwen4_exp_flash_next_config_and_validation() {
 }
 
 /// Qwen4 MoE (`qwen4_moe`) is a pass-through of the `qwen4_exp` architecture:
-/// the config normalizes to the same family and keeps tiered MoE + PLE.
+/// the config normalizes to the same family and keeps tiered MoE + PLE. Field
+/// values mirror the real `Qwen/Qwen4-35B-A3B` `config.json` (text_config).
 #[test]
 fn test_qwen4_moe_config_normalizes_to_qwen4_exp() {
-    let q4_json: Json = serde_json::from_str(
-        r#"{
-        "architectures": ["Qwen4MoeForConditionalGeneration"],
-        "model_type": "qwen4_moe",
-        "text_config": {
-            "model_type": "qwen4_moe_text",
-            "hidden_size": 2048,
-            "num_hidden_layers": 40,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "vocab_size": 248320,
-            "rms_norm_eps": 1e-6,
-            "hc_count": 4,
-            "hc_lowrank": 320,
-            "indexer_n_heads": 4,
-            "indexer_kv_heads": 1,
-            "indexer_head_dim": 128,
-            "indexer_budget": 2048,
-            "indexer_compress_ratio": 4,
-            "linear_num_key_heads": 16,
-            "linear_num_value_heads": 32,
-            "linear_key_head_dim": 128,
-            "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4,
-            "num_experts": 512,
-            "num_experts_per_tok": 10,
-            "moe_intermediate_size": 640,
-            "shared_expert_intermediate_size": 640,
-            "ple_layer_ids": [2],
-            "ple_embed_dim": 2048,
-            "ple_conv_kernel_size": 4,
-            "ngram_size": 3,
-            "heads_per_ngram": 8,
-            "ngram_vocab_size_base": 20000000,
-            "make_ngram_vocab_size_divisible_by": 128,
-            "split_ngram_parts": 128,
-            "ple_embedding_dtype": "float8_e4m3fn",
-            "mtp_num_hidden_layers": 1,
-            "mtp_use_dedicated_embeddings": false
-        }
-    }"#,
-    )
-    .unwrap();
+    let q4_json: Json =
+        serde_json::from_str(include_str!("../../tests/fixtures/qwen4/config.json")).unwrap();
     let cfg = ModelConfig::from_json(&q4_json).unwrap();
     // `model_type` records the text-body type (as for Flash-Next); both root
     // `qwen4_moe` and body `qwen4_moe_text` normalize into the qwen4_exp family.
@@ -1109,7 +1068,12 @@ fn test_qwen4_moe_config_normalizes_to_qwen4_exp() {
     assert!(cfg.uses_qsa());
     assert!(cfg.uses_ple());
     assert!(cfg.uses_tiered_moe());
-    assert_eq!(cfg.num_experts, 512);
+    assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
+    assert_eq!(cfg.moe_intermediate_size, 512);
+    assert_eq!((cfg.hc_count, cfg.hc_lowrank), (4, 256));
+    assert_eq!((cfg.indexer_n_heads, cfg.indexer_head_dim), (4, 128));
+    assert_eq!(cfg.num_full_attention_layers(), 10);
+    assert_eq!(cfg.num_linear_attention_layers(), 30);
     assert_eq!(cfg.ple_layer_indices(), vec![1]);
     assert_eq!(cfg.num_hidden_layers, 40);
 

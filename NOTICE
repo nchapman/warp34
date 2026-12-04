@@ -50,3 +50,8 @@ Third-Party Attributions & Architectural Donors
 9. NVIDIA CUDA 13 Runtime Libraries (binary distributions & container images)
    - Files: `lib/libcudart.so.13`, `lib/libcublas.so.13`, `lib/libcublasLt.so.13`
    - Redistributed under the NVIDIA CUDA Toolkit End User License Agreement (EULA).
+
+10. Qwen4 Compatibility Template & Model Configuration Fixture
+   - Files: `crates/warp34-host/vendor/qwen4/chat_template.jinja`, `crates/warp34-host/tests/fixtures/qwen4/config.json`
+   - Source: `Qwen/Qwen4-35B-A3B` (revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`)
+   - License: Apache License, Version 2.0
