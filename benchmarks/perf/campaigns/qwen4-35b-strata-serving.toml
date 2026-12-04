@@ -1,0 +1,233 @@
+# Qwen4-35B-A3B head-to-head: warp34 v0.6.2 (W4A16-HGPTQ) vs Strata v0.2.27 (UD-Q4_K_M GGUF).
+# Standalone HTTP campaign; launch one profile manually, never concurrently.
+# All profiles remain unverified: schema validation is not serving qualification.
+# Strata recipe: docs/QWEN4_35B.md at 117c554a (trunk40 split + iq_pack --compat-bf16 +
+# uniform 40x256 expert profile; MTP sidecar via mtp_qwen4_rt.py). DFlash2 for Qwen4 is
+# blocked in Strata's engine (geometry port, doc section 13), so MTP is its best drafter.
+# Native (IQ) packs refuse --spec 0: the engine minimum is --spec 2 (lookup drafting),
+# so Strata's baseline profile is lookup-2, not pure target decode.
+# Hash pairing follows flash-next-serving: artifact_sha256 = source GGUF inventory,
+# conversion_inventory_sha256 = converted pack inventory. Retained preflight evidence
+# was verified against the pack inventory (the bytes the engine loads) at run time.
+schema_version = 1
+
+[run]
+seed = 34
+repetitions = 3
+warmup_requests = 1
+max_inflight = 1
+timeout_s = 1800
+
+[presets.quick]
+cases = ["short-chat", "coding-agent-replay"]
+repetitions = 1
+[presets.full]
+cases = ["short-chat", "prefill-context-r16", "code-context-r64", "prefix-primed-r16", "coding-agent-replay"]
+repetitions = 3
+[presets.release]
+cases = ["short-chat", "prefill-context-r16", "code-context-r64", "prefix-primed-r16", "coding-agent-replay"]
+repetitions = 5
+
+[engine_defaults]
+support = "unverified"
+cohort = "qwen4-35b-a3b-sm86"
+base_url = "http://127.0.0.1:18034/v1"
+request_overrides = {temperature = 0, chat_template_kwargs = {enable_thinking = false}}
+
+# ---------------- warp34 (W4A16-HGPTQ, TQ4 KV, 32K) ----------------
+
+[[engines]]
+id = "warp34-qwen4-tp1-plain"
+engine = "warp34"
+version = "7b0d671 (v0.6.2); binary e5745c5bfe027a6c7be5c199b1146a9a6b060005a4dda529ad1c52039cabc5af"
+gpu_count = 1
+gpu_ids = "0"
+parallelism = "TP=1"
+model = "/home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+model_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+artifact_sha256 = "f14490c5b4eb2cd11c9a541b9e3d51afbb1aa06f9678019ee2a38bc8a7bdbfd3"
+tokenizer_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+chat_template_sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+weight_format = "HGPTQ-W4A16"
+quantization_details = "HGPTQ symmetric INT4 g64 H64 text+MTP+vision; W8_g64 lm_head; lut4-gptq g32 mmap Layer-1 PLE; routed experts 100% VRAM-resident"
+activation_dtype = "float16"
+conv_state_dtype = "float16"
+kv_format = "tq4"
+speculation = "none"
+cache_config = "TQ4 KV 2048 pages (32768 tokens); max-num-seqs 1; planner-driven resident MoE"
+launch_command = "env PATH=/opt/cuda/bin:$PATH CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 ./target/release/warp34 serve --model /home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --tp 1 --kv-format tq4 --kv-pages 2048 --max-num-seqs 1 --speculative off --host 127.0.0.1 --port 18034"
+
+[[engines]]
+id = "warp34-qwen4-tp1-mtp3"
+engine = "warp34"
+version = "7b0d671 (v0.6.2); binary e5745c5bfe027a6c7be5c199b1146a9a6b060005a4dda529ad1c52039cabc5af"
+gpu_count = 1
+gpu_ids = "0"
+parallelism = "TP=1"
+model = "/home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+model_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+artifact_sha256 = "f14490c5b4eb2cd11c9a541b9e3d51afbb1aa06f9678019ee2a38bc8a7bdbfd3"
+tokenizer_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+chat_template_sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+weight_format = "HGPTQ-W4A16"
+quantization_details = "HGPTQ symmetric INT4 g64 H64 text+MTP+vision; W8_g64 lm_head; lut4-gptq g32 mmap Layer-1 PLE; routed experts 100% VRAM-resident"
+activation_dtype = "float16"
+conv_state_dtype = "float16"
+kv_format = "tq4"
+speculation = "mtp-k3"
+cache_config = "TQ4 KV 2048 pages (32768 tokens); max-num-seqs 1; native MTP k=3 lossless verify"
+launch_command = "env PATH=/opt/cuda/bin:$PATH CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 ./target/release/warp34 serve --model /home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --tp 1 --kv-format tq4 --kv-pages 2048 --max-num-seqs 1 --speculative mtp --mtp-k 3 --host 127.0.0.1 --port 18034"
+
+[[engines]]
+id = "warp34-qwen4-tp2-plain"
+engine = "warp34"
+version = "7b0d671 (v0.6.2); binary e5745c5bfe027a6c7be5c199b1146a9a6b060005a4dda529ad1c52039cabc5af"
+gpu_count = 2
+gpu_ids = "0,1"
+parallelism = "TP=2"
+model = "/home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+model_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+artifact_sha256 = "f14490c5b4eb2cd11c9a541b9e3d51afbb1aa06f9678019ee2a38bc8a7bdbfd3"
+tokenizer_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+chat_template_sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+weight_format = "HGPTQ-W4A16"
+quantization_details = "HGPTQ symmetric INT4 g64 H64 text+MTP+vision; W8_g64 lm_head; lut4-gptq g32 mmap Layer-1 PLE; routed experts 100% VRAM-resident"
+activation_dtype = "float16"
+conv_state_dtype = "float16"
+kv_format = "tq4"
+speculation = "none"
+cache_config = "TQ4 KV 2048 pages (32768 tokens); max-num-seqs 1; planner-driven resident MoE"
+launch_command = "env PATH=/opt/cuda/bin:$PATH CUDA_VISIBLE_DEVICES=0,1 HF_HUB_OFFLINE=1 ./target/release/warp34 serve --model /home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --tp 2 --kv-format tq4 --kv-pages 2048 --max-num-seqs 1 --speculative off --host 127.0.0.1 --port 18034"
+
+[[engines]]
+id = "warp34-qwen4-tp2-mtp3"
+engine = "warp34"
+version = "7b0d671 (v0.6.2); binary e5745c5bfe027a6c7be5c199b1146a9a6b060005a4dda529ad1c52039cabc5af"
+gpu_count = 2
+gpu_ids = "0,1"
+parallelism = "TP=2"
+model = "/home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+model_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+artifact_sha256 = "f14490c5b4eb2cd11c9a541b9e3d51afbb1aa06f9678019ee2a38bc8a7bdbfd3"
+tokenizer_revision = "5e82597bf93ef293cf22863e7aaa4d367e0469d5"
+chat_template_sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+weight_format = "HGPTQ-W4A16"
+quantization_details = "HGPTQ symmetric INT4 g64 H64 text+MTP+vision; W8_g64 lm_head; lut4-gptq g32 mmap Layer-1 PLE; routed experts 100% VRAM-resident"
+activation_dtype = "float16"
+conv_state_dtype = "float16"
+kv_format = "tq4"
+speculation = "mtp-k3"
+cache_config = "TQ4 KV 2048 pages (32768 tokens); max-num-seqs 1; native MTP k=3 lossless verify"
+launch_command = "env PATH=/opt/cuda/bin:$PATH CUDA_VISIBLE_DEVICES=0,1 HF_HUB_OFFLINE=1 ./target/release/warp34 serve --model /home/nchapman/.cache/huggingface/hub/models--nchapman--Qwen4-35B-A3B-W4A16-HGPTQ/snapshots/5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --tp 2 --kv-format tq4 --kv-pages 2048 --max-num-seqs 1 --speculative mtp --mtp-k 3 --host 127.0.0.1 --port 18034"
+
+# ---------------- Strata v0.2.27 (UD-Q4_K_M GGUF, FP16 KV, 32K) ----------------
+
+[[engines]]
+id = "strata-qwen4-tp1-lookup2"
+engine = "Strata"
+version = "v0.2.27 117c554a849ee34b46be7055de552d32fb1aa2b1; binary 722091e46fb8a007d57436c3b2a9146dade627ecd6fc124638ab18478558c853"
+gpu_count = 1
+gpu_ids = "0"
+parallelism = "single GPU expert cache; resident CPU expert arena"
+model = "qwen4-35b-a3b-strata-q4km"
+model_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+artifact_sha256 = "5fca394440f839a765c19efd8ebd5cb51ddbd26998cce4dd0ae6850b892e23a8"
+conversion_inventory_sha256 = "607abcf8752985f086b36198ba74846d2a7c4377e7535af06fd66531a1acb1a6"
+tokenizer_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+chat_template_sha256 = "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+weight_format = "GGUF UD-Q4_K_M; Strata iq_pack --compat-bf16"
+quantization_details = "Unsloth dynamic UD-Q4_K_M; trunk40 split (byte-exact slices); 302 small tensors rounded to BF16 (max |err| 0.00781); expert and PLE bytes unchanged; PLE read from shard 2"
+activation_dtype = "source-native mixed BF16/F32"
+kv_format = "fp16"
+speculation = "prompt lookup; spec 2 (engine minimum for native packs); no MTP drafter"
+cache_config = "auto GPU expert cache; uniform 40x256 profile; prefill 4096; FP16 KV 32768; parallel 1 FIFO; vram-reserve 512 MiB"
+launch_command = "cd /tmp/warp34-benchmark-refs/Strata && env PATH=/opt/cuda/bin:$PATH .venv/bin/python terminal/serve/server.py --engine strata --config /home/nchapman/Code/warp34/benchmarks/perf/campaigns/strata-qwen4-http.json --host 127.0.0.1 --port 18034 --offline --no-api-key --no-fit-max-tokens --parallel 1"
+
+[[engines]]
+id = "strata-qwen4-tp1-mtp4"
+engine = "Strata"
+version = "v0.2.27 117c554a849ee34b46be7055de552d32fb1aa2b1; binary 722091e46fb8a007d57436c3b2a9146dade627ecd6fc124638ab18478558c853"
+gpu_count = 1
+gpu_ids = "0"
+parallelism = "single GPU expert cache; resident CPU expert arena"
+model = "qwen4-35b-a3b-strata-q4km"
+model_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+artifact_sha256 = "5fca394440f839a765c19efd8ebd5cb51ddbd26998cce4dd0ae6850b892e23a8"
+conversion_inventory_sha256 = "607abcf8752985f086b36198ba74846d2a7c4377e7535af06fd66531a1acb1a6"
+tokenizer_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+chat_template_sha256 = "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+weight_format = "GGUF UD-Q4_K_M; Strata iq_pack --compat-bf16; MTP sidecar Q8_0 via mtp_qwen4_rt.py"
+quantization_details = "Unsloth dynamic UD-Q4_K_M; trunk40 split (byte-exact slices); 302 small tensors rounded to BF16 (max |err| 0.00781); expert and PLE bytes unchanged; PLE read from shard 2; drafter 1.96 GiB VRAM"
+activation_dtype = "source-native mixed BF16/F32"
+kv_format = "fp16"
+speculation = "MTP runtime drafter; spec 4"
+cache_config = "auto GPU expert cache; uniform 40x256 profile; prefill 4096; FP16 KV 32768; parallel 1 FIFO; vram-reserve 512 MiB"
+launch_command = "cd /tmp/warp34-benchmark-refs/Strata && env PATH=/opt/cuda/bin:$PATH .venv/bin/python terminal/serve/server.py --engine strata --config /home/nchapman/Code/warp34/benchmarks/perf/campaigns/strata-qwen4-mtp-http.json --host 127.0.0.1 --port 18034 --offline --no-api-key --no-fit-max-tokens --parallel 1"
+
+[[engines]]
+id = "strata-qwen4-tp2-mtp4"
+engine = "Strata"
+version = "v0.2.27 117c554a849ee34b46be7055de552d32fb1aa2b1; binary 722091e46fb8a007d57436c3b2a9146dade627ecd6fc124638ab18478558c853"
+gpu_count = 2
+gpu_ids = "0,1"
+parallelism = "layer split auto across 2 GPUs; resident CPU expert arena"
+model = "qwen4-35b-a3b-strata-q4km"
+model_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+artifact_sha256 = "5fca394440f839a765c19efd8ebd5cb51ddbd26998cce4dd0ae6850b892e23a8"
+conversion_inventory_sha256 = "607abcf8752985f086b36198ba74846d2a7c4377e7535af06fd66531a1acb1a6"
+tokenizer_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+chat_template_sha256 = "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+weight_format = "GGUF UD-Q4_K_M; Strata iq_pack --compat-bf16; MTP sidecar Q8_0 via mtp_qwen4_rt.py"
+quantization_details = "Unsloth dynamic UD-Q4_K_M; trunk40 split (byte-exact slices); 302 small tensors rounded to BF16 (max |err| 0.00781); expert and PLE bytes unchanged; PLE read from shard 2; drafter staged on first card"
+activation_dtype = "source-native mixed BF16/F32"
+kv_format = "fp16"
+speculation = "MTP runtime drafter; spec 4; serial slot windows on layer split"
+cache_config = "auto GPU expert cache per stage; uniform 40x256 profile; prefill 4096; FP16 KV 32768; parallel 1 FIFO; vram-reserve 512 MiB; STRATA_NO_ARENA_THP=1 STRATA_MTP_STAGE0=1"
+launch_command = "cd /tmp/warp34-benchmark-refs/Strata && env PATH=/opt/cuda/bin:$PATH .venv/bin/python terminal/serve/server.py --engine strata --config /home/nchapman/Code/warp34/benchmarks/perf/campaigns/strata-qwen4-mtp-tp2-http.json --host 127.0.0.1 --port 18034 --offline --no-api-key --no-fit-max-tokens --parallel 1"
+
+# ---------------- workloads (same battery as flash-next-serving) ----------------
+
+[[cases]]
+id = "short-chat"
+fixture = "../fixtures/text.json"
+context_repetitions = 1
+cache = "unique"
+requests = 4
+concurrency = 1
+max_tokens = 256
+
+[[cases]]
+id = "prefill-context-r16"
+fixture = "../fixtures/text.json"
+context_repetitions = 16
+cache = "unique"
+requests = 4
+concurrency = 1
+max_tokens = 64
+
+[[cases]]
+id = "code-context-r64"
+fixture = "../fixtures/text.json"
+context_repetitions = 64
+cache = "unique"
+requests = 4
+concurrency = 1
+max_tokens = 256
+
+[[cases]]
+id = "prefix-primed-r16"
+fixture = "../fixtures/text.json"
+context_repetitions = 16
+cache = "primed"
+requests = 4
+concurrency = 1
+max_tokens = 64
+
+[[cases]]
+id = "coding-agent-replay"
+kind = "agent_replay"
+fixture = "../fixtures/coding_agent.json"
+cache = "natural"
+requests = 2
+concurrency = 1
+max_tokens = 128

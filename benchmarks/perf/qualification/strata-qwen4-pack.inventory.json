@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-04T22:10:07.416689+00:00",
+  "root": "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km",
+  "include": [],
+  "files": {
+    "expert-profile.bin": {
+      "bytes": 81944,
+      "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+    },
+    "mtp/rt/dense.bin": {
+      "bytes": 1148401664,
+      "sha256": "eb8cd753a595a9bc74cf90d887b61cc685a12b312fc3691d8d93877752e78b60"
+    },
+    "mtp/rt/dense.txt": {
+      "bytes": 1745,
+      "sha256": "a0f307d7d840d32764f5f1ec176c2b63aeec44c0ab7b2192a09a85e5552cdbf6"
+    },
+    "mtp/rt/experts.bin": {
+      "bytes": 855638016,
+      "sha256": "1a5c664e05796ecb46cf2dccf53f0c8b7725862798f740b88df5fae4ee9b067b"
+    },
+    "mtp/rt/experts.txt": {
+      "bytes": 86,
+      "sha256": "8765f26a2b1733859fac05904299c432a715c48b655ab78bb5e796bd071cb253"
+    },
+    "pack-trunk40/compat-bf16.json": {
+      "bytes": 32439,
+      "sha256": "3156e03aeb37703a63c4b75e4a53b1fc89f1b1fa19bdee82d8dea721223b358a"
+    },
+    "pack-trunk40/conversions.json": {
+      "bytes": 133402,
+      "sha256": "16ff64f58b78c6d19baa3c3e853405c3450b1fa8ebe129237d3f733b3e97e9fd"
+    },
+    "pack-trunk40/dense.bin": {
+      "bytes": 809652736,
+      "sha256": "4b32dbcec8515ed55475e3e7c52069bb9df5174d4ed33e601bf1dba164ab893f"
+    },
+    "pack-trunk40/index.txt": {
+      "bytes": 77117,
+      "sha256": "6a1ec683daaa2d8e6e831df067226dca96259724d47202ac27efc596d40cb3ea"
+    },
+    "pack-trunk40/native_experts.txt": {
+      "bytes": 2703,
+      "sha256": "392f1c7e106eb413e1222a40d50f44eb040929c6801406553e3610bd8aea2b91"
+    },
+    "pack-trunk40/tokenizer/chat_template.jinja": {
+      "bytes": 11373,
+      "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+    },
+    "pack-trunk40/tokenizer/merges.txt": {
+      "bytes": 3353258,
+      "sha256": "4ba698529766c7a2f5052083ea10cdf2485577f5237a332ee291054eb11e3332"
+    },
+    "pack-trunk40/tokenizer/token_type.json": {
+      "bytes": 744960,
+      "sha256": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36"
+    },
+    "pack-trunk40/tokenizer/tokenizer.json": {
+      "bytes": 523,
+      "sha256": "c931255288f4b36a41a5dab6e5d764c139fd9b69e29711c6cef1839369b986d2"
+    },
+    "pack-trunk40/tokenizer/vocab.json": {
+      "bytes": 5737005,
+      "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+    },
+    "qwen4-35b-a3b-trunk40.gguf": {
+      "bytes": 23070448768,
+      "sha256": "5b554d635155df5b9af66edd557017b68d413b4b0ec003e0459b83d6e01eb9b4"
+    }
+  },
+  "total_bytes": 25894317739,
+  "inventory_sha256": "607abcf8752985f086b36198ba74846d2a7c4377e7535af06fd66531a1acb1a6"
+}

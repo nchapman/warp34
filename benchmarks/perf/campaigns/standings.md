@@ -93,6 +93,26 @@ The separate two-TP1-replica evidence remains historical, not a fresh DP2 result
   throughput is not a quality-equivalent replacement claim. Its original
   no-speculation IQ-pack recipe failed startup and remains retained separately.
 
+## Qwen4-35B-A3B: 5/5 serving sweep vs Strata v0.2.27 on 1× and 2× RTX 3090 Ti
+
+Campaign: [qwen4-35b-strata-serving.toml](qwen4-35b-strata-serving.toml) (`full` preset, 3 repetitions, C1, temp 0, thinking off, 32K context on both engines). warp34 `7b0d671` (v0.6.2) `W4A16-HGPTQ` + TQ4 KV vs Strata `v0.2.27` (`117c554a`) `UD-Q4_K_M` GGUF + FP16 KV, prepared with Strata's own documented Qwen4 recipe (`docs/QWEN4_35B.md`: trunk40 split, `iq_pack --compat-bf16`, uniform 40×256 expert profile; MTP sidecar via `mtp_qwen4_rt.py`). Values are medians of 3 repetitions of the harness `completion_tokens_s` metric (output tokens over full request wall time). **Speed only: no quality gate was run; all profiles remain `unverified`.** 504/504 measured HTTP requests succeeded (72 per profile: 3 reps × (4+4+4+4+8), the agent case issuing 2 sessions × 4 turns).
+
+| Deployment | `short-chat` tok/s | `prefill-r16` tok/s | `code-r64` (~7K) tok/s | `prefix-primed-r16` tok/s | `coding-agent-replay` tok/s |
+|---|---:|---:|---:|---:|---:|
+| `warp34` TP1 plain | 155.9 | 68.7 | 65.2 | 143.0 | 135.3 |
+| **`warp34` TP1 `MTP-3`** | **179.8** | **75.8** | **73.9** | **180.9** | **182.2** |
+| `Strata v0.2.27` TP1 lookup-2 (baseline) | 150.4 | 70.0 | 71.3 | 145.9 | 139.5 |
+| `Strata v0.2.27` TP1 `MTP-4` | 147.9 | 69.1 | 69.7 | 145.4 | 152.1 |
+| `warp34` TP2 plain | 178.0 | 87.4 | 82.1 | 159.3 | 156.8 |
+| **`warp34` TP2 `MTP-3`** | **227.8** | **97.0** | **95.7** | **214.7** | **234.8** |
+| `Strata v0.2.27` TP2 `MTP-4` (layer split) | 185.4 | 78.5 | 88.2 | 184.2 | 180.7 |
+
+- **Best-vs-best (Strata's faster profile per workload), warp34 MTP-3 sweeps 5/5 on both card counts.** TP1 (lookup-2 leads 4 of 5 cases; MTP-4 leads agent): `+19.5%` short-chat, `+8.3%` prefill-r16, `+3.6%` code-r64, `+24.0%` primed, `+19.8%` agent-replay. TP2 vs Strata MTP-4: `+22.9%` / `+23.6%` / `+8.5%` / `+16.6%` / `+29.9%`.
+- **Plain-vs-baseline is roughly even, with a long-context edge to Strata's lookup drafting.** Strata's native (IQ) packs refuse `--spec 0`; its minimum is `--spec 2` prompt-lookup drafting, so a pure target-decode Strata profile is not possible on this path. warp34 plain beats lookup-2 on short-chat (`+3.6%`) but trails on prefill-r16 (`-1.8%`), code-r64 (`-8.6%`), primed (`-2.0%`), and agent (`-3.0%`).
+- Strata's Qwen4 MTP helps its agent workload (`+9%` over lookup-2) but not short-chat; its DFlash2 path for Qwen4 is blocked in-engine (drafter geometry port, their doc §13), so MTP-4 is its best available drafter. warp34 MTP-3 is lossless against its own target.
+- Cross-quant caveat: `W4A16-HGPTQ` (g64, ~4.25 bpw effective) vs `UD-Q4_K_M` (~4.8 bpw) are different artifacts; this is a practical deployment comparison, not identical weights. The Reddit showcase's `UD-IQ3_XXS` was not used.
+- Receipts: `results/qwen4-w34-*` and `results/qwen4-strata-*` (gitignored), preflight evidence `results/qwen4-strata-preflight-*.json`, inventories `qualification/qwen4-35b-hgptq.inventory.json`, `qualification/strata-qwen4-pack.inventory.json`, `qualification/strata-qwen4-gguf.inventory.json`.
+
 ## Flash long context: usable TP1 & TP2 capacity (`6/6` through ~252K)
 
 | Deployment | Retrieval checks | ~60K cold read | 120K/252K strict agent replay |

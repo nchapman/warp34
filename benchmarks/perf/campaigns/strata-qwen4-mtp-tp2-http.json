@@ -1,0 +1,27 @@
+{
+  "exe": "/home/nchapman/.cache/warp34-benchmark-builds/Strata/strata",
+  "args": [
+    "--pack", "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/pack-trunk40",
+    "--native", "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/qwen4-35b-a3b-trunk40.gguf",
+    "--native-dense-gguf", "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/qwen4-35b-a3b-trunk40.gguf",
+    "--ple-gguf", "/home/nchapman/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+    "--expert-profile", "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/expert-profile.bin",
+    "--expert-cache", "auto",
+    "--prefill", "4096",
+    "--mtp", "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/mtp/rt",
+    "--spec", "4",
+    "--kv", "fp16",
+    "--max-context", "32768",
+    "--vram-reserve-mib", "512"
+  ],
+  "gpu": [0, 1],
+  "layer_split": "auto",
+  "env": {"STRATA_NO_ARENA_THP": "1", "STRATA_MTP_STAGE0": "1"},
+  "cwd": "/tmp/warp34-benchmark-refs/Strata",
+  "tokenizer": "/home/nchapman/.cache/warp34-benchmark-models/qwen4-35b-a3b-q4km/pack-trunk40/tokenizer",
+  "model_name": "qwen4-35b-a3b-strata-q4km",
+  "log": "/tmp/warp34-strata-qwen4-engine.log",
+  "host": "127.0.0.1",
+  "port": 18034,
+  "fit_max_tokens": false
+}

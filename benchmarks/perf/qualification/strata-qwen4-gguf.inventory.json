@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-04T22:10:25.770247+00:00",
+  "root": "/home/nchapman/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c",
+  "include": [],
+  "files": {
+    "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": {
+      "bytes": 2006805984,
+      "sha256": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+    },
+    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": {
+      "bytes": 23664328800,
+      "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+    },
+    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": {
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  },
+  "total_bytes": 37191393024,
+  "inventory_sha256": "5fca394440f839a765c19efd8ebd5cb51ddbd26998cce4dd0ae6850b892e23a8"
+}

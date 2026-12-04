@@ -57,6 +57,24 @@
       "runtime_evidence": "results/completion-flash-strata-lookup/strata-flash-tp1-lookup4",
       "binary_sha256": "ec36d1be124a91093d5073821715bccbcc1a10d15de75bb46adbb8cfe04ff063",
       "local_binary": "/home/nchapman/.cache/warp34-benchmark-builds/Strata/strata",
+      "lineage": "llama.cpp-derived; report separately from vLLM overlay",
+      "binary_note": "historical: local_binary path superseded in place by the v0.2.27 q4_lite build (722091e4...); ec36d1be... hash retained for the Flash-Next receipts only"
+    },
+    {
+      "engine": "Strata",
+      "repository": "https://github.com/Niko1221/Strata",
+      "revision": "117c554a849ee34b46be7055de552d32fb1aa2b1",
+      "version": "v0.2.27",
+      "local_source": "/tmp/warp34-benchmark-refs/Strata",
+      "build_command": "PATH=/opt/cuda/bin:$PATH cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_GEOMETRY=q4_lite && cmake --build build-q4lite --target strata -j 16",
+      "status": "Qwen4-35B-A3B full 5-case HTTP campaign complete on 1-2x RTX 3090 Ti (lookup-2 TP1, MTP-4 TP1/TP2); speed only, no quality gate; native packs refuse --spec 0 (minimum lookup-2); Qwen4 DFlash2 blocked in-engine (geometry port, docs/QWEN4_35B.md section 13)",
+      "model": "unsloth/Qwen4-35B-A3B-GGUF@85a51187d937d87d799be9a10fa30732ee31432c; UD-Q4_K_M + MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "gguf_inventory": "strata-qwen4-gguf.inventory.json",
+      "converted_pack_inventory": "strata-qwen4-pack.inventory.json",
+      "conversion_recipe": "terminal/tools/qwen4_split_gguf.py (trunk40) -> iq_pack.py --compat-bf16 -> make_profile.py --no-base --n-layer 40 --n-expert 256; MTP via terminal/tools/mtp_qwen4_rt.py",
+      "runtime_evidence": "results/qwen4-strata-tp1-lookup2, results/qwen4-strata-tp1-mtp4, results/qwen4-strata-tp2-mtp4",
+      "binary_sha256": "722091e46fb8a007d57436c3b2a9146dade627ecd6fc124638ab18478558c853",
+      "local_binary": "/home/nchapman/.cache/warp34-benchmark-builds/Strata/strata",
       "lineage": "llama.cpp-derived; report separately from vLLM overlay"
     }
   ]
