@@ -112,6 +112,19 @@ fn authenticated_serving_alias_context_and_concurrency() {
                 .unwrap();
             assert_eq!(models["data"][0]["id"], "coding-model");
             assert_eq!(models["data"][0]["max_model_len"], 256);
+            // Ecosystem aliases must report the same fitted window, and the
+            // card must advertise the checkpoint's real modalities: Qwen3.5-4B
+            // ships vision weights, so image input is offered.
+            assert_eq!(models["data"][0]["context_length"], 256);
+            assert_eq!(models["data"][0]["meta"]["n_ctx"], 256);
+            assert_eq!(
+                models["data"][0]["architecture"]["input_modalities"],
+                json!(["text", "image"])
+            );
+            assert_eq!(
+                models["data"][0]["architecture"]["modality"],
+                "text+image->text"
+            );
             assert_eq!(state.metrics.snapshot().model, "coding-model");
             check_context_limit(&client, &base).await;
             assert_eq!(state.metrics.snapshot().requests.submitted, 0);

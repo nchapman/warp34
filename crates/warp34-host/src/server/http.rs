@@ -655,31 +655,48 @@ pub fn router(state: Arc<OpenAiServerState>) -> Router {
 }
 async fn models(State(s): State<Arc<OpenAiServerState>>) -> Json<Value> {
     let max_model_len = s.max_healthy_model_len();
-    let mut data = Vec::with_capacity(1 + s.worker.lora_registry.len());
-    data.push(json!({
-        "id": s.model_name,
+    // Advertise the union of de-facto ecosystem metadata so auto-probing clients
+    // (vLLM-style `max_model_len`, OpenRouter-style `context_length`/`architecture`,
+    // llama.cpp/llama-swap-style `meta.n_ctx`) all see the *actual fitted* serving
+    // window and modalities, never the RoPE training maximum.
+    let vision = s.worker.has_vision_weights;
+    let base = json!({
         "object": "model",
         "owned_by": "warp34",
         "max_model_len": max_model_len,
-    }));
+        "context_length": max_model_len,
+        "meta": { "n_ctx": max_model_len },
+        "architecture": {
+            "input_modalities": if vision { json!(["text", "image"]) } else { json!(["text"]) },
+            "output_modalities": ["text"],
+            "modality": if vision { "text+image->text" } else { "text->text" },
+        },
+    });
+    let mut data = Vec::with_capacity(1 + s.worker.lora_registry.len());
+    let mut entry = base.clone();
+    entry["id"] = json!(s.model_name);
+    data.push(entry);
     if let Some(router) = &s.cascade_router {
-        data.push(json!({
-            "id": format!("{}-router", s.model_name),
-            "object": "model",
-            "owned_by": "warp34",
-            "policy": "cascade",
-            "cloud_models": router.cloud_model_names(),
-            "max_model_len": max_model_len,
-        }));
+        let mut entry = base.clone();
+        entry["id"] = json!(format!("{}-router", s.model_name));
+        entry["policy"] = json!("cascade");
+        entry["cloud_models"] = json!(router.cloud_model_names());
+        // Spill targets may be text-only; advertising image here would invite
+        // requests whose images the proxy silently rewrites to placeholders.
+        if vision && !router.cloud_all_support_image() {
+            entry["architecture"] = json!({
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "modality": "text->text",
+            });
+        }
+        data.push(entry);
     }
-    for entry in s.worker.lora_registry.entries() {
-        data.push(json!({
-            "id": entry.name,
-            "object": "model",
-            "owned_by": "warp34",
-            "parent": s.model_name,
-            "max_model_len": max_model_len,
-        }));
+    for lora in s.worker.lora_registry.entries() {
+        let mut entry = base.clone();
+        entry["id"] = json!(lora.name);
+        entry["parent"] = json!(s.model_name);
+        data.push(entry);
     }
     Json(json!({"object":"list","data":data}))
 }

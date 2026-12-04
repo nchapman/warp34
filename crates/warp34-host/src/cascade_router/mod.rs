@@ -422,6 +422,17 @@ impl CascadeRouter {
             .collect()
     }
 
+    /// Whether every cloud spillover candidate accepts image input. The router
+    /// model card only advertises vision when the local model *and* all cloud
+    /// targets support it — otherwise a spilled image request would be silently
+    /// rewritten to a text placeholder by the proxy. Vacuously true with no
+    /// cloud candidates (local-only cascade).
+    pub fn cloud_all_support_image(&self) -> bool {
+        self.cloud_candidates
+            .iter()
+            .all(|c| c.capabilities.supports_image)
+    }
+
     pub fn cloud_summary(&self) -> String {
         if self.cloud_candidates.is_empty() {
             return "none (local adaptive effort)".to_string();
@@ -672,6 +683,44 @@ mod tests {
         cfg.struggle_operating_point = "p99".to_string();
         let err = CascadeRouter::load(cfg).err().expect("p99 should fail");
         assert!(err.contains("p99") && err.contains("p80"), "err: {err}");
+    }
+
+    #[test]
+    fn router_image_capability_requires_every_cloud_candidate() {
+        use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
+        let mut router = CascadeRouter::load(CascadeRouterConfig {
+            cloud_model_filter: vec![],
+            local_base_effort: "high".to_string(),
+            offline: true,
+            struggle_model_path: None,
+            struggle_operating_point: "p80".to_string(),
+        })
+        .unwrap();
+        // Local-only cascade: no spill targets, so nothing constrains vision.
+        assert!(router.cloud_all_support_image());
+        let candidate = |supports_image: bool| CloudCandidate {
+            slot: 0,
+            name: "cloud".to_string(),
+            wire: "cloud".to_string(),
+            endpoint: ProviderEndpoint {
+                provider_id: "test".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                dialect: WireDialect::OpenAiChatCompat,
+                api_key: None,
+                env_hint: "TEST".to_string(),
+            },
+            fallback_endpoint: None,
+            price_override: None,
+            capabilities: ModelCapabilities {
+                supports_image,
+                ..Default::default()
+            },
+        };
+        router.cloud_candidates = vec![candidate(true)];
+        assert!(router.cloud_all_support_image());
+        // One text-only spill target is enough to withhold image advertisement.
+        router.cloud_candidates.push(candidate(false));
+        assert!(!router.cloud_all_support_image());
     }
 
     #[tokio::test]
