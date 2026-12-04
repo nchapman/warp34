@@ -78,6 +78,21 @@ Current verification status, architectural capabilities, and benchmark records f
 | **2× RTX 4090** | **`warp34` (`TP=2`, `MTP-3` / `Plain` prefill)** | **14,519 / 16,104** | **369.2** (`177.9` Plain) | **2,319.2** | **82.0** | **51.0** |
 | **2× RTX 4090** | `vLLM 0.34.0` (`TP=2`, `MTP-3`) | 10,803 | 243.5 | 1,701.7 | 65.2 | 41.3 |
 
+#### Matched RTX 3090 repeat (9B)
+
+The same six HTTP workloads were repeated on a Vast host with two PCIe RTX 3090s (260 W per card), comparing the README publication commit (`b14a76f`) with `993c989`. These are **same-host version comparisons**, not replacements for the RTX 3090 Ti records above. Each build completed 174/174 measured requests per TP configuration. Rates are median tok/s over three repetitions: cold-prefill p50 for prefill, aggregate completion throughput otherwise.
+
+| Workload | TP=1, `b14a76f` → `993c989` | TP=2, `b14a76f` → `993c989` |
+|---|---:|---:|
+| Cold 4K prefill | 5,599 → 5,956 | 6,113 → 6,476 |
+| Cold 115K prefill | 3,175 → 2,890 | 4,515 → 3,921 |
+| C=1 decode | 207 → 197 | 280 → 261 |
+| C=16 decode | 1,090 → 688 | 1,364 → 1,253 |
+| Coding agent, 64K | 32.09 → 31.34 | 42.34 → 37.28 |
+| Coding agent, 120K | 15.03 → 15.16 | 21.39 → 20.05 |
+
+In fresh-server TP=1 C=16 controls, **plain decode held steady** (1,018 → 1,015 tok/s). With MTP-3 enabled, throughput fell from 1,018 to 743 tok/s (750 with adaptive drafting off). Both MTP builds peaked at 16 active requests and generated 25,344 tokens including warmup, but per-request verification rounds rose from 309 to 5,422. This isolates the loss to speculative serving under this load, not to plain decode or adaptive draft length alone. The 115K prefill loss is separate: all repetitions reported 115,105 prompt tokens and zero cached tokens. Neither observation is a reason to lower a release floor.
+
 ### 2.3 `Qwen3.8-27B` & `Qwen3.6-35B-A3B` Serving & Long-Context Standings
 
 - **`Qwen3.8-27B` (`nchapman/Qwen3.8-27B-W4A16-HGPTQ`):**
