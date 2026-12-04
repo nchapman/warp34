@@ -84,6 +84,30 @@ pub struct SpecVerifyMetrics {
     pub generated_token_ids: Vec<i32>,
 }
 
+/// Loads the first tokenizer candidate that actually parses, in preference
+/// order. Existence alone is not enough: Qwen4 repositories keep a native-encoder
+/// `tokenizer.json` at the root and the loadable HF BPE tokenizer under
+/// `tokenizer-compat/`, so a parse failure on the preferred candidate must fall
+/// through rather than silently degrade to "no tokenizer".
+pub(crate) fn load_first_parsable_tokenizer(
+    candidates: &[std::path::PathBuf],
+) -> Option<Tokenizer> {
+    let mut first_err: Option<(&std::path::Path, _)> = None;
+    for path in candidates {
+        match Tokenizer::from_file(path) {
+            Ok(tok) => return Some(normalize_hf_tokenizer(tok)),
+            Err(e) => {
+                first_err.get_or_insert_with(|| (path, e));
+            }
+        }
+    }
+    // Every candidate failed to parse: report the first (preferred) one.
+    if let Some((path, e)) = first_err {
+        eprintln!("warning: failed to load tokenizer {}: {e}", path.display());
+    }
+    None
+}
+
 #[cfg(feature = "cuda")]
 impl Qwen3_5Engine {
     /// Load with four state slots per sequence: three private slots and one
@@ -503,19 +527,52 @@ impl Qwen3_5Engine {
     ) -> Result<Self> {
         let tp_size = devices.len();
         assert!(matches!(tp_size, 1 | 2 | 4), "tp_size must be 1, 2, or 4");
-        let tok_path = dir.join("tokenizer.json");
-        let tok_handle = tok_path.exists().then(|| {
-            std::thread::spawn(move || {
-                Tokenizer::from_file(&tok_path)
-                    .ok()
-                    .map(normalize_hf_tokenizer)
-            })
+        // Qwen4 repositories keep a native-encoder `tokenizer.json` at the root
+        // and the loadable HF BPE tokenizer under `tokenizer-compat/`; older
+        // checkpoints have no compat dir. Try candidates in order and keep the
+        // first one that actually parses (existence alone is not enough, and a
+        // parse failure must not silently degrade to "no tokenizer").
+        let tok_candidates = [
+            dir.join("tokenizer.json"),
+            dir.join("tokenizer-compat/tokenizer.json"),
+        ]
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect::<Vec<_>>();
+        let tok_handle = (!tok_candidates.is_empty()).then(|| {
+            let preferred = tok_candidates
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            std::thread::spawn(move || (load_first_parsable_tokenizer(&tok_candidates), preferred))
         });
 
         let cfg = ModelConfig::from_dir(dir)
             .map_err(|e| loader_err_ctx("ModelConfig::from_dir", e.to_string()))?;
         let archive = SafetensorsArchive::open(dir)
             .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
+        // TP partitions each expert; across ranks the pinned copies still sum to one FP16
+        // checkpoint. The cgroup estimate can exclude reclaimable page cache, so it is
+        // advisory; only the per-tensor CUDA allocation determines whether pinning succeeds.
+        if cfg.uses_host_f16_experts()
+            && let Some(available) = crate::cache::detect_available_host_ram_bytes()
+        {
+            let pinned = archive
+                .iter_entries()
+                .filter(|(name, _)| {
+                    cfg.is_host_f16_expert_tensor(name)
+                        && (capacity.native_mtp
+                            || !(name.starts_with("mtp.") || name.contains(".mtp.")))
+                })
+                .fold(0usize, |bytes, (_, info)| {
+                    bytes.saturating_add(info.num_elems().saturating_mul(2))
+                });
+            if pinned > available {
+                eprintln!(
+                    "warning: native Qwen4 routed experts need {pinned} bytes of pinned host RAM per replica; estimated available: {available} bytes before staging and runtime allocations"
+                );
+            }
+        }
         let decision_profile =
             crate::decision::DecisionModelProfile::from_dir_and_config(dir, &cfg, Some(&archive))
                 .map_err(|e| loader_err_ctx("DecisionModelProfile::from_dir_and_config", e))?;
@@ -719,7 +776,26 @@ impl Qwen3_5Engine {
             }
         }
 
-        let tokenizer = tok_handle.and_then(|h| h.join().ok().flatten());
+        let (tokenizer, tok_source) = tok_handle
+            .and_then(|h| h.join().ok())
+            .map_or((None, None), |(tok, src)| (tok, Some(src)));
+        // Guard the tokenizer-preference heuristic: "first candidate that parses"
+        // assumes the root `tokenizer.json` is the native-encoder file the
+        // `tokenizers` crate cannot load. If a structurally valid but wrong
+        // tokenizer wins instead, its vocab will not match the model. Warn loudly
+        // rather than erroring: some checkpoints pad vocab or count added tokens
+        // differently, so a hard failure needs validation against real repos.
+        if let Some(tok) = tokenizer.as_ref()
+            && tok.get_vocab_size(true) != cfg.vocab_size
+        {
+            eprintln!(
+                "warning: tokenizer vocabulary has {} entries but config.vocab_size is {} \
+                 (loaded from {}); output may be garbled if this is the wrong tokenizer",
+                tok.get_vocab_size(true),
+                cfg.vocab_size,
+                tok_source.as_deref().unwrap_or("")
+            );
+        }
 
         let tp_workers = if tp_size > 1 {
             Some(Arc::new(

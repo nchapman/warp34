@@ -410,7 +410,7 @@ impl Qwen3_5Engine {
             let r0 = &mut self.ranks[0];
             r0.device.make_current()?;
             r0.set_lora_uniform(active_lora_id);
-            r0.stage_ple_f8_for_batch(
+            r0.stage_ple_for_batch(
                 tokens,
                 &q_start,
                 &st_in_arr,
@@ -475,7 +475,7 @@ impl Qwen3_5Engine {
                 move |r0| -> Result<(i32, f32, [i32; 5], [f32; 5])> {
                     r0.device.make_current()?;
                     r0.set_lora_uniform(active_lora_id);
-                    r0.stage_ple_f8_for_batch(
+                    r0.stage_ple_for_batch(
                         tokens,
                         &q_start,
                         &st_in_arr,
@@ -520,7 +520,7 @@ impl Qwen3_5Engine {
                 |_, r_peer| -> Result<(f32, [i32; 5], [f32; 5])> {
                     r_peer.device.make_current()?;
                     r_peer.set_lora_uniform(active_lora_id);
-                    r_peer.stage_ple_f8_for_batch(
+                    r_peer.stage_ple_for_batch(
                         tokens,
                         &q_start,
                         &st_in_arr,
@@ -642,7 +642,7 @@ impl Qwen3_5Engine {
                 0
             };
             r.last_batch_state_slots.push(slot_u);
-            r.stage_ple_f8_for_batch(
+            r.stage_ple_for_batch(
                 &tok_arr,
                 &[0, 1],
                 &st_arr,

@@ -659,6 +659,17 @@ fn kv_policy_parsing_and_tensor_diff_metrics() {
     );
     assert!(
         evaluate_moe_or_golden_tensor_diff(
+            "last_final_hidden_f16",
+            &[3, 2],
+            &mm_ok,
+            &ref_vals,
+            false,
+            true,
+        )
+        .is_ok()
+    );
+    assert!(
+        evaluate_moe_or_golden_tensor_diff(
             "layer_0_hidden_after",
             &[3, 2],
             &mm_ok,
@@ -749,6 +760,21 @@ fn compare_tp1_vs_tp2_tensors_enforces_presence_and_shapes() {
         (vec![2, 2], vec![1.0f32, 2.0, 3.0, 4.0]),
     );
     assert!(compare_tp1_vs_tp2_tensors(&tp1_map, &tp2_bad_shape, false, false).is_err());
+
+    // Execution-order comparison reports the earliest failing layer before `final_norm`.
+    let mut tp1_ord = std::collections::HashMap::new();
+    let mut tp2_ord = std::collections::HashMap::new();
+    tp1_ord.insert("layer_2_hidden_after".into(), (vec![2, 2], vec![1.0; 4]));
+    tp2_ord.insert("layer_2_hidden_after".into(), (vec![2, 2], vec![2.0; 4]));
+    tp1_ord.insert("final_norm".into(), (vec![2, 2], vec![1.0; 4]));
+    tp2_ord.insert("final_norm".into(), (vec![2, 2], vec![2.0; 4]));
+    let ord_err = compare_tp1_vs_tp2_tensors(&tp1_ord, &tp2_ord, false, true)
+        .err()
+        .expect("diverging layer_2 and final_norm must fail");
+    assert!(
+        ord_err.contains("layer_2_hidden_after"),
+        "expected earliest layer to be reported first, got: {ord_err}"
+    );
 }
 
 #[cfg(feature = "cuda")]

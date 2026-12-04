@@ -112,9 +112,9 @@ pub enum ResolvedReasoningBudget {
 /// Validates a normalized `reasoning_effort` level shared across OpenAI, Anthropic, `vLLM`, and `llama.cpp`.
 pub fn validate_reasoning_effort(effort: &str) -> Result<(), String> {
     match effort {
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),
+        "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),
         other => Err(format!(
-            "unsupported reasoning_effort '{other}' (expected none|minimal|low|medium|high|xhigh|max)"
+            "unsupported reasoning_effort '{other}' (expected none|off|minimal|low|medium|high|xhigh|max)"
         )),
     }
 }
@@ -564,16 +564,28 @@ pub fn resolve_chat_reasoning_config_for_template(
     if let Some(ref eff) = raw_effort {
         validate_reasoning_effort(eff)?;
     }
+    // Qwen4 spells disabled thinking `off`; normalize to the internal `none`
+    // canonical form so the enable_thinking logic below treats it identically
+    // (vLLM `Qwen4Renderer` / llama.cpp server `none || off`).
+    if raw_effort.as_deref() == Some("off") {
+        raw_effort = Some("none".to_string());
+    }
 
-    let explicit_kw_thinking = match req
-        .pointer("/chat_template_kwargs/enable_thinking")
-        .filter(|v| !v.is_null())
-    {
-        Some(kw) => Some(
-            kw.as_bool()
-                .ok_or_else(|| "invalid chat_template_kwargs.enable_thinking".to_string())?,
-        ),
-        None => None,
+    // `chat_template_kwargs.thinking` (Qwen4 native-encoder kwarg) takes
+    // precedence over `enable_thinking`, matching vLLM's `Qwen4Parser`.
+    let kw_bool = |ptr: &str, name: &str| -> Result<Option<bool>, String> {
+        match req.pointer(ptr).filter(|v| !v.is_null()) {
+            Some(kw) => {
+                Ok(Some(kw.as_bool().ok_or_else(|| {
+                    format!("invalid chat_template_kwargs.{name}")
+                })?))
+            }
+            None => Ok(None),
+        }
+    };
+    let explicit_kw_thinking = match kw_bool("/chat_template_kwargs/thinking", "thinking")? {
+        Some(t) => Some(t),
+        None => kw_bool("/chat_template_kwargs/enable_thinking", "enable_thinking")?,
     };
 
     if requires_thinking {
@@ -781,11 +793,16 @@ pub fn parse_openai_messages_with_vision_config(
             }
             _ => return Err("message 'content' must be string, array, or null".into()),
         };
+        let tool_call_id = item
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
         out.push(ChatMessage {
             role: role.into(),
             content,
             reasoning_content,
             tool_calls,
+            tool_call_id,
         });
     }
     if !out.iter().any(|m| {
@@ -1034,6 +1051,79 @@ mod tests {
         .unwrap();
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[2].reasoning_content.as_deref(), Some("thought"));
+    }
+
+    #[test]
+    fn test_qwen4_reasoning_effort_off_and_thinking_kwarg() {
+        // `off` is Qwen4's spelling for disabled thinking: accepted, and treated
+        // exactly like `none` (thinking off; the effort is forwarded so the Qwen4
+        // template renders `Reasoning effort is set to off.`).
+        assert_eq!(
+            resolve_chat_reasoning_config_for_template(
+                &serde_json::json!({"reasoning_effort": "off"}),
+                None,
+                false,
+            )
+            .unwrap(),
+            (false, Some("none".to_string()))
+        );
+        // Server default `off` behaves the same as a request-level `off`.
+        assert_eq!(
+            resolve_chat_reasoning_config_for_template(&serde_json::json!({}), Some("off"), false)
+                .unwrap(),
+            (false, Some("none".to_string()))
+        );
+        // `chat_template_kwargs.thinking` takes precedence over `enable_thinking`,
+        // matching vLLM's Qwen4Parser/Qwen4Renderer.
+        assert_eq!(
+            resolve_chat_reasoning_config_for_template(
+                &serde_json::json!({
+                    "reasoning_effort": "high",
+                    "chat_template_kwargs": {"thinking": false, "enable_thinking": true}
+                }),
+                None,
+                true,
+            )
+            .unwrap(),
+            (false, None)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_config_for_template(
+                &serde_json::json!({
+                    "chat_template_kwargs": {"thinking": true, "enable_thinking": false}
+                }),
+                None,
+                true,
+            )
+            .unwrap(),
+            (true, None)
+        );
+        // Non-boolean `thinking` is rejected like a non-boolean `enable_thinking`.
+        assert!(
+            resolve_chat_reasoning_config_for_template(
+                &serde_json::json!({"chat_template_kwargs": {"thinking": "yes"}}),
+                None,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_parse_openai_messages_preserves_tool_call_id() {
+        // Qwen4 templates reorder tool results by `tool_call_id`, so the id must
+        // survive request parsing on both the call and the result.
+        let (msgs, _) = parse_openai_messages_multimodal(&serde_json::json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_b", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":1}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_b", "content": "42"}
+        ]))
+        .unwrap();
+        assert_eq!(msgs[1].tool_calls[0].id.as_deref(), Some("call_b"));
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_b"));
     }
 
     #[test]

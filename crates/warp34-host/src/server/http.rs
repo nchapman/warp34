@@ -1280,8 +1280,16 @@ fn prepare(
                 .ok_or("chat_template_kwargs must be an object")?,
         };
         template_kwargs.insert("enable_thinking".into(), Value::Bool(thinking));
+        // Keep the template's effort and thinking views in sync. A Qwen4 template
+        // may key its think block on `reasoning_effort` alone: if a conflicting
+        // effort was dropped (leaving none) the template would default to `high`
+        // and render an *open* think block while the parser starts in content
+        // state, leaking reasoning into `content`. Force `off` for Qwen4 templates
+        // whenever thinking is resolved off and no effort survived.
         if let Some(ref effort) = resolved_effort {
             template_kwargs.insert("reasoning_effort".into(), Value::String(effort.clone()));
+        } else if !thinking && s.worker.chat_template.is_qwen4() {
+            template_kwargs.insert("reasoning_effort".into(), Value::String("off".into()));
         } else {
             template_kwargs.remove("reasoning_effort");
         }

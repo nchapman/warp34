@@ -1007,7 +1007,12 @@ pub(super) fn resident_moe_mtp_serving_reserve(
     native_mtp: bool,
     mtp_experts_w4: bool,
 ) -> usize {
-    if is_serving && native_mtp && cfg.num_experts > 0 && !cfg.uses_tiered_moe() && !cfg.uses_qsa()
+    if is_serving
+        && native_mtp
+        && cfg.num_experts > 0
+        && !cfg.uses_tiered_moe()
+        && !cfg.uses_host_f16_experts()
+        && !cfg.uses_qsa()
     {
         if mtp_experts_w4 {
             768 * 1024 * 1024
@@ -1053,8 +1058,10 @@ fn serving_live_overhead_bytes(cfg: &ModelConfig, tp_size: usize, marlin_ws_byte
         } else {
             crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS
         };
+        // Archive dtype is not available during planning; raw BF16 is the widest row.
         let ple_row_bytes = cfg
             .ple_embed_dim
+            .saturating_mul(2)
             .max(cfg.hidden_size)
             .max(MIN_PLE_ROW_STAGING_BYTES);
         max_ple_tokens.saturating_mul(ple_row_bytes)
@@ -1145,7 +1152,7 @@ pub(super) fn evaluate_serving_kv_candidate_budget(
     };
     let base_headroom = target_base_headroom(cfg, tp_size, pages, free_vram);
     let mtp_dense_reserve = if native_mtp {
-        crate::mtp::dense_serving_reserve(cfg, tp_size, pages.saturating_mul(16))
+        crate::mtp::mtp_serving_reserve(cfg, tp_size, pages.saturating_mul(16))
     } else {
         0
     };

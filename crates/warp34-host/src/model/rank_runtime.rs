@@ -12,26 +12,37 @@ pub(super) fn alloc_ple_runtime(
     ple_hasher: Arc<crate::ple::PleNgramHasher>,
     ple_mmap_table: Arc<crate::ple::PleMmapTable>,
 ) -> Result<PleRankRuntime> {
-    // Pre-allocate batch rows * ple_embed_dim F8 staging buffer at a fixed device address
-    // so both eager forward and CUDA Graphs can read from `f8_staging_dev.addr()`.
+    // Pre-allocate native-format staging buffer at a fixed device address
+    // so both eager forward and CUDA Graphs can read from `staging_dev.addr()`.
     let max_ple_tokens = if cfg.uses_tiered_moe() {
         crate::moe_offload::TIERED_MOE_MAX_BATCH_TOKENS
     } else {
         crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS
     };
+    if cfg.ple_embed_dim > cfg.hidden_size {
+        return Err(loader_err(
+            "PLE input exceeds FP16 projection scratch width",
+        ));
+    }
     let staged_row_bytes = ple_hasher
         .ngram_heads
-        .saturating_mul(ple_mmap_table.staged_bytes_per_head());
+        .checked_mul(ple_mmap_table.staged_bytes_per_head())
+        .ok_or_else(|| loader_err("PLE row size overflow"))?;
     let ple_row_bytes = cfg.ple_embed_dim.max(cfg.hidden_size).max(staged_row_bytes);
-    let staging_cap = max_ple_tokens * ple_row_bytes.max(MIN_PLE_ROW_STAGING_BYTES);
-    let f8_staging_dev = DeviceBuffer::alloc(device_id, staging_cap)?;
-    let f8_host_scratch = crate::cuda::MappedHostBuffer::alloc(2 * staging_cap)?;
+    let staging_cap = max_ple_tokens
+        .checked_mul(ple_row_bytes.max(MIN_PLE_ROW_STAGING_BYTES))
+        .ok_or_else(|| loader_err("PLE staging size overflow"))?;
+    let host_cap = staging_cap
+        .checked_mul(2)
+        .ok_or_else(|| loader_err("PLE host staging size overflow"))?;
+    let staging_dev = DeviceBuffer::alloc(device_id, staging_cap)?;
+    let host_scratch = crate::cuda::MappedHostBuffer::alloc(host_cap)?;
     Ok(PleRankRuntime {
         hasher: ple_hasher,
         mmap_table: ple_mmap_table,
-        f8_staging_dev,
-        f8_host_scratch,
-        f8_host_slot: 0,
+        staging_dev,
+        host_scratch,
+        host_slot: 0,
         ids_scratch: Vec::new(),
         slice_tokens_scratch: Vec::new(),
         slice_q_start_scratch: Vec::new(),
@@ -237,10 +248,10 @@ impl Qwen3_5ModelRank {
     }
 
     /// Computes PLE n-gram hashes for a batch, updates `state_pool.ple_ngram_context` across
-    /// `state_in`/`state_out`/`spec_state_indices`/`checkpoint_dst_indices`, gathers F8_E4M3 rows
-    /// from `PleMmapTable`, and uploads them asynchronously into `ple_runtime.f8_staging_dev`.
+    /// `state_in`/`state_out`/`spec_state_indices`/`checkpoint_dst_indices`, gathers native-format rows
+    /// from `PleMmapTable`, and uploads them asynchronously into `ple_runtime.staging_dev`.
     #[allow(clippy::too_many_arguments)]
-    pub fn stage_ple_f8_for_batch(
+    pub fn stage_ple_for_batch(
         &mut self,
         input_ids: &[i32],
         query_start_loc: &[i32],
@@ -261,12 +272,11 @@ impl Qwen3_5ModelRank {
         }
         let num_tokens = input_ids.len();
         let num_heads = ple.hasher.ngram_heads;
-        let ple_row_bytes = num_heads * ple.mmap_table.staged_bytes_per_head();
-        if num_tokens * ple_row_bytes > ple.f8_staging_dev.len_bytes {
-            return Err(loader_err(
-                "PLE batch token count exceeds staging buffer capacity",
-            ));
-        }
+        let ple_row_bytes = ple.staged_row_bytes();
+        ple.ensure_staging_rows(
+            num_tokens,
+            "PLE batch token count exceeds staging buffer capacity",
+        )?;
         ple.ids_scratch.resize(num_tokens * num_heads, 0);
         ple.hasher.compute_ngram_ids_for_slots(
             input_ids,
@@ -283,22 +293,22 @@ impl Qwen3_5ModelRank {
             &mut ple.ids_scratch,
         );
         let byte_len = num_tokens * ple_row_bytes;
-        let slot_cap = ple.f8_staging_dev.len_bytes;
-        let slot_offset = (ple.f8_host_slot & 1) * slot_cap;
-        ple.f8_host_slot = ple.f8_host_slot.wrapping_add(1);
-        // SAFETY: `f8_host_scratch` owns `2 * slot_cap` pinned bytes and `byte_len <= slot_cap`.
+        let slot_cap = ple.staging_dev.len_bytes;
+        let slot_offset = (ple.host_slot & 1) * slot_cap;
+        ple.host_slot = ple.host_slot.wrapping_add(1);
+        // SAFETY: `host_scratch` owns `2 * slot_cap` pinned bytes and `byte_len <= slot_cap`.
         let host_slice = unsafe {
             core::slice::from_raw_parts_mut(
-                ple.f8_host_scratch.host_ptr.cast::<u8>().add(slot_offset),
+                ple.host_scratch.host_ptr.cast::<u8>().add(slot_offset),
                 byte_len,
             )
         };
-        ple.mmap_table.gather_f8(&ple.ids_scratch, host_slice);
+        ple.mmap_table.gather_staged(&ple.ids_scratch, host_slice);
         self.device.make_current()?;
-        ple.f8_staging_dev.copy_from_host(host_slice, &self.stream)
+        ple.staging_dev.copy_from_host(host_slice, &self.stream)
     }
 
-    pub(super) fn stage_ple_f8_for_decode_slices(
+    pub(super) fn stage_ple_for_decode_slices(
         &mut self,
         slices: &[EngineBatchSlice<'_>],
     ) -> Result<()> {
@@ -341,7 +351,7 @@ impl Qwen3_5ModelRank {
         let mut ckpt_dst = core::mem::take(&mut ple.slice_ckpt_dst_scratch);
         let mut ckpt_off = core::mem::take(&mut ple.slice_ckpt_off_scratch);
         self.ple_runtime = Some(ple);
-        let res = self.stage_ple_f8_for_batch(
+        let res = self.stage_ple_for_batch(
             &tokens,
             &q_start,
             &st_in,

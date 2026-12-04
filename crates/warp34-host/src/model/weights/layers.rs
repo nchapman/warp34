@@ -1029,6 +1029,14 @@ impl FinalResidual {
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub enum PleInput {
+    Bf16,
+    F8 { scale: f32 },
+    Lut4 { lut: u64, group_size: usize },
+}
+
+#[cfg(feature = "cuda")]
 pub struct PleLayerWeights {
     pub key_proj: LinearProj,
     pub value_proj: LinearProj,
@@ -1036,9 +1044,7 @@ pub struct PleLayerWeights {
     pub norm_query_ptr: u64,
     pub norm_conv_ptr: u64,
     pub conv1d_weight_ptr: u64,
-    pub weight_scale: f32,
-    pub lut4_ptr: u64,
-    pub lut4_group_size: usize,
+    pub input: PleInput,
     pub ngram_heads: usize,
 }
 
@@ -1051,7 +1057,7 @@ impl PleLayerWeights {
         cublas: &CublasHandle,
         marlin_ws_ptr: u64,
         marlin_ws_ints: usize,
-        ple_f8_staging_ptr: u64,
+        ple_staging_ptr: u64,
         hc_residual_buf: u64,
         normed_buf: u64,
         ple_buf_a: u64,
@@ -1066,43 +1072,61 @@ impl PleLayerWeights {
     ) -> Result<()> {
         let total_dim = hc_count * h_dim;
         let ple_embed_dim = self.key_proj.size_k();
-        let fuse_ple_in_h64 = ple_embed_dim.is_multiple_of(HADAMARD_BLOCK_64)
+        let fuse_ple_in_h64 = !matches!(self.input, PleInput::Bf16)
+            && ple_embed_dim.is_multiple_of(HADAMARD_BLOCK_64)
             && self.key_proj.can_fuse_h64_from_producer()
             && self.value_proj.can_fuse_h64_from_producer();
-        if self.lut4_ptr != 0 {
-            let num_heads = self.ngram_heads.max(1);
-            let head_dim = ple_embed_dim / num_heads;
-            let dequant_lut4 = if fuse_ple_in_h64 {
-                crate::ple::gpu_ops::ple_dequant_lut4_hadamard_to_f16
-            } else {
-                crate::ple::gpu_ops::ple_dequant_lut4_to_f16
-            };
-            dequant_lut4(
-                ex,
-                ple_f8_staging_ptr,
-                self.lut4_ptr,
-                ple_val_buf,
-                0,
-                num_tokens,
-                num_heads,
-                head_dim,
-                self.lut4_group_size,
-            )?;
-        } else {
-            let dequant_f8 = if fuse_ple_in_h64 {
-                crate::ple::gpu_ops::ple_dequant_f8_hadamard_to_f16
-            } else {
-                crate::ple::gpu_ops::ple_dequant_f8_to_f16
-            };
-            dequant_f8(
-                ex,
-                ple_f8_staging_ptr,
-                ple_val_buf,
-                0,
-                num_tokens,
-                ple_embed_dim,
-                self.weight_scale,
-            )?;
+        match self.input {
+            PleInput::Bf16 => {
+                check_rc(
+                    // SAFETY: staging and FP16 projection input both hold num_tokens * ple_embed_dim words.
+                    unsafe {
+                        ffi::warp34_cast_bf16_to_f16(
+                            ex,
+                            ple_staging_ptr as *const c_void,
+                            ple_val_buf as *mut c_void,
+                            (num_tokens * ple_embed_dim) as i64,
+                        )
+                    },
+                    "PLE BF16 to FP16",
+                )?;
+            }
+            PleInput::Lut4 { lut, group_size } => {
+                let num_heads = self.ngram_heads.max(1);
+                let head_dim = ple_embed_dim / num_heads;
+                let dequant_lut4 = if fuse_ple_in_h64 {
+                    crate::ple::gpu_ops::ple_dequant_lut4_hadamard_to_f16
+                } else {
+                    crate::ple::gpu_ops::ple_dequant_lut4_to_f16
+                };
+                dequant_lut4(
+                    ex,
+                    ple_staging_ptr,
+                    lut,
+                    ple_val_buf,
+                    0,
+                    num_tokens,
+                    num_heads,
+                    head_dim,
+                    group_size,
+                )?;
+            }
+            PleInput::F8 { scale } => {
+                let dequant_f8 = if fuse_ple_in_h64 {
+                    crate::ple::gpu_ops::ple_dequant_f8_hadamard_to_f16
+                } else {
+                    crate::ple::gpu_ops::ple_dequant_f8_to_f16
+                };
+                dequant_f8(
+                    ex,
+                    ple_staging_ptr,
+                    ple_val_buf,
+                    0,
+                    num_tokens,
+                    ple_embed_dim,
+                    scale,
+                )?;
+            }
         }
         if fuse_ple_in_h64 {
             self.key_proj.forward_prerotated(

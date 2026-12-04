@@ -546,6 +546,53 @@ fn draft_download_does_not_require_its_own_tokenizer() {
 }
 
 #[test]
+fn qwen4_tokenizer_compat_files_are_downloaded() {
+    // Qwen4 keeps the HF-compatible tokenizer + chat template under
+    // `tokenizer-compat/`. Both must be fetched so the engine can load the BPE
+    // tokenizer and `ChatTemplate::from_model_dir` can prefer the checkpoint's
+    // own template over the embedded fallback.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut assets = fixture_files();
+    assets.remove("tokenizer.json");
+    assets.remove("chat_template.jinja");
+    assets.insert("tokenizer-compat/tokenizer.json".into(), b"{}".to_vec());
+    assets.insert(
+        "tokenizer-compat/tokenizer_config.json".into(),
+        b"{}".to_vec(),
+    );
+    assets.insert(
+        "tokenizer-compat/chat_template.jinja".into(),
+        b"{{ messages }}".to_vec(),
+    );
+    assets.insert(
+        "tokenizer-compat/should-not-download.bin".into(),
+        b"do not download".to_vec(),
+    );
+    let server = HubServer::new(assets);
+    let s = settings(tmp.path(), &[("HF_ENDPOINT", &server.endpoint)]);
+    let dir = resolve_remote("test/model", &HubOptions::default(), ModelRole::Target, &s).unwrap();
+    assert!(!dir.join("tokenizer.json").exists());
+    assert!(
+        dir.join("tokenizer-compat/tokenizer.json").exists(),
+        "compat tokenizer must be downloaded"
+    );
+    assert!(
+        dir.join("tokenizer-compat/tokenizer_config.json").exists(),
+        "compat tokenizer_config must be downloaded"
+    );
+    assert!(
+        dir.join("tokenizer-compat/chat_template.jinja").exists(),
+        "compat chat template must be downloaded"
+    );
+    assert!(
+        !dir.join("tokenizer-compat/should-not-download.bin")
+            .exists(),
+        "unlisted compat files must not be downloaded"
+    );
+    assert!(dir.join("model.safetensors").exists());
+}
+
+#[test]
 fn missing_weight_response_is_not_success_and_retry_repairs_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
     let server = HubServer::new(fixture_files());
@@ -592,10 +639,15 @@ fn index_selects_only_named_shards_and_rejects_traversal() {
         br#"{"weight_map":{"weight":"shards/part.safetensors"}}"#.to_vec(),
     );
     files.insert("shards/part.safetensors".into(), weights());
+    files.insert(
+        "runtime/expert_routing_profile.json".into(),
+        br#"{"layers":{}}"#.to_vec(),
+    );
     let server = HubServer::new(files);
     let s = settings(tmp.path(), &[("HF_ENDPOINT", &server.endpoint)]);
     let dir = resolve_remote("test/model", &HubOptions::default(), ModelRole::Target, &s).unwrap();
     assert!(dir.join("shards/part.safetensors").exists());
+    assert!(dir.join("runtime/expert_routing_profile.json").exists());
     fs::write(
         dir.join("model.safetensors.index.json"),
         br#"{"weight_map":{"weight":"../escape.safetensors"}}"#,

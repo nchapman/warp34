@@ -4,11 +4,15 @@ VLLM_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 VLLM_PIP_VERSION=0.34.0
 
 # C++ mechanism reference: vllm.cpp
-VLLM_CPP_COMMIT=50d425bec0c6645d05a4dc70ef3fd5c4b8cbab72
+VLLM_CPP_COMMIT=50d425bec19639408317e7a03df5e6e5d5418020
 
 # Speculative M=8 verify & radix state reference: SGLang (Apache-2.0)
 SGLANG_COMMIT=297e54fd105e974cdf401e5b4d20253a22c16f90
 SGLANG_IMAGE=lmsysorg/sglang:v0.5.23
+
+# Additional Qwen4 release-branch implementation references, not global donor upgrades.
+SGLANG_QWEN4_COMMIT=b69214f35e86050e9e7663fefb0836c2b630b323
+VLLM_QWEN4_IMAGE=vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae
 
 # Decision-model checkpoints & benchmark suite (GLiDE + vllm-sr/d3 + JevBench)
 FASTINO_GLIDE_0_8B_COMMIT=9eacdeec79fa48ec52a8d6f54b331376b4bbfaf0

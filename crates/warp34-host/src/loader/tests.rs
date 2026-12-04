@@ -1052,6 +1052,100 @@ fn test_qwen4_exp_flash_next_config_and_validation() {
     verify_qwen4_exp_hgptq_config(&qfn_json);
 }
 
+/// Qwen4 MoE (`qwen4_moe`) is a pass-through of the `qwen4_exp` architecture:
+/// the config normalizes to the same family while preserving native expert and PLE storage. Field
+/// values mirror the real `Qwen/Qwen4-35B-A3B` `config.json` (text_config).
+#[test]
+fn test_qwen4_moe_config_normalizes_to_qwen4_exp() {
+    let q4_json: Json =
+        serde_json::from_str(include_str!("../../tests/fixtures/qwen4/config.json")).unwrap();
+    let cfg = ModelConfig::from_json(&q4_json).unwrap();
+    // `model_type` records the text-body type (as for Flash-Next); both root
+    // `qwen4_moe` and body `qwen4_moe_text` normalize into the qwen4_exp family.
+    assert_eq!(cfg.model_type, "qwen4_exp_text");
+    assert!(cfg.is_qwen4_exp());
+    assert!(cfg.uses_hyper_connection());
+    assert!(cfg.uses_qsa());
+    assert!(cfg.uses_ple());
+    // The official BF16 checkpoint has fused floating-point experts, not U4 packs.
+    assert!(!cfg.uses_tiered_moe());
+    assert!(cfg.moe_expert_pack_layout().is_none());
+    assert!(
+        cfg.is_host_f16_expert_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj")
+    );
+    assert!(cfg.is_host_f16_expert_tensor("mtp.layers.0.mlp.experts.down_proj.weight"));
+    assert!(!cfg.is_host_f16_expert_tensor("model.layers.0.mlp.experts.0.gate_proj.weight"));
+    assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
+    assert_eq!(cfg.moe_intermediate_size, 512);
+    assert_eq!((cfg.hc_count, cfg.hc_lowrank), (4, 256));
+    assert_eq!((cfg.indexer_n_heads, cfg.indexer_head_dim), (4, 128));
+    assert_eq!(cfg.num_full_attention_layers(), 10);
+    assert_eq!(cfg.num_linear_attention_layers(), 30);
+    assert_eq!(cfg.ple_layer_indices(), vec![1]);
+    assert_eq!(cfg.num_hidden_layers, 40);
+
+    // The QSA kernels are compiled for a 128-wide indexer; a checkpoint that
+    // widens it must fail fast with a clear error, never silently mis-index.
+    let mut wide = q4_json.clone();
+    wide["text_config"]["indexer_head_dim"] = serde_json::json!(256);
+    let err = ModelConfig::from_json(&wide).unwrap_err().to_string();
+    assert!(err.contains("unsupported QSA indexer geometry"), "{err}");
+}
+
+/// Dense Qwen4 (`qwen4`) is Qwen4Exp minus MoE and PLE: `num_experts == 0` and
+/// no `ple_layer_ids` must resolve to a dense SwiGLU FFN spine with PLE off.
+#[test]
+fn test_dense_qwen4_config_normalizes_without_moe_or_ple() {
+    let q4_json: Json = serde_json::from_str(
+        r#"{
+        "architectures": ["Qwen4ForCausalLM"],
+        "model_type": "qwen4",
+        "hidden_size": 2048,
+        "intermediate_size": 5632,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248320,
+        "rms_norm_eps": 1e-6,
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "indexer_n_heads": 16,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    }"#,
+    )
+    .unwrap();
+    let cfg = ModelConfig::from_json(&q4_json).unwrap();
+    assert_eq!(cfg.model_type, "qwen4_exp");
+    assert!(cfg.is_qwen4_exp());
+    assert_eq!(cfg.num_experts, 0);
+    assert!(!cfg.uses_tiered_moe());
+    assert!(!cfg.uses_ple());
+    assert!(cfg.ple_layer_indices().is_empty());
+    assert!(cfg.uses_hyper_connection());
+    assert!(cfg.uses_qsa());
+    assert_eq!(cfg.indexer_n_heads, 16);
+    assert_eq!(cfg.num_hidden_layers, 40);
+
+    // A nested text body (vision-capable checkpoint) normalizes identically.
+    let nested = serde_json::json!({
+        "architectures": ["Qwen4ForConditionalGeneration"],
+        "model_type": "qwen4",
+        "text_config": q4_json
+    });
+    let cfg2 = ModelConfig::from_json(&nested).unwrap();
+    assert!(cfg2.is_qwen4_exp());
+    assert_eq!(cfg2.num_experts, 0);
+}
+
 fn verify_qwen4_exp_hgptq_config(qfn_json: &Json) {
     // Verify Qwen3.8-Flash-Next (qwen4_exp) W4A16-HGPTQ compressed-tensors config with
     // H_64 + g64 on attention/GDN and g32 on routed MoE experts resolves tiered MoE layout.

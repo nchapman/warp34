@@ -151,6 +151,50 @@ mod serving_capacity_tests {
     }
 
     #[test]
+    fn load_first_parsable_tokenizer_falls_through_to_compat() {
+        // Qwen4 layout: root tokenizer.json is a native-encoder file that the
+        // `tokenizers` crate cannot parse; the HF BPE lives under tokenizer-compat.
+        let dir = tempfile::tempdir().unwrap();
+        let compat_dir = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat_dir).unwrap();
+
+        let mut valid = Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        valid.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        valid.add_tokens(&[
+            tokenizers::AddedToken::from("hello", false),
+            tokenizers::AddedToken::from("world", false),
+        ]);
+        let compat_path = compat_dir.join("tokenizer.json");
+        valid.save(&compat_path, false).unwrap();
+
+        let root_path = dir.path().join("tokenizer.json");
+        std::fs::write(&root_path, b"{\"not\": \"a tokenizers crate file\"}").unwrap();
+
+        // Root exists but is unparseable: must fall through to the compat file
+        // instead of silently yielding no tokenizer.
+        let candidates = vec![root_path.clone(), compat_path.clone()];
+        let tok = super::load_first_parsable_tokenizer(&candidates)
+            .expect("compat tokenizer must be loaded");
+        assert_eq!(tok.encode("hello world", false).unwrap().get_ids().len(), 2);
+
+        // A parseable root tokenizer still wins (preference order is preserved).
+        let mut root_valid = Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        root_valid.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        root_valid.add_tokens(&[
+            tokenizers::AddedToken::from("root", false),
+            tokenizers::AddedToken::from("only", false),
+        ]);
+        root_valid.save(&root_path, false).unwrap();
+        let tok = super::load_first_parsable_tokenizer(&candidates).unwrap();
+        assert_eq!(tok.encode("root only", false).unwrap().get_ids().len(), 2);
+
+        // Nothing parses -> None (and the caller reports the failure).
+        std::fs::write(&root_path, b"broken").unwrap();
+        std::fs::write(&compat_path, b"broken").unwrap();
+        assert!(super::load_first_parsable_tokenizer(&candidates).is_none());
+    }
+
+    #[test]
     fn serving_budget_is_checked() {
         assert_eq!(serving_state_slots(1).unwrap(), 8);
         assert_eq!(serving_state_slots(2).unwrap(), 8);
@@ -1330,15 +1374,15 @@ mod serving_capacity_tests {
         cfg.tie_word_embeddings = false;
         let mib = 1024 * 1024;
         for tp in [1, 2, 4] {
-            let low = crate::mtp::dense_serving_reserve(&cfg, tp, 229_376);
-            let high = crate::mtp::dense_serving_reserve(&cfg, tp, 262_144);
+            let low = crate::mtp::mtp_serving_reserve(&cfg, tp, 229_376);
+            let high = crate::mtp::mtp_serving_reserve(&cfg, tp, 262_144);
             // Only FP16 KV and the two page tables grow once batch rows cap.
             assert_eq!(
                 high - low,
                 32_768 * cfg.local_kv_heads(tp) * cfg.head_dim * 4 + (32_768 / 16) * 8
             );
             for tokens in [229_376, 262_144] {
-                let reserve = crate::mtp::dense_serving_reserve(&cfg, tp, tokens);
+                let reserve = crate::mtp::mtp_serving_reserve(&cfg, tp, tokens);
                 assert!(reserve > tokens * cfg.local_kv_heads(tp) * cfg.head_dim * 4);
                 let weights = 12 * 1024 * mib;
                 let scratch = 64 * mib;
@@ -1372,7 +1416,7 @@ mod serving_capacity_tests {
         cfg.num_experts = 0;
         cfg.indexer_n_heads = 0;
         assert_eq!(
-            crate::mtp::dense_serving_reserve(&cfg, 1, usize::MAX),
+            crate::mtp::mtp_serving_reserve(&cfg, 1, usize::MAX),
             usize::MAX
         );
     }
@@ -1380,7 +1424,42 @@ mod serving_capacity_tests {
     #[test]
     fn mtp_dense_reserve_leaves_moe_contract_unchanged() {
         let cfg = sample_qwen4_exp_config();
-        assert_eq!(crate::mtp::dense_serving_reserve(&cfg, 1, 262_144), 0);
+        assert_eq!(crate::mtp::mtp_serving_reserve(&cfg, 1, 262_144), 0);
+    }
+
+    #[test]
+    fn host_f16_mtp_reserve_tracks_draft_pool_and_routed_scratch() {
+        let mut cfg = sample_qwen4_exp_config();
+        cfg.quant = crate::loader::QuantScheme::Unquantized;
+        let reserve = crate::mtp::mtp_serving_reserve;
+        for tp in [1, 2, 4] {
+            let promoted = if tp == 1 { 131072 } else { 262144 };
+            // On the promotion plateau only the scratch arena's request page table grows.
+            assert_eq!(reserve(&cfg, tp, 65552) - reserve(&cfg, tp, 65536), 4);
+            let kv = 16 * cfg.local_kv_heads(tp) * cfg.head_dim * 4;
+            let ratio = cfg.indexer_compress_ratio.max(1);
+            let index = (16 * (cfg.indexer_head_dim + 8) + (16 / ratio) * cfg.indexer_head_dim) * 2;
+            let tables = 4 * (2 + crate::mtp::MAX_MTP_BATCH_SLOTS);
+            assert_eq!(
+                reserve(&cfg, tp, promoted + 16) - reserve(&cfg, tp, promoted),
+                kv + index + tables
+            );
+            assert!(reserve(&cfg, tp, 65536) >= promoted / 16 * (kv + index));
+            let mut wider = cfg.clone();
+            wider.moe_intermediate_size += tp;
+            // 256 scratch rows + 1 propose row at the 65,536-token plateau.
+            let reserve_rows = 256 + 1;
+            assert_eq!(
+                reserve(&wider, tp, 65536) - reserve(&cfg, tp, 65536),
+                reserve_rows * 2 * cfg.num_experts_per_tok
+            );
+        }
+        assert_eq!(reserve(&cfg, 1, usize::MAX), usize::MAX);
+        cfg.indexer_n_heads = 0;
+        assert_eq!(
+            super::super::rank::resident_moe_mtp_serving_reserve(&cfg, true, true, false),
+            0
+        );
     }
 
     #[test]

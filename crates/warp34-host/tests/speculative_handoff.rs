@@ -1204,6 +1204,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
             content: Some(system_prompt.into()),
             reasoning_content: None,
             tool_calls: vec![],
+            tool_call_id: None,
         }];
         let mut step_outputs = Vec::new();
         let mut step_cached = Vec::new();
@@ -1216,6 +1217,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                     content: Some(user_text.into()),
                     reasoning_content: None,
                     tool_calls: vec![],
+                    tool_call_id: None,
                 });
             }
             if let Some(tools) = turn["tools"].as_array()
@@ -1238,6 +1240,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                     content: None,
                     reasoning_content: None,
                     tool_calls: calls,
+                    tool_call_id: None,
                 });
                 for t in tools {
                     history.push(ChatMessage {
@@ -1245,6 +1248,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                         content: Some(t["result"].as_str().unwrap_or("").into()),
                         reasoning_content: None,
                         tool_calls: vec![],
+                        tool_call_id: None,
                     });
                 }
             }
@@ -1287,6 +1291,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
                 content: parsed.content,
                 reasoning_content: parsed.reasoning_content,
                 tool_calls: vec![],
+                tool_call_id: None,
             });
             step_outputs.push(out_ids);
         }
@@ -1298,6 +1303,7 @@ fn realistic_swe_trajectory_caches_across_plain_mtp_and_dflash2() {
             content: Some("Now run pytest on the modified module and verify.".into()),
             reasoning_content: None,
             tool_calls: vec![],
+            tool_call_id: None,
         });
         let cancel_prompt_ids = encode(&format_chatml_prompt_with_options(
             &cancel_history,

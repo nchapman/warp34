@@ -23,6 +23,66 @@ Hub acquisition options. Argument
 validation and acquisition happen before CUDA initialization. The original Hub ID
 remains the public API model name and the model identifier in benchmark reports.
 
+## Qwen4-35B-A3B
+
+For everyday speed and single-GPU (`24 GB`) fit, use the calibrated `W4A16-HGPTQ` + 4-bit `Custom-LUT4` PLE checkpoint (`30.24 GiB` across 51 shards; `166.4 / 327.7 tok/s` plain / `MTP-3` on `1× RTX 3090 Ti`, `186.5 / 398.3 tok/s` on `2× RTX 3090 Ti`):
+
+```sh
+warp34 chat nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --speculative mtp --mtp-k 3
+
+# Or prefetch and verify the pinned revision with the HF CLI:
+hf download nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5
+hf cache verify nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5
+warp34 chat nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --speculative mtp --mtp-k 3
+```
+
+### Official BF16 checkpoint (capacity path)
+
+```sh
+warp34 chat Qwen/Qwen4-35B-A3B
+
+# Or prefetch and verify the exact tested revision with the HF CLI:
+hf download Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb
+hf cache verify Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb
+warp34 chat Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb --offline
+```
+
+No converter or quantized copy is needed. Allow about **114 GB on disk** and
+**61.5 GiB of pinnable host RAM for routed experts** with native MTP (60 GiB
+with `--speculative off`), **plus** RAM for the OS, staging and runtime. TP=2
+splits the expert memory across ranks; it does not halve the aggregate host
+requirement. The original weights are BF16; warp34 executes them in FP16.
+KV cache precision is separate: use `--kv-format fp16` for unquantized KV.
+Use this path when you need the original weights, not for maximum throughput.
+On RTX 3090 Ti, short greedy runs decoded at 2.1–6.9 tokens/s across the tested
+TP/KV/speculation settings: the GPUs read the routed experts across PCIe.
+See [STATE.md](STATE.md) for the oracle comparisons and scope of testing.
+
+To replay the short-text comparison from the repo root on a cached snapshot:
+
+```sh
+warp34 greedy-diff Qwen/Qwen4-35B-A3B --offline --tp 1 --speculative off \
+  --ctx-size 512 --kv-format tq4 --golden tools/oracle/goldens/qwen4_35b_a3b_vllm_bf16.json
+```
+
+Use `qwen4_35b_a3b_hf_bf16.json` in the same directory for the separate
+Transformers eager CPU reference. Both use the original weights and identical
+input IDs; they do **not** produce identical greedy continuations.
+
+To check retrieval on both sides of Qwen4's 2,048-token sparse-attention budget,
+start a single-replica server, then run the probe in another terminal:
+
+```sh
+warp34 serve Qwen/Qwen4-35B-A3B --offline --tp 1 --dp 1 --speculative off \
+  --kv-format tq4 --ctx-size 3584 --max-model-len 3200 --max-num-seqs 1
+python3 tools/oracle/qwen4_qsa_retrieval.py --base-url http://localhost:8000
+```
+
+The probe checks its input IDs against the pinned vLLM fixture before each
+completion. It reports whether the first token retrieved the requested color
+and how much of the first-step top-5 probability mass each engine assigned
+to that color. Allow several minutes per prompt on PCIe.
+
 ## Revisions, cache, and offline mode
 
 - `--revision` accepts a branch, tag, or full commit SHA; the default is `main`.
@@ -137,7 +197,7 @@ execution.
 
 | Category | Supported formats & configurations |
 |---|---|
-| **Architectures** | `Qwen3_5ForCausalLM` / `Qwen3_5ForConditionalGeneration` (dense `0.8B`, `2B`, `4B`, `9B`, `27B`), `Qwen3_5MoeForCausalLM` / `Qwen3_5MoeForConditionalGeneration` (`35B-A3B` 256-expert MoE), `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` (`Qwen3.8-Flash-Next` 512-expert MoE with `HyperConnection`, `QSA`, `PLE`, and `Qwen4MTP`), `DFlashDraftModel` (`4B`, `27B`, `Flash-Next`), PEFT LoRA adapters (`--lora`), and System One decision heads (`CodeReadout` `GLiDE` & `d3`, `CausalLm`). |
+| **Architectures** | `Qwen3_5ForCausalLM` / `Qwen3_5ForConditionalGeneration` (dense `0.8B`, `2B`, `4B`, `9B`, `27B`), `Qwen3_5MoeForCausalLM` / `Qwen3_5MoeForConditionalGeneration` (`35B-A3B` 256-expert MoE), `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` (`Qwen3.8-Flash-Next` 512-expert MoE with `HyperConnection`, `QSA`, `PLE`, and `Qwen4MTP`), **`Qwen4MoeForCausalLM` / `Qwen4MoeForConditionalGeneration` and dense `Qwen4ForCausalLM` / `Qwen4ForConditionalGeneration`** (`model_type` `qwen4_moe` / `qwen4`, normalized to `qwen4_exp` at load; dense is `num_experts == 0` + no `ple_layer_ids`; ships an embedded Qwen4 chat-template fallback), `DFlashDraftModel` (`4B`, `27B`, `Flash-Next`), PEFT LoRA adapters (`--lora`), and System One decision heads (`CodeReadout` `GLiDE` & `d3`, `CausalLm`). |
 | **Weight Quantization** | `W4A16-HGPTQ` (block-Hadamard `H_64` / `H_16` `compressed-tensors` `pack-quantized`, `group_size in {32, 64, 128}` or channelwise), mixed `W2.6A16-HGPTQ-RCO` & `W2.2A16-HGPTQ-RCO` (`2-bit U2B2` + `4-bit U4B8` + online `8-bit U8B128` `lm_head`), shared-weight `W4A8` INT8-IMMA prefill on `sm_86`/`sm_89` (zero extra weight VRAM), standard `GPTQ` (`sym=true` and `sym=false`, `4-bit` and `8-bit`, `desc_act=false`), `AWQ` (`4-bit`, symmetric and asymmetric), `compressed-tensors` (`pack-quantized` `4-bit` and `8-bit`, symmetric and asymmetric), `AutoRound` (`4-bit`, symmetric and asymmetric), FP8 / `lut4-gptq` `PLE`, and unquantized `FP16` / `BF16` (see [`docs/HGPTQ.md`](HGPTQ.md)). |
 | **KV Cache Policies** | `--kv-format auto` (default: `tq4`, stepping down to `tq4_all` in `serve` when needed to fit full context), `--kv-format fp16` / `bf16` (`512 B/row` 16-bit baseline), `--kv-format fp8` (`1.94×` hardware `FP8_E4M3` `264 B/row` on `sm_89+`), `--kv-format q8_0` (`1.88×` compression, `272 B/row`), `--kv-format tq4` (`3.07×`–`3.10×` hybrid: rotated `Q8_0` or `FP8_E4M3` on the 4 tail-anchor full-attention layers + rotated LSQ `TQ4` `132 B/row` on preceding layers), and `--kv-format tq4_all` (`3.88×` uniform `TQ4` `132 B/row`). |
 | **Context Auto-Fit** | `-c, --ctx-size <auto\|tokens>` (default: `auto` up to `256K` / `262,144` tokens in `serve`, `16K` in `chat`, `4K` in `generate`). On tiered-MoE models (`Qwen3.8-Flash-Next`), `select_tiered_moe_auto_fit_pages` (`crates/warp34-host/src/model/rank_capacity.rs`) balances KV context against per-layer GPU hot experts (`hot >= 75%` above `128K`, `hot >= 64` dynamic-LRU floor across `[64K, 128K]`; see [`docs/SERVING.md`](SERVING.md)). |

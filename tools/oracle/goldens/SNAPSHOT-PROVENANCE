@@ -1,3 +1,38 @@
+Qwen4-35B-A3B (`qwen4_35b_a3b_hf_bf16.json`): direct, unmodified
+`Qwen/Qwen4-35B-A3B` snapshot `c06f0c19d9411aba77f8d5948f69ae825c7161cb`.
+Reference: Transformers 5.26.0 `Qwen4MoeForConditionalGeneration`, PyTorch
+2.14.0, CPU BF16, eager attention and experts, `use_kernels=False`, eval and
+inference mode. Three raw prompts encoded with the release's tokenizer-compat
+BPE, no chat template or added special tokens. Each step runs the full prefix
+(`use_cache=False`), takes the argmax, and records top-5 FP32 log-softmax
+scores. These are original-model reference outputs, not warp34-generated
+baselines or adjudication exceptions. See docs/STATE.md for observed drift.
+
+Qwen4-35B-A3B (`qwen4_35b_a3b_vllm_bf16.json`): same untouched snapshot
+and raw prompt IDs as the HF artifact above. Actual vLLM Qwen4 image run
+(`VLLM_QWEN4_IMAGE` in BASELINE.txt), build f247de72ba79b767ef778ec3b8ae042f77f56c13,
+2x RTX 3090 Ti, TP=2 eager, target only. The artifact includes exact LLM
+constructor arguments and engine versions. BF16 main and indexer KV, FP32
+SSM, file-backed PLE, 22 GiB/rank expert offload budget; NOT the NVFP4 recipe.
+SamplingParams: temperature=0, ignore_eos=True, detokenize=False, logprobs=5.
+`generated_token_ids` and `top5` come from one 8-token llm.generate call
+per prompt. `reference_prefix_top5` uses separate 1-token calls with each HF
+reference prefix teacher-forced; those are NOT the free-running decode scores.
+The donor itself matches HF BF16 on 20/24 generated positions across these
+three short prompts. Neither golden is derived from warp34.
+
+Qwen4-35B-A3B (`qwen4_35b_a3b_qsa_vllm_bf16.json`): same untouched revision,
+pinned vLLM image, hardware, and sampling settings as the vLLM artifact above.
+max_model_len=3200, max_num_batched_tokens=512, prefix caching disabled. Six
+raw ID prompts: an early registry entry gives the badge color of one station,
+followed by unrelated inventory entries and a fixed retrieval question. At each
+length (1984, 2176, 3072), the two input arrays differ only in the one badge
+color token; no chat template. Generated four tokens per request, recording
+top-5 logprobs. `expected_token` is the lowercase answer token, NOT a demand
+that the model reproduce the capitalization. Inputs, free-running outputs, and
+engine settings are preserved in the original donor JSON (SHA-256
+6aace2fcc757e1ba65647027c35700dc1e9b432e9efed9fc23df13d09307c2d1).
+
 27B greedy goldens (`27B/agentic*.ids` + `agentic*.top5.json`):
 regenerated against snapshot 0df81ea on 2026-10-23 (re-baseline commit
 `7382fc6`); 23/24 rows shifted vs the c11a884-era goldens. Near-tie

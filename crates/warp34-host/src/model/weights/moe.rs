@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(any(feature = "cuda", test))]
+mod host_f16;
+
 #[cfg(feature = "cuda")]
 pub enum MoeExpertStorage {
     W2A16 {
@@ -29,11 +32,11 @@ pub enum MoeExpertStorage {
     DenseF16 {
         gate_up_ptr: u64,
         down_ptr: u64,
+        // Immutable after loading; pins both device aliases for the layer lifetime.
+        _mapped: Option<[crate::cuda::MappedHostBuffer; 2]>,
     },
     /// Host/VRAM tiered expert storage managed by `RankTieredMoe` (or MTP's tiered workspace).
-    Tiered {
-        layer_id: usize,
-    },
+    Tiered { layer_id: usize },
 }
 
 #[cfg(feature = "cuda")]
@@ -733,6 +736,7 @@ impl FfnBlockWeights {
                     MoeExpertStorage::DenseF16 {
                         gate_up_ptr,
                         down_ptr,
+                        ..
                     } => {
                         check_rc(
                             // SAFETY: dense expert weights are uploaded with this
@@ -1220,6 +1224,9 @@ pub(crate) fn load_moe_layer_weights(
     weight_arena: &mut DeviceArena,
     (stream, upload_ring): (&CudaStream, &mut crate::cuda::PinnedUploadRing),
 ) -> Result<MoeLayerWeights> {
+    if rank >= tp_size {
+        return Err(loader_err("invalid MoE tensor-parallel rank"));
+    }
     let raw_router = RawLinearHost::load(archive, &format!("{pfx}.mlp.gate"), &cfg.quant)?;
     let router_gate = raw_router.upload_pipelined(weight_arena, stream, upload_ring)?;
 
@@ -1246,6 +1253,14 @@ pub(crate) fn load_moe_layer_weights(
     let fused_dn_key = archive
         .resolve_name(&format!("{pfx}.mlp.experts.down_proj"))
         .or_else(|| archive.resolve_name(&format!("{pfx}.mlp.experts.down_proj.weight")));
+
+    if cfg.uses_host_f16_experts()
+        && (tiered_layer_id.is_some() || fused_gu_key.is_none() || fused_dn_key.is_none())
+    {
+        return Err(loader_err_msg(format!(
+            "mapped FP16 experts require non-tiered fused gate_up_proj and down_proj at '{pfx}'"
+        )));
+    }
 
     let resolve_expert0_hadamard_blocks = || -> Result<(usize, usize)> {
         let resolve_proj = |proj: &str, k_dim: usize| -> Result<usize> {
@@ -1320,7 +1335,10 @@ pub(crate) fn load_moe_layer_weights(
         let dn_info = archive
             .tensor_info(&dn_key)
             .map_err(|e| loader_err_msg(format!("tensor_info fused experts.down_proj: {e}")))?;
-        if gu_info.shape.as_slice() != [num_exp, 2 * full_interm, h]
+        let gate_up_rows = full_interm
+            .checked_mul(2)
+            .ok_or_else(|| loader_err("fused MoE gate/up dimension overflow"))?;
+        if gu_info.shape.as_slice() != [num_exp, gate_up_rows, h]
             || dn_info.shape.as_slice() != [num_exp, h, full_interm]
         {
             return Err(loader_err_msg(format!(
@@ -1328,70 +1346,95 @@ pub(crate) fn load_moe_layer_weights(
                 gu_info.shape, dn_info.shape
             )));
         }
-        let gu_all = archive
-            .read_f16_bits(&gu_key)
-            .map_err(|e| loader_err_msg(format!("read fused experts.gate_up_proj: {e}")))?;
-        let dn_all = archive
-            .read_f16_bits(&dn_key)
-            .map_err(|e| loader_err_msg(format!("read fused experts.down_proj: {e}")))?;
+        if cfg.uses_host_f16_experts() {
+            let width = full_interm
+                .checked_mul(h)
+                .ok_or_else(|| loader_err("gate/up stripe overflow"))?;
+            let gu_rows = num_exp
+                .checked_mul(2)
+                .ok_or_else(|| loader_err("gate/up rows overflow"))?;
+            let dn_rows = num_exp
+                .checked_mul(h)
+                .ok_or_else(|| loader_err("down rows overflow"))?;
+            let gu = host_f16::load(archive, gu_info, gu_rows, width, rank, tp_size)?;
+            let dn = host_f16::load(archive, dn_info, dn_rows, full_interm, rank, tp_size)?;
+            (
+                MoeExpertStorage::DenseF16 {
+                    gate_up_ptr: gu.dev_addr(),
+                    down_ptr: dn.dev_addr(),
+                    _mapped: Some([gu, dn]),
+                },
+                0,
+                0,
+            )
+        } else {
+            let gu_all = archive
+                .read_f16_bits(&gu_key)
+                .map_err(|e| loader_err_msg(format!("read fused experts.gate_up_proj: {e}")))?;
+            let dn_all = archive
+                .read_f16_bits(&dn_key)
+                .map_err(|e| loader_err_msg(format!("read fused experts.down_proj: {e}")))?;
 
-        let expected_gu = num_exp
-            .checked_mul(2)
-            .and_then(|v| v.checked_mul(full_interm))
-            .and_then(|v| v.checked_mul(h))
-            .ok_or_else(|| loader_err("fused experts.gate_up_proj size overflow"))?;
-        let expected_dn = num_exp
-            .checked_mul(h)
-            .and_then(|v| v.checked_mul(full_interm))
-            .ok_or_else(|| loader_err("fused experts.down_proj size overflow"))?;
-        if gu_all.len() != expected_gu || dn_all.len() != expected_dn {
-            return Err(loader_err(
-                "fused MoE expert tensor element count mismatch against shape",
-            ));
-        }
-        let local_gu_cap = num_exp
-            .checked_mul(2)
-            .and_then(|v| v.checked_mul(local_moe_interm))
-            .and_then(|v| v.checked_mul(h))
-            .ok_or_else(|| loader_err("local fused gate_up capacity overflow"))?;
-        let local_dn_cap = num_exp
-            .checked_mul(h)
-            .and_then(|v| v.checked_mul(local_moe_interm))
-            .ok_or_else(|| loader_err("local fused down capacity overflow"))?;
-        let mut all_gu_f16 = Vec::with_capacity(local_gu_cap);
-        let mut all_dn_f16 = Vec::with_capacity(local_dn_cap);
-        let col_start = rank * local_moe_interm;
-        let col_end = (rank + 1) * local_moe_interm;
+            let expected_gu = num_exp
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(full_interm))
+                .and_then(|v| v.checked_mul(h))
+                .ok_or_else(|| loader_err("fused experts.gate_up_proj size overflow"))?;
+            let expected_dn = num_exp
+                .checked_mul(h)
+                .and_then(|v| v.checked_mul(full_interm))
+                .ok_or_else(|| loader_err("fused experts.down_proj size overflow"))?;
+            if gu_all.len() != expected_gu || dn_all.len() != expected_dn {
+                return Err(loader_err(
+                    "fused MoE expert tensor element count mismatch against shape",
+                ));
+            }
+            let local_gu_cap = num_exp
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(local_moe_interm))
+                .and_then(|v| v.checked_mul(h))
+                .ok_or_else(|| loader_err("local fused gate_up capacity overflow"))?;
+            let local_dn_cap = num_exp
+                .checked_mul(h)
+                .and_then(|v| v.checked_mul(local_moe_interm))
+                .ok_or_else(|| loader_err("local fused down capacity overflow"))?;
+            let mut all_gu_f16 = Vec::with_capacity(local_gu_cap);
+            let mut all_dn_f16 = Vec::with_capacity(local_dn_cap);
+            let col_start = rank * local_moe_interm;
+            let col_end = (rank + 1) * local_moe_interm;
 
-        for e in 0..num_exp {
-            let exp_gu = &gu_all[e * 2 * full_interm * h..(e + 1) * 2 * full_interm * h];
-            all_gu_f16.extend_from_slice(&exp_gu[col_start * h..col_end * h]);
-            all_gu_f16.extend_from_slice(
-                &exp_gu[(full_interm + col_start) * h..(full_interm + col_end) * h],
-            );
+            for e in 0..num_exp {
+                let exp_gu = &gu_all[e * 2 * full_interm * h..(e + 1) * 2 * full_interm * h];
+                all_gu_f16.extend_from_slice(&exp_gu[col_start * h..col_end * h]);
+                all_gu_f16.extend_from_slice(
+                    &exp_gu[(full_interm + col_start) * h..(full_interm + col_end) * h],
+                );
 
-            let exp_dn = &dn_all[e * h * full_interm..(e + 1) * h * full_interm];
-            if tp_size == 1 {
-                all_dn_f16.extend_from_slice(exp_dn);
-            } else {
-                for row in 0..h {
-                    let row_base = row * full_interm;
-                    all_dn_f16.extend_from_slice(&exp_dn[row_base + col_start..row_base + col_end]);
+                let exp_dn = &dn_all[e * h * full_interm..(e + 1) * h * full_interm];
+                if tp_size == 1 {
+                    all_dn_f16.extend_from_slice(exp_dn);
+                } else {
+                    for row in 0..h {
+                        let row_base = row * full_interm;
+                        all_dn_f16
+                            .extend_from_slice(&exp_dn[row_base + col_start..row_base + col_end]);
+                    }
                 }
             }
+            drop(gu_all);
+            drop(dn_all);
+            let gate_up_ptr = upload_ring.upload_slice(weight_arena, &all_gu_f16, stream)?;
+            let down_ptr = upload_ring.upload_slice(weight_arena, &all_dn_f16, stream)?;
+            (
+                MoeExpertStorage::DenseF16 {
+                    gate_up_ptr,
+                    down_ptr,
+                    _mapped: None,
+                },
+                0,
+                0,
+            )
         }
-        drop(gu_all);
-        drop(dn_all);
-        let gate_up_ptr = upload_ring.upload_slice(weight_arena, &all_gu_f16, stream)?;
-        let down_ptr = upload_ring.upload_slice(weight_arena, &all_dn_f16, stream)?;
-        (
-            MoeExpertStorage::DenseF16 {
-                gate_up_ptr,
-                down_ptr,
-            },
-            0,
-            0,
-        )
     } else {
         if archive
             .resolve_name(&format!("{pfx}.mlp.experts.gate_up_proj_blocks"))
@@ -1769,6 +1812,7 @@ pub(crate) fn load_moe_layer_weights(
                     MoeExpertStorage::DenseF16 {
                         gate_up_ptr,
                         down_ptr,
+                        _mapped: None,
                     },
                     exp0_in_had,
                     exp0_dn_had,
@@ -2211,7 +2255,7 @@ pub(crate) fn load_ple_layer_weights(
     }
     let head_dim = cfg.ple_embed_dim / ngram_heads;
     let emb_pfx = format!("{ple_pfx}.ple_embedding.ngram_embedding");
-    let (weight_scale, lut4_ptr, lut4_group_size) = if archive
+    let input = if archive
         .resolve_name(&format!("{emb_pfx}.shard_0.weight_packed"))
         .is_some()
     {
@@ -2244,18 +2288,39 @@ pub(crate) fn load_ple_layer_weights(
         }
         let group_size = head_dim / scale_info.shape[1];
         let lut_ptr = upload_ring.upload_slice(weight_arena, &lut_vals, stream)?;
-        (1.0f32, lut_ptr, group_size)
+        PleInput::Lut4 {
+            lut: lut_ptr,
+            group_size,
+        }
     } else {
-        let scale_key = archive
-            .resolve_name(&format!("{emb_pfx}.weight_scale"))
-            .ok_or_else(|| loader_err_msg(format!("missing '{emb_pfx}.weight_scale'")))?;
-        let scale_vals = archive
-            .read_f32(&scale_key)
-            .map_err(|e| loader_err_msg(format!("read '{scale_key}': {e}")))?;
-        let ws = *scale_vals
-            .first()
-            .ok_or_else(|| loader_err_msg(format!("empty '{scale_key}'")))?;
-        (ws, 0u64, 0usize)
+        let key = archive
+            .resolve_name(&format!("{emb_pfx}.shard_0.weight"))
+            .ok_or_else(|| loader_err_msg(format!("missing '{emb_pfx}.shard_0.weight'")))?;
+        let info = archive
+            .tensor_info(&key)
+            .map_err(|e| loader_err_msg(format!("info '{key}': {e}")))?;
+        match info.dtype.as_str() {
+            "BF16" => PleInput::Bf16,
+            "F8_E4M3" => {
+                let scale_key = archive
+                    .resolve_name(&format!("{emb_pfx}.weight_scale"))
+                    .ok_or_else(|| loader_err_msg(format!("missing '{emb_pfx}.weight_scale'")))?;
+                let vals = archive
+                    .read_f32(&scale_key)
+                    .map_err(|e| loader_err_msg(format!("read '{scale_key}': {e}")))?;
+                let &[scale] = vals.as_slice() else {
+                    return Err(loader_err_msg(format!(
+                        "expected one scale in '{scale_key}'"
+                    )));
+                };
+                PleInput::F8 { scale }
+            }
+            other => {
+                return Err(loader_err_msg(format!(
+                    "unsupported PLE dtype {other} in '{key}'"
+                )));
+            }
+        }
     };
 
     Ok(PleLayerWeights {
@@ -2265,9 +2330,7 @@ pub(crate) fn load_ple_layer_weights(
         norm_query_ptr,
         norm_conv_ptr,
         conv1d_weight_ptr,
-        weight_scale,
-        lut4_ptr,
-        lut4_group_size,
+        input,
         ngram_heads,
     })
 }
