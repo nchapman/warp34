@@ -26,6 +26,8 @@ const NUM_BATCH_BUCKETS: usize = 4;
 
 const ACCEPT_EMA_ALPHA: f64 = 0.20;
 const LATENCY_EMA_ALPHA: f64 = 0.15;
+/// Minimum predicted throughput gain required to prune a draft block below its full length.
+const VERIFY_TRIM_MARGIN: f64 = 0.05;
 const CALIBRATION_EMA_ALPHA: f64 = 0.12;
 const CALIBRATION_MIN: f64 = 0.25;
 const CALIBRATION_MAX: f64 = 1.35;
@@ -380,29 +382,46 @@ impl AdaptiveDraftController {
         }
         let max_len = confs.len();
         let draft_ms = self.estimated_draft_ms(1);
+        // `prob_calibration` is learned in `observe_round` as a *sum-level* ratio
+        // (actual accepted / raw survival sum), so it must scale the accumulated survival sum.
+        // Folding it into each per-position factor instead compounds it as `cal^k`, which
+        // under-predicts long blocks (cal 0.84 at k=7 predicts 3.64 vs 5.76 measured) and makes
+        // the controller trim blocks whose verify cost is nearly flat.
         let mut survival = 1.0f64;
-        let mut expected = 1.0f64; // anchor token is always accepted
+        let mut raw_sum = 0.0f64;
         let mut best_k = 0usize;
-        let mut best_tps = expected / (draft_ms + self.estimated_verify_ms(1));
+        let mut best_tps = 1.0 / (draft_ms + self.estimated_verify_ms(1));
+        let mut full_tps = 0.0f64;
 
         for (idx, &raw_p) in confs.iter().enumerate() {
-            let p_cal = if raw_p.is_finite() {
-                (raw_p as f64 * self.prob_calibration).clamp(0.0, 0.995)
+            let p = if raw_p.is_finite() {
+                (raw_p as f64).clamp(0.0, 0.995)
             } else {
                 0.0
             };
-            survival *= p_cal;
-            expected += survival;
+            survival *= p;
+            raw_sum += survival;
             let k = idx + 1;
             if !Self::is_single_verify_candidate(k, max_len) {
                 continue;
             }
+            let expected = 1.0 + self.prob_calibration * raw_sum;
             let cost = draft_ms + self.estimated_verify_ms(k + 1);
             let tps = expected / cost.max(1e-6);
+            if k == max_len {
+                full_tps = tps;
+            }
             if tps > best_tps {
                 best_tps = tps;
                 best_k = k;
             }
+        }
+        // Dead-band: the survival model and the latency curve are both estimates, and on a
+        // weight-bandwidth-bound verify the cost of a longer block is nearly flat, so candidate
+        // margins are often ~1%. Trimming on a margin smaller than the model's own error loses
+        // real accepted tokens, so keep the full block unless pruning predicts a clear win.
+        if best_k < max_len && full_tps > 0.0 && best_tps < full_tps * (1.0 + VERIFY_TRIM_MARGIN) {
+            return max_len;
         }
         best_k.min(max_len)
     }
@@ -427,25 +446,30 @@ impl AdaptiveDraftController {
         for (req_idx, confs) in batch_confs.iter().enumerate() {
             let mut survival = 1.0f64;
             for &raw_p in *confs {
-                let p_cal = if raw_p.is_finite() {
-                    (raw_p as f64 * self.prob_calibration).clamp(0.0, 0.995)
+                // Rank on raw survival: calibration is a sum-level scale (see
+                // `choose_single_verify_len`), and folding it in per position would both
+                // compound it and distort the cross-request ranking against long prefixes.
+                let p = if raw_p.is_finite() {
+                    (raw_p as f64).clamp(0.0, 0.995)
                 } else {
                     0.0
                 };
-                survival *= p_cal;
+                survival *= p;
                 ranked.push((survival, req_idx));
             }
         }
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         let draft_ms = self.estimated_draft_ms(num_reqs);
-        let mut expected = num_reqs as f64; // each request gets its anchor token
+        let anchors = num_reqs as f64; // each request gets its anchor token
+        let mut raw_sum = 0.0f64;
         let mut best_budget = 0usize;
-        let mut best_tps = expected / (draft_ms + self.estimated_verify_ms(num_reqs));
+        let mut best_tps = anchors / (draft_ms + self.estimated_verify_ms(num_reqs));
         let coarse_step = num_reqs.max(1);
 
         for (i, &(surv, _)) in ranked.iter().enumerate() {
-            expected += surv;
+            raw_sum += surv;
+            let expected = anchors + self.prob_calibration * raw_sum;
             let budget = i + 1;
             // Quantize batched verify budget to a graph-friendly ladder (multiples of batch
             // size up to 4*B, then 2*B, plus full budget) so cold `batched_spec_verify_graphs`
@@ -615,6 +639,38 @@ mod tests {
             ctrl.choose_batch_verify_lens(&[&[0.1, 0.1], &[0.9, 0.9]]),
             vec![2, 2]
         );
+    }
+
+    /// Regression: `prob_calibration` is learned as a *sum-level* ratio, so it must scale the
+    /// accumulated survival sum. Folding it into each per-position factor compounded it as
+    /// `cal^k`, under-predicting long blocks and over-pruning. On this steep MoE curve the
+    /// compounding claims a 33% gain for k=1 (far above the dead-band), so this pins the
+    /// calibration math independently of the margin.
+    #[test]
+    fn option_b_applies_calibration_at_sum_level_not_per_position() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        ctrl.draft_ms[1] = 1.0;
+        for (t, ms) in [(1, 3.6), (2, 4.2), (3, 4.8), (4, 5.5), (8, 7.3)] {
+            ctrl.verify_ms[t] = ms;
+        }
+        ctrl.prob_calibration = 0.7;
+        let confs = [0.46, 0.68, 0.56, 0.72, 0.73, 0.35, 0.31];
+        assert_eq!(ctrl.choose_single_verify_len(&confs), 3);
+    }
+
+    /// The survival model and latency curve are estimates; a predicted gain smaller than their
+    /// error must not prune the block, or the controller loses real accepted tokens.
+    #[test]
+    fn option_b_keeps_full_block_when_predicted_gain_is_within_the_dead_band() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, false);
+        ctrl.draft_ms[1] = 2.3;
+        for t in 1..=8 {
+            ctrl.verify_ms[t] = 13.0 * (1.0 + 0.006 * (t - 1) as f64);
+        }
+        ctrl.prob_calibration = 0.9;
+        // Pruning to k=3 predicts only a 1.4% gain here — below the 5% dead-band.
+        let confs = [0.35, 0.19, 0.66, 0.12, 0.55, 0.39, 0.10];
+        assert_eq!(ctrl.choose_single_verify_len(&confs), 7);
     }
 
     #[test]
