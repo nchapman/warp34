@@ -573,6 +573,28 @@ impl Qwen3_5Engine {
             .map_err(|e| loader_err_ctx("ModelConfig::from_dir", e.to_string()))?;
         let archive = SafetensorsArchive::open(dir)
             .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
+        // TP partitions each expert; across ranks the pinned copies still sum to one FP16
+        // checkpoint. The cgroup estimate can exclude reclaimable page cache, so it is
+        // advisory; only the per-tensor CUDA allocation determines whether pinning succeeds.
+        if cfg.uses_host_f16_experts()
+            && let Some(available) = crate::cache::detect_available_host_ram_bytes()
+        {
+            let pinned = archive
+                .iter_entries()
+                .filter(|(name, _)| {
+                    cfg.is_host_f16_expert_tensor(name)
+                        && (capacity.native_mtp
+                            || !(name.starts_with("mtp.") || name.contains(".mtp.")))
+                })
+                .fold(0usize, |bytes, (_, info)| {
+                    bytes.saturating_add(info.num_elems().saturating_mul(2))
+                });
+            if pinned > available {
+                eprintln!(
+                    "warning: native Qwen4 routed experts need {pinned} bytes of pinned host RAM per replica; estimated available: {available} bytes before staging and runtime allocations"
+                );
+            }
+        }
         let decision_profile =
             crate::decision::DecisionModelProfile::from_dir_and_config(dir, &cfg, Some(&archive))
                 .map_err(|e| loader_err_ctx("DecisionModelProfile::from_dir_and_config", e))?;

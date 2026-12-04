@@ -639,10 +639,15 @@ fn index_selects_only_named_shards_and_rejects_traversal() {
         br#"{"weight_map":{"weight":"shards/part.safetensors"}}"#.to_vec(),
     );
     files.insert("shards/part.safetensors".into(), weights());
+    files.insert(
+        "runtime/expert_routing_profile.json".into(),
+        br#"{"layers":{}}"#.to_vec(),
+    );
     let server = HubServer::new(files);
     let s = settings(tmp.path(), &[("HF_ENDPOINT", &server.endpoint)]);
     let dir = resolve_remote("test/model", &HubOptions::default(), ModelRole::Target, &s).unwrap();
     assert!(dir.join("shards/part.safetensors").exists());
+    assert!(dir.join("runtime/expert_routing_profile.json").exists());
     fs::write(
         dir.join("model.safetensors.index.json"),
         br#"{"weight_map":{"weight":"../escape.safetensors"}}"#,

@@ -1374,15 +1374,15 @@ mod serving_capacity_tests {
         cfg.tie_word_embeddings = false;
         let mib = 1024 * 1024;
         for tp in [1, 2, 4] {
-            let low = crate::mtp::dense_serving_reserve(&cfg, tp, 229_376);
-            let high = crate::mtp::dense_serving_reserve(&cfg, tp, 262_144);
+            let low = crate::mtp::mtp_serving_reserve(&cfg, tp, 229_376);
+            let high = crate::mtp::mtp_serving_reserve(&cfg, tp, 262_144);
             // Only FP16 KV and the two page tables grow once batch rows cap.
             assert_eq!(
                 high - low,
                 32_768 * cfg.local_kv_heads(tp) * cfg.head_dim * 4 + (32_768 / 16) * 8
             );
             for tokens in [229_376, 262_144] {
-                let reserve = crate::mtp::dense_serving_reserve(&cfg, tp, tokens);
+                let reserve = crate::mtp::mtp_serving_reserve(&cfg, tp, tokens);
                 assert!(reserve > tokens * cfg.local_kv_heads(tp) * cfg.head_dim * 4);
                 let weights = 12 * 1024 * mib;
                 let scratch = 64 * mib;
@@ -1416,7 +1416,7 @@ mod serving_capacity_tests {
         cfg.num_experts = 0;
         cfg.indexer_n_heads = 0;
         assert_eq!(
-            crate::mtp::dense_serving_reserve(&cfg, 1, usize::MAX),
+            crate::mtp::mtp_serving_reserve(&cfg, 1, usize::MAX),
             usize::MAX
         );
     }
@@ -1424,7 +1424,42 @@ mod serving_capacity_tests {
     #[test]
     fn mtp_dense_reserve_leaves_moe_contract_unchanged() {
         let cfg = sample_qwen4_exp_config();
-        assert_eq!(crate::mtp::dense_serving_reserve(&cfg, 1, 262_144), 0);
+        assert_eq!(crate::mtp::mtp_serving_reserve(&cfg, 1, 262_144), 0);
+    }
+
+    #[test]
+    fn host_f16_mtp_reserve_tracks_draft_pool_and_routed_scratch() {
+        let mut cfg = sample_qwen4_exp_config();
+        cfg.quant = crate::loader::QuantScheme::Unquantized;
+        let reserve = crate::mtp::mtp_serving_reserve;
+        for tp in [1, 2, 4] {
+            let promoted = if tp == 1 { 131072 } else { 262144 };
+            // On the promotion plateau only the scratch arena's request page table grows.
+            assert_eq!(reserve(&cfg, tp, 65552) - reserve(&cfg, tp, 65536), 4);
+            let kv = 16 * cfg.local_kv_heads(tp) * cfg.head_dim * 4;
+            let ratio = cfg.indexer_compress_ratio.max(1);
+            let index = (16 * (cfg.indexer_head_dim + 8) + (16 / ratio) * cfg.indexer_head_dim) * 2;
+            let tables = 4 * (2 + crate::mtp::MAX_MTP_BATCH_SLOTS);
+            assert_eq!(
+                reserve(&cfg, tp, promoted + 16) - reserve(&cfg, tp, promoted),
+                kv + index + tables
+            );
+            assert!(reserve(&cfg, tp, 65536) >= promoted / 16 * (kv + index));
+            let mut wider = cfg.clone();
+            wider.moe_intermediate_size += tp;
+            // 256 scratch rows + 1 propose row at the 65,536-token plateau.
+            let reserve_rows = 256 + 1;
+            assert_eq!(
+                reserve(&wider, tp, 65536) - reserve(&cfg, tp, 65536),
+                reserve_rows * 2 * cfg.num_experts_per_tok
+            );
+        }
+        assert_eq!(reserve(&cfg, 1, usize::MAX), usize::MAX);
+        cfg.indexer_n_heads = 0;
+        assert_eq!(
+            super::super::rank::resident_moe_mtp_serving_reserve(&cfg, true, true, false),
+            0
+        );
     }
 
     #[test]

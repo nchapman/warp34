@@ -293,10 +293,10 @@ fn test_ple_mmap_table_against_real_snapshot_if_present() {
             _ => ((i * 7) % (4 * shard_rows)) as i64,
         })
         .collect();
-    let mut out_f8 = vec![0u8; test_ids.len() * head_dim];
+    let mut raw = vec![0u8; test_ids.len() * head_dim];
     let mut out_f16 = vec![0u16; test_ids.len() * head_dim];
     let mut out_f32 = vec![0.0f32; test_ids.len() * head_dim];
-    synth_table.gather_f8(&test_ids, &mut out_f8);
+    synth_table.gather_staged(&test_ids, &mut raw);
     synth_table.gather_dequant_f16(&test_ids, &mut out_f16);
     synth_table.gather_dequant_f32(&test_ids, &mut out_f32);
     for (idx, &raw_id) in test_ids.iter().enumerate() {
@@ -305,7 +305,7 @@ fn test_ple_mmap_table_against_real_snapshot_if_present() {
         let r = (clamped % shard_rows).min(shard_rows - 1);
         for c in 0..head_dim {
             let exp_byte = ((s * 31 + r * 7 + c * 3 + 1) % 120) as u8;
-            assert_eq!(out_f8[idx * head_dim + c], exp_byte);
+            assert_eq!(raw[idx * head_dim + c], exp_byte);
             assert_eq!(out_f16[idx * head_dim + c], lut.f16_lut[exp_byte as usize]);
             assert_eq!(out_f32[idx * head_dim + c], lut.f32_lut[exp_byte as usize]);
         }
@@ -517,5 +517,90 @@ fn test_ple_mmap_table_lut4_gptq_real_snapshot() {
         eprintln!(
             "Skipping real-snapshot check in test_ple_mmap_table_lut4_gptq: nchapman/Qwen3.8-Flash-Next-W4A16-HGPTQ not cached"
         );
+    }
+}
+
+#[test]
+fn raw_bf16_rows_without_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = sample_qwen4_exp_cfg();
+    cfg.split_ngram_parts = 2;
+    cfg.heads_per_ngram = 1;
+    cfg.ngram_size = 2;
+    cfg.ple_embed_dim = 2;
+    let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+    let mut header = serde_json::Map::new();
+    for s in 0..2 {
+        header.insert(
+            format!("{prefix}.shard_{s}.weight"),
+            serde_json::json!({"dtype":"BF16","shape":[2,2],"data_offsets":[8*s,8*s+8]}),
+        );
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let words = [0u16, 1, 0x3f81, 0xbeef, 0xc001, 0x3780, 0x4049, 0x8000];
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+    std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+    let archive = SafetensorsArchive::open(dir.path()).unwrap();
+    let table = PleMmapTable::open(&archive, &cfg, 1).unwrap();
+    assert_eq!(table.staged_bytes_per_head(), 4);
+    let ids: Vec<_> = [3, 1, 2, 0].into_iter().cycle().take(68).collect();
+    let expected: Vec<_> = ids
+        .iter()
+        .flat_map(|&id| words[2 * id as usize..2 * id as usize + 2].iter().copied())
+        .collect();
+    let mut raw = vec![0; ids.len() * 4];
+    table.gather_staged(&ids, &mut raw);
+    assert_eq!(
+        raw,
+        expected
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let mut half = vec![0; expected.len()];
+    table.gather_dequant_f16(&ids, &mut half);
+    assert_eq!(
+        half,
+        expected
+            .iter()
+            .copied()
+            .map(crate::cuda::bf16_to_f16)
+            .collect::<Vec<_>>()
+    );
+    let mut floats = vec![0.; expected.len()];
+    table.gather_dequant_f32(&ids, &mut floats);
+    assert_eq!(
+        floats,
+        expected.into_iter().map(bf16_to_f32).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn raw_bf16_rejects_mixed_or_short_shards() {
+    let mut cfg = sample_qwen4_exp_cfg();
+    cfg.heads_per_ngram = 1;
+    cfg.ngram_size = 2;
+    cfg.ple_embed_dim = 2;
+    cfg.split_ngram_parts = 2;
+    let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+    for (dtype, end, reason) in [
+        ("F8_E4M3", 6, "expected BF16"),
+        ("BF16", 6, "invalid byte span"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let header = serde_json::json!({
+            format!("{prefix}.shard_0.weight"): {"dtype":"BF16", "shape":[1,2], "data_offsets":[0,4]},
+            format!("{prefix}.shard_1.weight"): {"dtype":dtype, "shape":[1,2], "data_offsets":[4,end]},
+        }).to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.bytes());
+        // Trailing data makes a bounds check against file length alone insufficient.
+        bytes.extend([0; 16]);
+        std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+        let archive = SafetensorsArchive::open(dir.path()).unwrap();
+        let err = PleMmapTable::open(&archive, &cfg, 1).err().unwrap();
+        assert!(err.to_string().contains(reason), "{err}");
     }
 }

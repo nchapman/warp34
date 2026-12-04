@@ -23,6 +23,66 @@ Hub acquisition options. Argument
 validation and acquisition happen before CUDA initialization. The original Hub ID
 remains the public API model name and the model identifier in benchmark reports.
 
+## Qwen4-35B-A3B
+
+For everyday speed and single-GPU (`24 GB`) fit, use the calibrated `W4A16-HGPTQ` + 4-bit `Custom-LUT4` PLE checkpoint (`30.24 GiB` across 51 shards; `166.4 / 327.7 tok/s` plain / `MTP-3` on `1× RTX 3090 Ti`, `186.5 / 398.3 tok/s` on `2× RTX 3090 Ti`):
+
+```sh
+warp34 chat nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --speculative mtp --mtp-k 3
+
+# Or prefetch and verify the pinned revision with the HF CLI:
+hf download nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5
+hf cache verify nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5
+warp34 chat nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --revision 5e82597bf93ef293cf22863e7aaa4d367e0469d5 --offline --speculative mtp --mtp-k 3
+```
+
+### Official BF16 checkpoint (capacity path)
+
+```sh
+warp34 chat Qwen/Qwen4-35B-A3B
+
+# Or prefetch and verify the exact tested revision with the HF CLI:
+hf download Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb
+hf cache verify Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb
+warp34 chat Qwen/Qwen4-35B-A3B --revision c06f0c19d9411aba77f8d5948f69ae825c7161cb --offline
+```
+
+No converter or quantized copy is needed. Allow about **114 GB on disk** and
+**61.5 GiB of pinnable host RAM for routed experts** with native MTP (60 GiB
+with `--speculative off`), **plus** RAM for the OS, staging and runtime. TP=2
+splits the expert memory across ranks; it does not halve the aggregate host
+requirement. The original weights are BF16; warp34 executes them in FP16.
+KV cache precision is separate: use `--kv-format fp16` for unquantized KV.
+Use this path when you need the original weights, not for maximum throughput.
+On RTX 3090 Ti, short greedy runs decoded at 2.1–6.9 tokens/s across the tested
+TP/KV/speculation settings: the GPUs read the routed experts across PCIe.
+See [STATE.md](STATE.md) for the oracle comparisons and scope of testing.
+
+To replay the short-text comparison from the repo root on a cached snapshot:
+
+```sh
+warp34 greedy-diff Qwen/Qwen4-35B-A3B --offline --tp 1 --speculative off \
+  --ctx-size 512 --kv-format tq4 --golden tools/oracle/goldens/qwen4_35b_a3b_vllm_bf16.json
+```
+
+Use `qwen4_35b_a3b_hf_bf16.json` in the same directory for the separate
+Transformers eager CPU reference. Both use the original weights and identical
+input IDs; they do **not** produce identical greedy continuations.
+
+To check retrieval on both sides of Qwen4's 2,048-token sparse-attention budget,
+start a single-replica server, then run the probe in another terminal:
+
+```sh
+warp34 serve Qwen/Qwen4-35B-A3B --offline --tp 1 --dp 1 --speculative off \
+  --kv-format tq4 --ctx-size 3584 --max-model-len 3200 --max-num-seqs 1
+python3 tools/oracle/qwen4_qsa_retrieval.py --base-url http://localhost:8000
+```
+
+The probe checks its input IDs against the pinned vLLM fixture before each
+completion. It reports whether the first token retrieved the requested color
+and how much of the first-step top-5 probability mass each engine assigned
+to that color. Allow several minutes per prompt on PCIe.
+
 ## Revisions, cache, and offline mode
 
 - `--revision` accepts a branch, tag, or full commit SHA; the default is `main`.

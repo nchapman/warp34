@@ -2366,13 +2366,27 @@ impl ModelConfig {
         }
     }
 
+    /// Unquantized Qwen4 routed weights use host-mapped FP16, not the packed W2/W4 store.
+    pub fn uses_host_f16_experts(&self) -> bool {
+        self.num_experts != 0 && self.quant == QuantScheme::Unquantized && self.is_qwen4_exp()
+    }
+
+    /// Tensor names eligible for mapped expert storage. The native loader requires both
+    /// fused banks; router and shared-expert projections stay in the device weight arena.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn is_host_f16_expert_tensor(&self, name: &str) -> bool {
+        let name = name.strip_suffix(".weight").unwrap_or(name);
+        (name.ends_with(".mlp.experts.gate_up_proj") || name.ends_with(".mlp.experts.down_proj"))
+            && self.uses_host_f16_experts()
+    }
+
     /// Returns the per-layer `ExpertPackLayout` (`bits = 2` or `4`)
     /// for decoder layer `layer_id`.
     pub fn layer_moe_expert_pack_layout(
         &self,
         layer_id: usize,
     ) -> Option<crate::moe_offload::ExpertPackLayout> {
-        if self.num_experts == 0 {
+        if self.num_experts == 0 || self.uses_host_f16_experts() {
             return None;
         }
         let (raw_bits, raw_gs, _sym, code_offset_half) = self
@@ -2400,7 +2414,7 @@ impl ModelConfig {
     /// Returns the shared upper-bound `ExpertPackLayout` across all MoE layers if this model's
     /// MoE geometry supports host/VRAM tiered `U4B8` / `U2B2` expert storage.
     pub fn moe_expert_pack_layout(&self) -> Option<crate::moe_offload::ExpertPackLayout> {
-        if self.num_experts == 0 {
+        if self.num_experts == 0 || self.uses_host_f16_experts() {
             return None;
         }
         let mut min_group_size: Option<usize> = None;

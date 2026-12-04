@@ -495,6 +495,8 @@ const PLE_OS_PAGE_BYTES: usize = 4096;
 /// On-disk storage format of a PLE n-gram embedding table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PleTableFormat {
+    /// Raw little-endian BF16 words with no quantization scale.
+    Bf16,
     /// `F8_E4M3` (`shard_{part}.weight` `U8 [rows, head_dim]` + scalar `weight_scale`).
     F8E4m3,
     /// 4-bit LUT-GPTQ (`shard_{part}.weight_packed` `U8 [rows, head_dim / 2]` +
@@ -507,7 +509,7 @@ pub enum PleTableFormat {
 }
 
 /// Zero-copy read-only `mmap` table over the 128 PLE n-gram embedding shards
-/// (`F8_E4M3` or 4-bit `lut4-gptq`).
+/// (raw BF16, `F8_E4M3`, or 4-bit `lut4-gptq`).
 ///
 /// Consumes `0 B` of anonymous system RAM and `0 B` of GPU VRAM: the OS page cache serves hot
 /// n-gram pages directly from NVMe with `MADV_RANDOM` + coalesced `MADV_WILLNEED` prefaulting.
@@ -571,7 +573,17 @@ impl PleMmapTable {
         ple_layer_id: usize,
     ) -> io::Result<Self> {
         let split_parts = cfg.split_ngram_parts.max(1);
-        let ngram_heads = (cfg.heads_per_ngram * cfg.ngram_size.saturating_sub(1)).max(1);
+        let ngram_heads = cfg
+            .heads_per_ngram
+            .checked_mul(cfg.ngram_size.saturating_sub(1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PLE head count overflow"))?
+            .max(1);
+        if cfg.ple_embed_dim == 0 || !cfg.ple_embed_dim.is_multiple_of(ngram_heads) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PLE embedding width must be a positive multiple of head count",
+            ));
+        }
         let head_dim = cfg.ple_embed_dim / ngram_heads;
         let prefix =
             format!("model.language_model.layers.{ple_layer_id}.ple.ple_embedding.ngram_embedding");
@@ -583,8 +595,27 @@ impl PleMmapTable {
             return Self::open_lut4_gptq(archive, &prefix, split_parts, head_dim);
         }
 
+        let dtype = &archive
+            .tensor_info(&format!("{prefix}.shard_0.weight"))?
+            .dtype;
+        let (format, element_bytes) = match dtype.as_str() {
+            "BF16" => (PleTableFormat::Bf16, 2),
+            "F8_E4M3" => (PleTableFormat::F8E4m3, 1),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported PLE shard dtype {other} for {prefix}"),
+                ));
+            }
+        };
         let scale_name = format!("{prefix}.weight_scale");
         let weight_scale = if let Ok(info) = archive.tensor_info(&scale_name) {
+            if format == PleTableFormat::Bf16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected {scale_name} for raw BF16 table"),
+                ));
+            }
             let raw = archive.read_bytes(&scale_name)?;
             match info.dtype.as_str() {
                 "BF16" if raw.len() >= 2 => bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
@@ -611,13 +642,17 @@ impl PleMmapTable {
         for part in 0..split_parts {
             let tname = format!("{prefix}.shard_{part}.weight");
             let info = archive.tensor_info(&tname)?;
-            if info.dtype != "F8_E4M3" {
+            if &info.dtype != dtype {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("expected F8_E4M3 for {tname}, got {}", info.dtype),
+                    format!("expected {dtype} for {tname}, got {}", info.dtype),
                 ));
             }
-            if info.shape.len() != 2 || info.shape[1] != head_dim {
+            if info.shape.len() != 2
+                || info.shape[0] == 0
+                || head_dim == 0
+                || info.shape[1] != head_dim
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -640,10 +675,18 @@ impl PleMmapTable {
             let mmap_idx =
                 Self::ensure_mmap(archive, &info.shard_file, &mut file_to_mmap, &mut mmaps)?;
             let offset_bytes = info.offset as usize;
-            if offset_bytes.saturating_add(rows.saturating_mul(head_dim)) > mmaps[mmap_idx].len {
+            let span = rows
+                .checked_mul(head_dim)
+                .and_then(|n| n.checked_mul(element_bytes));
+            if span.is_none_or(|n| {
+                n as u64 != info.len_bytes
+                    || offset_bytes
+                        .checked_add(n)
+                        .is_none_or(|end| end > mmaps[mmap_idx].len)
+            }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("PLE shard {tname} exceeds mmap file bounds"),
+                    format!("invalid byte span for PLE shard {tname}"),
                 ));
             }
             shards.push(ShardView {
@@ -660,7 +703,7 @@ impl PleMmapTable {
             shard_rows,
             head_dim,
             lut: F8E4m3ScaleLut::new(weight_scale),
-            format: PleTableFormat::F8E4m3,
+            format,
             gather_cache: std::sync::Mutex::new((Vec::new(), Vec::new())),
         })
     }
@@ -892,11 +935,12 @@ impl PleMmapTable {
         )
     }
 
-    /// Number of staged bytes gathered per n-gram head lookup (`160 B` for `F8_E4M3`,
+    /// Number of staged bytes per head (`2 * head_dim` for BF16, `160 B` for `F8_E4M3`,
     /// `90 B` = `80 B` packed nibbles + `10 B` FP16 scales for `lut4-gptq` with `head_dim=160, g=32`).
     #[inline]
     pub fn staged_bytes_per_head(&self) -> usize {
         match self.format {
+            PleTableFormat::Bf16 => self.head_dim * 2,
             PleTableFormat::F8E4m3 => self.head_dim,
             PleTableFormat::Lut4Gptq { group_size, .. } => {
                 (self.head_dim / 2) + (self.head_dim / group_size) * 2
@@ -907,32 +951,32 @@ impl PleMmapTable {
     /// Gathers raw staged PLE bytes (`[ids.len(), staged_bytes_per_head()]`) with coalesced
     /// `MADV_WILLNEED` prefaulting for batches of `>= 64` row lookups and cross-rank caching
     /// when `TP > 1` ranks gather identical `ids`.
-    pub fn gather_f8(&self, ids: &[i64], out_f8: &mut [u8]) {
+    pub fn gather_staged(&self, ids: &[i64], out: &mut [u8]) {
         let head_stride = self.staged_bytes_per_head();
-        assert_eq!(out_f8.len(), ids.len() * head_stride);
+        assert_eq!(out.len(), ids.len() * head_stride);
         if ids.is_empty() {
             return;
         }
         if let Ok(mut cache) = self.gather_cache.lock() {
-            if cache.0.as_slice() == ids && cache.1.len() == out_f8.len() {
-                out_f8.copy_from_slice(&cache.1);
+            if cache.0.as_slice() == ids && cache.1.len() == out.len() {
+                out.copy_from_slice(&cache.1);
                 return;
             }
-            self.gather_f8_uncached(ids, out_f8);
+            self.gather_staged_uncached(ids, out);
             cache.0.clear();
             cache.0.extend_from_slice(ids);
             cache.1.clear();
-            cache.1.extend_from_slice(out_f8);
+            cache.1.extend_from_slice(out);
             return;
         }
-        self.gather_f8_uncached(ids, out_f8);
+        self.gather_staged_uncached(ids, out);
     }
 
-    fn gather_f8_uncached(&self, ids: &[i64], out_f8: &mut [u8]) {
+    fn gather_staged_uncached(&self, ids: &[i64], out: &mut [u8]) {
         let head_stride = self.staged_bytes_per_head();
         if ids.len() >= PLE_MMAP_PREFAULT_MIN_IDS {
             let cap = match self.format {
-                PleTableFormat::F8E4m3 => ids.len(),
+                PleTableFormat::Bf16 | PleTableFormat::F8E4m3 => ids.len(),
                 PleTableFormat::Lut4Gptq { .. } => ids.len() * 2,
             };
             let mut page_keys: Vec<(usize, usize)> = Vec::with_capacity(cap);
@@ -942,8 +986,8 @@ impl PleMmapTable {
                 let local_row = (uid % self.shard_rows).min(self.shards[shard_idx].rows - 1);
                 let view = self.shards[shard_idx];
                 match self.format {
-                    PleTableFormat::F8E4m3 => {
-                        let byte_off = view.offset_bytes + local_row * self.head_dim;
+                    PleTableFormat::Bf16 | PleTableFormat::F8E4m3 => {
+                        let byte_off = view.offset_bytes + local_row * head_stride;
                         page_keys.push((view.mmap_idx, byte_off / PLE_OS_PAGE_BYTES));
                     }
                     PleTableFormat::Lut4Gptq { group_size, .. } => {
@@ -988,22 +1032,19 @@ impl PleMmapTable {
         }
 
         match self.format {
-            PleTableFormat::F8E4m3 => {
+            PleTableFormat::Bf16 | PleTableFormat::F8E4m3 => {
                 for (i, &id) in ids.iter().enumerate() {
                     let uid = id.max(0) as usize;
                     let shard_idx = (uid / self.shard_rows).min(self.shards.len() - 1);
                     let local_row = (uid % self.shard_rows).min(self.shards[shard_idx].rows - 1);
                     let view = self.shards[shard_idx];
                     let region = &self.mmaps[view.mmap_idx];
-                    let byte_off = view.offset_bytes + local_row * self.head_dim;
-                    // SAFETY: Bounds checked at `PleMmapTable::open` (`offset + rows * head_dim <= region.len`).
+                    let byte_off = view.offset_bytes + local_row * head_stride;
+                    // SAFETY: Bounds checked at `PleMmapTable::open` (`offset + rows * head_stride <= region.len`).
                     let src = unsafe {
-                        core::slice::from_raw_parts(
-                            region.ptr.as_ptr().add(byte_off),
-                            self.head_dim,
-                        )
+                        core::slice::from_raw_parts(region.ptr.as_ptr().add(byte_off), head_stride)
                     };
-                    out_f8[i * self.head_dim..(i + 1) * self.head_dim].copy_from_slice(src);
+                    out[i * head_stride..(i + 1) * head_stride].copy_from_slice(src);
                 }
             }
             PleTableFormat::Lut4Gptq { group_size, .. } => {
@@ -1025,7 +1066,7 @@ impl PleMmapTable {
                     let src_scale = unsafe {
                         core::slice::from_raw_parts(region.ptr.as_ptr().add(s_off), scale_bytes)
                     };
-                    let dst = &mut out_f8[i * head_stride..(i + 1) * head_stride];
+                    let dst = &mut out[i * head_stride..(i + 1) * head_stride];
                     dst[..packed_bytes].copy_from_slice(src_packed);
                     dst[packed_bytes..].copy_from_slice(src_scale);
                 }
@@ -1038,8 +1079,13 @@ impl PleMmapTable {
         assert_eq!(out_f16.len(), ids.len() * self.head_dim);
         let head_stride = self.staged_bytes_per_head();
         let mut staged = vec![0u8; ids.len() * head_stride];
-        self.gather_f8(ids, &mut staged);
+        self.gather_staged(ids, &mut staged);
         match self.format {
+            PleTableFormat::Bf16 => {
+                for (dst, word) in out_f16.iter_mut().zip(staged.as_chunks::<2>().0) {
+                    *dst = crate::cuda::bf16_to_f16(u16::from_le_bytes(*word));
+                }
+            }
             PleTableFormat::F8E4m3 => {
                 for (dst, &b) in out_f16.iter_mut().zip(staged.iter()) {
                     *dst = self.lut.f16_lut[b as usize];
@@ -1077,8 +1123,13 @@ impl PleMmapTable {
         assert_eq!(out_f32.len(), ids.len() * self.head_dim);
         let head_stride = self.staged_bytes_per_head();
         let mut staged = vec![0u8; ids.len() * head_stride];
-        self.gather_f8(ids, &mut staged);
+        self.gather_staged(ids, &mut staged);
         match self.format {
+            PleTableFormat::Bf16 => {
+                for (dst, word) in out_f32.iter_mut().zip(staged.as_chunks::<2>().0) {
+                    *dst = crate::cuda::bf16_to_f32(u16::from_le_bytes(*word));
+                }
+            }
             PleTableFormat::F8E4m3 => {
                 for (dst, &b) in out_f32.iter_mut().zip(staged.iter()) {
                     *dst = self.lut.f32_lut[b as usize];

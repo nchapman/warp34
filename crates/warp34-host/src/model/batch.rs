@@ -865,7 +865,7 @@ impl Qwen3_5Engine {
                             ckpt_off.push(trig_off);
                             ckpt_dst.push(dst_slot);
                         }
-                        r.stage_ple_f8_for_batch(
+                        r.stage_ple_for_batch(
                             s.tokens,
                             &[0, q_len as i32],
                             &[s.state_in_slot],
@@ -993,7 +993,7 @@ impl Qwen3_5Engine {
                                 ckpt_dst[idx * MAX_SPEC_VERIFY_CHECKPOINTS + e] = dst_slot;
                             }
                         }
-                        r.stage_ple_f8_for_batch(
+                        r.stage_ple_for_batch(
                             &flat_tokens,
                             &q_start,
                             &st_in,
@@ -1188,7 +1188,7 @@ impl Qwen3_5Engine {
             r.device.make_current()?;
             match phase {
                 ReplayPhase::Upload => {
-                    r.stage_ple_f8_for_decode_slices(slices)?;
+                    r.stage_ple_for_decode_slices(slices)?;
                     r.batched_decode_io
                         .upload_inputs(&host_meta, &host_masks, slices, &r.stream)
                 }
@@ -1336,7 +1336,7 @@ impl Qwen3_5Engine {
             ));
         }
         r0.ensure_batched_decode_graph(bucket_b, long_ctx, sample_mode, lora_mode, None)?;
-        r0.stage_ple_f8_for_decode_slices(slices)?;
+        r0.stage_ple_for_decode_slices(slices)?;
         r0.batched_decode_io.upload_inputs_slot(
             slot,
             &host_meta,

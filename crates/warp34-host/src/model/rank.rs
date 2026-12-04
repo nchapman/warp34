@@ -22,9 +22,9 @@ pub(crate) type BatchedDecodeGraphKey = (usize, bool, DecodeGraphSampleMode, Gra
 pub struct PleRankRuntime {
     pub hasher: Arc<crate::ple::PleNgramHasher>,
     pub mmap_table: Arc<crate::ple::PleMmapTable>,
-    pub f8_staging_dev: DeviceBuffer,
-    pub f8_host_scratch: crate::cuda::MappedHostBuffer,
-    pub f8_host_slot: usize,
+    pub staging_dev: DeviceBuffer,
+    pub host_scratch: crate::cuda::MappedHostBuffer,
+    pub host_slot: usize,
     pub ids_scratch: Vec<i64>,
     pub slice_tokens_scratch: Vec<i32>,
     pub slice_q_start_scratch: Vec<i32>,
@@ -33,6 +33,20 @@ pub struct PleRankRuntime {
     pub slice_has_init_scratch: Vec<u8>,
     pub slice_ckpt_dst_scratch: Vec<i32>,
     pub slice_ckpt_off_scratch: Vec<i32>,
+}
+
+#[cfg(feature = "cuda")]
+impl PleRankRuntime {
+    pub(super) fn staged_row_bytes(&self) -> usize {
+        self.hasher.ngram_heads * self.mmap_table.staged_bytes_per_head()
+    }
+
+    pub(super) fn ensure_staging_rows(&self, rows: usize, context: &'static str) -> Result<()> {
+        if rows > self.staging_dev.len_bytes / self.staged_row_bytes() {
+            return Err(loader_err(context));
+        }
+        Ok(())
+    }
 }
 
 /// One rank of a Qwen 3.5 / 3.8 model resident on a single GPU.
@@ -660,7 +674,8 @@ impl Qwen3_5ModelRank {
                 || name.ends_with(".weight_g_idx")
                 || name.ends_with(".weight_shape")
                 || (name.ends_with(".qzeros") && !cfg.quant.expects_zero_points())
-                || (cfg.uses_tiered_moe() && name.contains(".experts."))
+                || cfg.is_host_f16_expert_tensor(name)
+                || (name.contains(".experts.") && cfg.uses_tiered_moe())
                 || (name.contains(".ple_embedding.")
                     && (!name.ends_with(".weight_scale") || info.num_elems() > 1))
             {
@@ -1438,7 +1453,7 @@ impl Qwen3_5ModelRank {
             .saturating_add(capacity.dflash_reserve_bytes)
             .saturating_add(capacity.lora_reserve.device_bytes_per_rank)
             .saturating_add(if capacity.native_mtp {
-                crate::mtp::dense_serving_reserve(cfg, tp_size, pages.saturating_mul(16))
+                crate::mtp::mtp_serving_reserve(cfg, tp_size, pages.saturating_mul(16))
             } else {
                 0
             })
@@ -2224,7 +2239,7 @@ impl PrePoolModelRank {
         };
         let required_headroom = base_headroom
             .saturating_add(if capacity.native_mtp {
-                crate::mtp::dense_serving_reserve(
+                crate::mtp::mtp_serving_reserve(
                     &cfg,
                     tp_size,
                     default_pages

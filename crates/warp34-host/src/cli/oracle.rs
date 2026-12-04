@@ -145,7 +145,8 @@ pub(crate) fn evaluate_moe_or_golden_tensor_diff(
         && shape.len() == 2
         && shape[0] > 1
         && shape[1] > 0
-        && (name == "final_norm" || (name.starts_with("layer_") && !name.starts_with("layer_0_")));
+        && (matches!(name, "final_norm" | "last_final_hidden_f16")
+            || (name.starts_with("layer_") && !name.starts_with("layer_0_")));
     if is_deep_post_router {
         if vals.len() != ref_vals.len() {
             return Err(format!(
@@ -242,7 +243,24 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
     let mut drafter_cosine = 1.0f64;
     let mut compared_drafter_hidden = false;
     let mut names: Vec<&String> = tp1_tensors.keys().collect();
-    names.sort();
+    names.sort_by_key(|name| {
+        if *name == "embed" {
+            (0u8, 0usize, name.as_str())
+        } else if let Some(rest) = name.strip_prefix("layer_")
+            && let Some((num, _)) = rest.split_once('_')
+            && let Ok(idx) = num.parse::<usize>()
+        {
+            (1u8, idx, name.as_str())
+        } else if *name == "final_norm" {
+            (2u8, 0usize, name.as_str())
+        } else if *name == "last_final_hidden_f16" {
+            (3u8, 0usize, name.as_str())
+        } else if *name == "drafter_hidden" {
+            (4u8, 0usize, name.as_str())
+        } else {
+            (5u8, 0usize, name.as_str())
+        }
+    });
     for name in names {
         let (shape1, vals1) = &tp1_tensors[name];
         if matches!(name.as_str(), "logits" | "logits_last") {

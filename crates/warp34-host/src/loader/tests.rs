@@ -1053,7 +1053,7 @@ fn test_qwen4_exp_flash_next_config_and_validation() {
 }
 
 /// Qwen4 MoE (`qwen4_moe`) is a pass-through of the `qwen4_exp` architecture:
-/// the config normalizes to the same family and keeps tiered MoE + PLE. Field
+/// the config normalizes to the same family while preserving native expert and PLE storage. Field
 /// values mirror the real `Qwen/Qwen4-35B-A3B` `config.json` (text_config).
 #[test]
 fn test_qwen4_moe_config_normalizes_to_qwen4_exp() {
@@ -1067,7 +1067,14 @@ fn test_qwen4_moe_config_normalizes_to_qwen4_exp() {
     assert!(cfg.uses_hyper_connection());
     assert!(cfg.uses_qsa());
     assert!(cfg.uses_ple());
-    assert!(cfg.uses_tiered_moe());
+    // The official BF16 checkpoint has fused floating-point experts, not U4 packs.
+    assert!(!cfg.uses_tiered_moe());
+    assert!(cfg.moe_expert_pack_layout().is_none());
+    assert!(
+        cfg.is_host_f16_expert_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj")
+    );
+    assert!(cfg.is_host_f16_expert_tensor("mtp.layers.0.mlp.experts.down_proj.weight"));
+    assert!(!cfg.is_host_f16_expert_tensor("model.layers.0.mlp.experts.0.gate_proj.weight"));
     assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
     assert_eq!(cfg.moe_intermediate_size, 512);
     assert_eq!((cfg.hc_count, cfg.hc_lowrank), (4, 256));

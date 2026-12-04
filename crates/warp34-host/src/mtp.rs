@@ -82,10 +82,87 @@ fn scratch_row_elements(c: &ModelConfig, tp: usize, ffn: usize) -> usize {
 /// on both `TP=1` and `TP=2`.
 const MTP_SCRATCH_SLACK: usize = 4 * 1024 * 1024 + 524288;
 
-/// Mandatory dense MTP allocation peak, excluding the opportunistic draft LM head.
-/// MoE/QSA retain their existing archive-dependent expert/cache contracts: this
-/// dense-only correction must not double-charge their existing target reserves.
-pub(crate) fn dense_serving_reserve(c: &ModelConfig, tp: usize, capacity: usize) -> usize {
+fn mtp_pool_capacity(capacity: usize, tp: usize, tiered: bool) -> usize {
+    if (65536..262144).contains(&capacity) && !tiered && tp > 1 {
+        262144
+    } else if (65536..131072).contains(&capacity) && !tiered {
+        131072
+    } else {
+        capacity
+    }
+}
+
+fn nonresident_ffn_weight_bytes(c: &ModelConfig, tp: usize) -> usize {
+    let h = c.hidden_size;
+    2 * (c.num_experts * h + 3 * h * (c.shared_expert_intermediate_size / tp) + h)
+        + 32 * 1024 * 1024
+}
+
+fn moe_row_elements(experts: usize, top_k: usize, routed: usize, shared: usize, h: usize) -> usize {
+    experts + 4 * top_k + routed + 3 * shared + h + 64
+}
+
+// Only the draft layer's KV and QSA caches belong here. Target caches are
+// already in target_pool_geometry; neither routed expert stack is in VRAM.
+fn host_f16_serving_reserve(c: &ModelConfig, tp: usize, capacity: usize) -> usize {
+    let pool = mtp_pool_capacity(capacity, tp, false);
+    let pages = pool.div_ceil(16);
+    let rows = capacity.min(256);
+    let slots = MAX_MTP_BATCH_SLOTS;
+    let top_k = c.num_experts_per_tok;
+    let ffn = moe_row_elements(
+        c.num_experts,
+        top_k,
+        top_k * (c.moe_intermediate_size / tp),
+        c.shared_expert_intermediate_size / tp,
+        c.hidden_size,
+    );
+    let row = scratch_row_elements(c, tp, ffn) * 2;
+    let hidden = c.hyper_hidden_size() * 2;
+    let logits = c.vocab_size.div_ceil(tp) * 2;
+    let mut page_bytes = 16 * c.local_kv_heads(tp) * c.head_dim * 4;
+    let mut selection = 0;
+    if c.uses_qsa() {
+        let ratio = c.indexer_compress_ratio.max(1);
+        page_bytes += (16 * (c.indexer_head_dim + 8) + (16 / ratio) * c.indexer_head_dim) * 2;
+        let groups = (c.indexer_budget / ratio).clamp(1, 512) + 1;
+        selection = rows * (2 * groups + 2) * 4;
+    }
+    let propose_rows = if c.uses_hyper_connection() || c.uses_qsa() {
+        1
+    } else {
+        slots
+    };
+    let tap_rows = crate::proposer::plan_proposer_max_rows(
+        false,
+        crate::proposer::SpeculativeKind::Mtp,
+        tp,
+        capacity.div_ceil(16),
+    );
+    let proposer_io = (tap_rows + rows + 1 + 5 * slots) * hidden + 4 * logits;
+    let runtime = [
+        pages.saturating_mul(page_bytes),
+        rows * row + logits + MTP_SCRATCH_SLACK,
+        capacity.div_ceil(16).saturating_mul(4),
+        propose_rows * (row + logits) + MTP_SCRATCH_SLACK,
+        (rows + 1 + slots) * hidden,
+        (BATCHED_MTP_META_I32_LEN + 3 * slots + 16 + 4) * 4,
+        pages.max(1).saturating_mul(slots * 4),
+        proposer_io,
+    ]
+    .into_iter()
+    .fold(0usize, usize::saturating_add);
+    // QSA selection buffers overlap upload, but the ring is dropped before KV.
+    weight_arena_bytes(c, tp, pool, nonresident_ffn_weight_bytes(c, tp))
+        .saturating_add(selection)
+        .saturating_add(runtime.max(2 * repack_staging_bytes(c, tp)))
+}
+
+/// Mandatory MTP draft reserve; quantized MoE retains its separate expert/cache contract.
+pub(crate) fn mtp_serving_reserve(c: &ModelConfig, tp: usize, capacity: usize) -> usize {
+    if c.uses_host_f16_experts() {
+        return host_f16_serving_reserve(c, tp, capacity);
+    }
     if c.num_experts > 0 || c.uses_qsa() {
         return 0;
     }
@@ -479,9 +556,9 @@ impl Qwen3_5MtpRank {
                 || archive
                     .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
                     .is_some());
-        let ffn_weight_bytes = if is_tiered_moe_mtp {
-            let local_sh_i = c.shared_expert_intermediate_size / tp;
-            2 * (c.num_experts * h + 3 * h * local_sh_i + h) + 32 * 1024 * 1024
+        let mapped_mtp_experts = is_moe_mtp && c.uses_host_f16_experts();
+        let ffn_weight_bytes = if is_tiered_moe_mtp || mapped_mtp_experts {
+            nonresident_ffn_weight_bytes(c, tp)
         } else if is_moe_mtp {
             let local_moe_i = c.moe_intermediate_size / tp;
             let local_sh_i = c.shared_expert_intermediate_size / tp;
@@ -499,13 +576,7 @@ impl Qwen3_5MtpRank {
         } else {
             2 * 3 * h * (i / tp)
         };
-        let mtp_capacity = if (65536..262144).contains(&capacity) && !is_tiered_moe_mtp && tp > 1 {
-            262144
-        } else if (65536..131072).contains(&capacity) && !is_tiered_moe_mtp {
-            131072
-        } else {
-            capacity
-        };
+        let mtp_capacity = mtp_pool_capacity(capacity, tp, is_tiered_moe_mtp);
         let bytes = weight_arena_bytes(c, tp, mtp_capacity, ffn_weight_bytes);
         let mut weights =
             DeviceArena::new_on_stream(target.device.device_id, bytes, &target.stream)?;
@@ -799,12 +870,13 @@ impl Qwen3_5MtpRank {
                     } else {
                         moe.top_k * moe.local_moe_interm
                     };
-                moe.num_experts
-                    + 4 * moe.top_k
-                    + routed_interm
-                    + 3 * moe.local_shared_interm
-                    + h
-                    + 64
+                moe_row_elements(
+                    moe.num_experts,
+                    moe.top_k,
+                    routed_interm,
+                    moe.local_shared_interm,
+                    h,
+                )
             }
         };
         let row_elements = scratch_row_elements(c, tp, ffn_row_elements);
@@ -995,7 +1067,9 @@ impl Qwen3_5MtpRank {
             None
         };
         let free_vram_post_mtp = target.device.mem_info().map_or(0, |(free, _)| free);
-        let (_draft_lm_head_arena, draft_lm_head) = if let Some(target_lm_head) = &target.lm_head
+        // The native 16-bit Qwen4 path shares its dense target head, including for drafting.
+        let (_draft_lm_head_arena, draft_lm_head) = if !c.uses_host_f16_experts()
+            && let Some(target_lm_head) = &target.lm_head
             && let LinearProj::DenseF16 {
                 weight_ptr,
                 size_n,

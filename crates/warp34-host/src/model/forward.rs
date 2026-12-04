@@ -709,10 +709,13 @@ impl Qwen3_5ModelRank {
             shout,
             shgate,
         ] = s.ffn;
-        let ple_staging = self
-            .ple_runtime
-            .as_ref()
-            .map_or(0, |p| p.f8_staging_dev.addr());
+        // Graph capture may use a padded row count rather than the live batch size.
+        let ple_staging = if let Some(p) = &self.ple_runtime {
+            p.ensure_staging_rows(rows, "PLE forward exceeds staging capacity")?;
+            p.staging_dev.addr()
+        } else {
+            0
+        };
         let ple_state = self
             .state_pool
             .ple_conv_state
@@ -1791,7 +1794,7 @@ impl Qwen3_5ModelRank {
     ) -> Result<(u64, u64, Warp34AttentionBatch, Warp34GdnBatch)> {
         self.device.make_current()?;
         if self.cfg.uses_ple() {
-            self.stage_ple_f8_for_batch(
+            self.stage_ple_for_batch(
                 flat_tokens,
                 q_start_loc,
                 state_in_indices,
