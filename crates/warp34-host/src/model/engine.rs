@@ -145,27 +145,56 @@ impl Qwen3_5Engine {
         max_num_seqs: usize,
         native_mtp: bool,
     ) -> Result<Self> {
-        let state_slots = serving_state_slots(max_num_seqs)?;
-        assert!(matches!(tp_size, 1 | 2 | 4), "tp_size must be 1, 2, or 4");
-        let dir = resolve_hf_model_dir(model_spec)
-            .map_err(|e| loader_err_ctx("resolve_hf_model_dir", e.to_string()))?;
-        let cfg = ModelConfig::from_dir(&dir)
-            .map_err(|e| loader_err_ctx("ModelConfig::from_dir", e.to_string()))?;
-        let archive = SafetensorsArchive::open(&dir)
-            .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
-        let (mut fit_plan, _, _) = Qwen3_5ModelRank::fit_serving_plan(
-            &archive,
-            &cfg,
+        Self::load_for_serving_with_mtp_and_tiered_moe(
+            model_spec,
             tp_size,
             kv_policy,
-            false,
             requested_kv_pages,
-            state_slots,
+            use_cuda_graph,
+            max_num_seqs,
             native_mtp,
             None,
-            None,
-            LoraCapacityReserve::default(),
-        )?;
+        )
+    }
+
+    /// Serving loader with explicit optional MoE residency override (`Some(true)` forces tiered
+    /// `HotExpertCache` + `HostExpertStore`; `Some(false)` forces resident VRAM experts;
+    /// `None` lets the VRAM capacity planner decide).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_for_serving_with_mtp_and_tiered_moe(
+        model_spec: &str,
+        tp_size: usize,
+        kv_policy: KvFormatPolicy,
+        requested_kv_pages: Option<usize>,
+        use_cuda_graph: bool,
+        max_num_seqs: usize,
+        native_mtp: bool,
+        tiered_moe_override: Option<bool>,
+    ) -> Result<Self> {
+        let state_slots = serving_state_slots(max_num_seqs)?;
+        assert!(matches!(tp_size, 1 | 2 | 4), "tp_size must be 1, 2, or 4");
+        let devices: Vec<i32> = (0..tp_size as i32).collect();
+        let dir = resolve_hf_model_dir(model_spec)
+            .map_err(|e| loader_err_ctx("resolve_hf_model_dir", e.to_string()))?;
+        let mut cfg = ModelConfig::from_dir(&dir)
+            .map_err(|e| loader_err_ctx("ModelConfig::from_dir", e.to_string()))?;
+        cfg.tiered_moe_override = tiered_moe_override;
+        let archive = SafetensorsArchive::open(&dir)
+            .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
+        let (resolved_cfg, mut fit_plan, _, _) =
+            Qwen3_5ModelRank::fit_serving_plan_with_moe_residency_on_devices(
+                &archive,
+                &cfg,
+                &devices,
+                kv_policy,
+                false,
+                requested_kv_pages,
+                state_slots,
+                native_mtp,
+                None,
+                None,
+                LoraCapacityReserve::default(),
+            )?;
         let mut engine = Self::load_from_dir_with_capacity(
             &dir,
             tp_size,
@@ -175,6 +204,7 @@ impl Qwen3_5Engine {
                 state_slots: Some(state_slots),
                 native_mtp,
                 enable_checkpoint_pool: true,
+                tiered_moe_override: resolved_cfg.tiered_moe_override,
                 ..PoolCapacity::default()
             },
             use_cuda_graph,
@@ -298,7 +328,7 @@ impl Qwen3_5Engine {
         let mut selected = speculative.cloned();
         let dir = resolve_hf_model_dir(model_spec)
             .map_err(|e| loader_err_ctx("resolve target checkpoint", e.to_string()))?;
-        let cfg = ModelConfig::from_dir(&dir)
+        let mut cfg = ModelConfig::from_dir(&dir)
             .map_err(|e| loader_err_ctx("target config", e.to_string()))?;
         let archive = SafetensorsArchive::open(&dir)
             .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
@@ -341,8 +371,8 @@ impl Qwen3_5Engine {
                 }
             }
         }
-        let (mut fit_plan, dflash_reserve_bytes, dflash_min_state_slots) =
-            Qwen3_5ModelRank::fit_serving_plan_on_devices(
+        let (resolved_cfg, mut fit_plan, dflash_reserve_bytes, dflash_min_state_slots) =
+            Qwen3_5ModelRank::fit_serving_plan_with_moe_residency_on_devices(
                 &archive,
                 &cfg,
                 devices,
@@ -355,6 +385,8 @@ impl Qwen3_5Engine {
                 dflash_block_size,
                 lora_reserve,
             )?;
+        cfg = resolved_cfg;
+        capacity.tiered_moe_override = cfg.tiered_moe_override;
         let (dflash_reserve_bytes, dflash_min_state_slots) = if let Some(ref draft) = resolved_draft
         {
             if let Ok(exact) = crate::dflash::serving_reserve(
@@ -474,6 +506,29 @@ impl Qwen3_5Engine {
         )
     }
 
+    /// Loads a model directory with an explicit MoE residency override (`true` forces tiered
+    /// `HotExpertCache` + `HostExpertStore`; `false` forces resident VRAM experts).
+    pub fn load_from_dir_with_tiered_moe(
+        dir: &Path,
+        tp_size: usize,
+        kv_policy: KvFormatPolicy,
+        requested_kv_pages: Option<usize>,
+        use_cuda_graph: bool,
+        tiered_moe: bool,
+    ) -> Result<Self> {
+        Self::load_from_dir_with_capacity(
+            dir,
+            tp_size,
+            kv_policy,
+            PoolCapacity {
+                kv_pages: requested_kv_pages,
+                tiered_moe_override: Some(tiered_moe),
+                ..PoolCapacity::default()
+            },
+            use_cuda_graph,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_from_dir_with_checkpoint_pool(
         dir: &Path,
@@ -547,10 +602,16 @@ impl Qwen3_5Engine {
             std::thread::spawn(move || (load_first_parsable_tokenizer(&tok_candidates), preferred))
         });
 
-        let cfg = ModelConfig::from_dir(dir)
+        let mut cfg = ModelConfig::from_dir(dir)
             .map_err(|e| loader_err_ctx("ModelConfig::from_dir", e.to_string()))?;
         let archive = SafetensorsArchive::open(dir)
             .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
+        if cfg.supports_tiered_moe() {
+            let use_tiered = Qwen3_5ModelRank::plan_tiered_moe_on_devices(
+                &archive, &cfg, devices, kv_policy, capacity,
+            )?;
+            cfg.tiered_moe_override = Some(use_tiered);
+        }
         // TP partitions each expert; across ranks the pinned copies still sum to one FP16
         // checkpoint. The cgroup estimate can exclude reclaimable page cache, so it is
         // advisory; only the per-tensor CUDA allocation determines whether pinning succeeds.

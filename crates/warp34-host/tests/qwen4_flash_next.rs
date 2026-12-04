@@ -715,9 +715,15 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
     let extended_prompt: Vec<i32> = (0..68).map(|i| 10 + (i * 3) % 200).collect();
 
     // 1. TP=1 eager vs CUDA Graph + MambaRadixCache prefix reuse
-    let mut engine_tp1_eager =
-        Qwen3_5Engine::load_from_dir(&dir, 1, KvFormatPolicy::Fp16, Some(64), false)
-            .expect("load synthetic qwen4_exp TP=1 eager");
+    let mut engine_tp1_eager = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+        &dir,
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        false,
+        true,
+    )
+    .expect("load synthetic qwen4_exp TP=1 eager");
     assert_hot_cache_slots(&engine_tp1_eager, 0, 0, &[6, 5, 2, 1]);
     let out_tp1_eager = engine_tp1_eager
         .generate_tokens(&prompt, 6, false)
@@ -757,9 +763,15 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
         mtp_k: 3,
         dflash_block_size: None,
     };
-    let mut engine_tp1_graph =
-        Qwen3_5Engine::load_from_dir(&dir, 1, KvFormatPolicy::Fp16, Some(64), true)
-            .expect("load synthetic qwen4_exp TP=1 graph");
+    let mut engine_tp1_graph = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+        &dir,
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        true,
+        true,
+    )
+    .expect("load synthetic qwen4_exp TP=1 graph");
     let out_tp1_graph = engine_tp1_graph
         .generate_tokens(&prompt, 6, false)
         .expect("generate_tokens TP=1 graph");
@@ -769,9 +781,15 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
     );
     drop(engine_tp1_graph);
 
-    let mut engine_tp1_graph_mtp =
-        Qwen3_5Engine::load_from_dir(&dir, 1, KvFormatPolicy::Fp16, Some(64), true)
-            .expect("load synthetic qwen4_exp TP=1 graph for MTP");
+    let mut engine_tp1_graph_mtp = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+        &dir,
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        true,
+        true,
+    )
+    .expect("load synthetic qwen4_exp TP=1 graph for MTP");
     engine_tp1_graph_mtp
         .enable_speculative(&spec_cfg)
         .expect("enable Qwen4 MTP on TP=1 graph");
@@ -829,9 +847,15 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
             "test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph requires 2 GPUs in strict mode"
         );
     } else {
-        let mut engine_tp2 =
-            Qwen3_5Engine::load_from_dir(&dir, 2, KvFormatPolicy::Fp16, Some(64), true)
-                .expect("load synthetic qwen4_exp TP=2 / EP=2");
+        let mut engine_tp2 = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+            &dir,
+            2,
+            KvFormatPolicy::Fp16,
+            Some(64),
+            true,
+            true,
+        )
+        .expect("load synthetic qwen4_exp TP=2 / EP=2");
         let out_tp2 = engine_tp2
             .generate_tokens(&prompt, 6, false)
             .expect("generate_tokens TP=2 / EP=2");
@@ -856,9 +880,15 @@ fn test_qwen4_exp_synthetic_2layer_tp1_tp2_radix_and_cuda_graph() {
         );
         drop(engine_tp2);
 
-        let mut engine_tp2_mtp =
-            Qwen3_5Engine::load_from_dir(&dir, 2, KvFormatPolicy::Fp16, Some(64), false)
-                .expect("load synthetic qwen4_exp TP=2 / EP=2 for MTP");
+        let mut engine_tp2_mtp = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+            &dir,
+            2,
+            KvFormatPolicy::Fp16,
+            Some(64),
+            false,
+            true,
+        )
+        .expect("load synthetic qwen4_exp TP=2 / EP=2 for MTP");
         engine_tp2_mtp
             .enable_speculative(&spec_cfg)
             .expect("enable Qwen4 MTP on TP=2 / EP=2");
@@ -1021,22 +1051,30 @@ fn verify_qwen4_mtp_engine_worker_and_capacity(
         .map_err(|_| "timed out waiting for GenerationStream".to_string())?
     }
 
-    let mut target_long =
-        Qwen3_5Engine::load_from_dir(dir, 1, KvFormatPolicy::Fp16, Some(64), true)
-            .expect("load synthetic qwen4_exp TP=1 target for long prompt");
+    let mut target_long = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+        dir,
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        true,
+        true,
+    )
+    .expect("load synthetic qwen4_exp TP=1 target for long prompt");
     let long_300: Vec<i32> = (0..300).map(|i| (i * 7 + 3) % 250).collect();
     let ref_long = target_long
         .generate_tokens(&long_300, 6, false)
         .expect("target 300-token reference");
     drop(target_long);
 
-    let mut engine_serve = Qwen3_5Engine::load_for_serving(
+    let mut engine_serve = Qwen3_5Engine::load_for_serving_with_mtp_and_tiered_moe(
         dir.to_str().unwrap(),
         1,
         KvFormatPolicy::Fp16,
         Some(64),
         true,
         1,
+        false,
+        Some(true),
     )
     .expect(
         "load synthetic qwen4_exp TP=1 via load_for_serving(max_num_seqs=1) for EngineWorker MTP",
@@ -1193,9 +1231,15 @@ fn verify_qwen4_mtp_engine_worker_and_capacity(
         })
         .collect();
     let c4_expected: Vec<Vec<i32>> = {
-        let mut target_ref =
-            Qwen3_5Engine::load_from_dir(dir, 1, KvFormatPolicy::Fp16, Some(64), true)
-                .expect("load synthetic qwen4_exp TP=1 target for slot-copy & c=4 reference");
+        let mut target_ref = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+            dir,
+            1,
+            KvFormatPolicy::Fp16,
+            Some(64),
+            true,
+            true,
+        )
+        .expect("load synthetic qwen4_exp TP=1 target for slot-copy & c=4 reference");
         let mut mtp_rank = warp34_host::mtp::Qwen3_5MtpRank::load(&target_ref.ranks[0], dir, 256)
             .expect("load Qwen4 MTP rank for slot-copy test");
         mtp_rank
@@ -1290,7 +1334,7 @@ fn verify_qwen4_mtp_engine_worker_and_capacity(
     // Multi-client `max_num_seqs = 4` MTP serving with shared prefix (>32 tokens) on Qwen4:
     // exercises `copy_kv_from_slot` (including QSA `qsa_raw_k_buf` and `qsa_comp_k_buf`)
     // and single-active-slot multi-batch-slot scheduling on `cfg.uses_tiered_moe()`.
-    let mut engine_c4 = Qwen3_5Engine::load_for_serving_with_mtp(
+    let mut engine_c4 = Qwen3_5Engine::load_for_serving_with_mtp_and_tiered_moe(
         dir.to_str().unwrap(),
         1,
         KvFormatPolicy::Fp16,
@@ -1298,6 +1342,7 @@ fn verify_qwen4_mtp_engine_worker_and_capacity(
         true,
         4,
         true,
+        Some(true),
     )
     .expect("load Qwen4 EngineWorker c=4");
     engine_c4
@@ -1425,9 +1470,15 @@ fn verify_qwen4_mtp_engine_worker_and_capacity(
 }
 
 fn verify_qwen4_exp_quantized_kv(dir: &Path, extended_prompt: &[i32]) {
-    let mut engine_tp1_fp16_ref =
-        Qwen3_5Engine::load_from_dir(dir, 1, KvFormatPolicy::Fp16, Some(64), true)
-            .expect("load synthetic qwen4_exp TP=1 FP16 ref");
+    let mut engine_tp1_fp16_ref = Qwen3_5Engine::load_from_dir_with_tiered_moe(
+        dir,
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        true,
+        true,
+    )
+    .expect("load synthetic qwen4_exp TP=1 FP16 ref");
     let fp16_dump = engine_tp1_fp16_ref
         .dump_prompt(extended_prompt)
         .expect("dump_prompt TP=1 FP16 ref");
@@ -1442,8 +1493,9 @@ fn verify_qwen4_exp_quantized_kv(dir: &Path, extended_prompt: &[i32]) {
         policies.push((KvFormatPolicy::Fp8, 0.999));
     }
     for (policy, min_cos) in policies {
-        let mut engine_tp1_qkv = Qwen3_5Engine::load_from_dir(dir, 1, policy, Some(64), true)
-            .expect("load synthetic qwen4_exp TP=1 quantized KV");
+        let mut engine_tp1_qkv =
+            Qwen3_5Engine::load_from_dir_with_tiered_moe(dir, 1, policy, Some(64), true, true)
+                .expect("load synthetic qwen4_exp TP=1 quantized KV");
         let qkv_dump = engine_tp1_qkv
             .dump_prompt(extended_prompt)
             .expect("dump_prompt TP=1 quantized KV");

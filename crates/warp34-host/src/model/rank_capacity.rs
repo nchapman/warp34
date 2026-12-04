@@ -25,6 +25,9 @@ pub(super) struct PoolCapacity {
     pub(super) checkpoint_host_slots: Option<usize>,
     /// Number of in-process data-parallel replicas (`>= 1`); divides per-rank host-RAM budgets.
     pub(super) dp_size: usize,
+    /// Planner-resolved MoE residency override (`Some(false)` = resident VRAM MoE,
+    /// `Some(true)` = tiered `HotExpertCache` + `HostExpertStore`, `None` = auto-plan).
+    pub(super) tiered_moe_override: Option<bool>,
 }
 
 /// Number of state slots allocated per active sequence in serving mode (three private
@@ -133,6 +136,10 @@ pub struct ServingAutoFitPlan {
     pub total_vram_bytes: usize,
     pub kv_policy_auto_adjusted: bool,
     pub kv_pages_auto_fitted: bool,
+    /// `true` when at least one candidate KV/state budget fit within live free VRAM;
+    /// `false` when the planner had to fall back to the minimum floor because the
+    /// placement exceeded available VRAM.
+    pub fitted: bool,
 }
 
 /// Rounding quantum (`2 MiB`) for `weight_arena` capacity estimation.
@@ -1297,4 +1304,57 @@ pub(super) fn evaluate_serving_kv_candidate_budget(
         return None;
     }
     Some((total_state_slots, use_host_embed, planned_hot_per_layer))
+}
+
+/// Returns `true` when a tiered-capable MoE model fits 100% resident in `free_vram`
+/// alongside the requested KV pool, state slots, and speculative/LoRA reserves.
+///
+/// When this returns `false` (e.g. a 35B-A3B model on a 16 GiB GPU or 80B Flash-Next
+/// on 1–2× 24 GiB GPUs), the planner selects tiered `HotExpertCache` + `HostExpertStore`
+/// instead of OOMing.
+#[cfg(any(test, feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_resident_moe_fits(
+    cfg: &ModelConfig,
+    tp_size: usize,
+    free_vram: usize,
+    resident_raw_est_weight_bytes: usize,
+    staging_bytes: usize,
+    marlin_ws_bytes: usize,
+    archive_has_vision: bool,
+    kv_policy: KvFormatPolicy,
+    supports_fp8_kv: bool,
+    pages: usize,
+    requested_state_slots: usize,
+    native_mtp: bool,
+    mtp_experts_w4: bool,
+    dflash_reserve_bytes: usize,
+    dflash_min_state_slots: usize,
+    lora_reserve: LoraCapacityReserve,
+    auto_fit_mode: bool,
+) -> bool {
+    if !cfg.supports_tiered_moe() {
+        return true;
+    }
+    let resident_cfg = cfg.with_tiered_moe_override(false);
+    evaluate_serving_kv_candidate_budget(
+        &resident_cfg,
+        tp_size,
+        kv_policy,
+        supports_fp8_kv,
+        pages,
+        resident_raw_est_weight_bytes,
+        staging_bytes,
+        marlin_ws_bytes,
+        free_vram,
+        requested_state_slots,
+        native_mtp,
+        mtp_experts_w4,
+        archive_has_vision,
+        dflash_reserve_bytes,
+        dflash_min_state_slots,
+        lora_reserve,
+        auto_fit_mode,
+    )
+    .is_some()
 }

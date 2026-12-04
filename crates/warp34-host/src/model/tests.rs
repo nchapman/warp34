@@ -2189,4 +2189,163 @@ mod serving_capacity_tests {
         );
         stream.synchronize().unwrap();
     }
+
+    #[test]
+    fn planner_selects_resident_or_tiered_moe_from_vram_budget() {
+        let gib = 1024 * 1024 * 1024usize;
+        let mib = 1024 * 1024usize;
+
+        let qwen4_35b = synthetic_qwen4_moe_cfg(256, 512, 40);
+        assert!(qwen4_35b.supports_tiered_moe());
+
+        // Qwen4-35B-A3B W4A16-HGPTQ: non-PLE resident weights are ~19.46 GiB (TP=1)
+        // and ~10.3 GiB/rank (TP=2).
+        let fits_tp2_24g = super::rank_capacity::plan_resident_moe_fits(
+            &qwen4_35b,
+            2,
+            23 * gib,
+            10_300 * mib,
+            256 * mib,
+            8 * mib,
+            true,
+            KvFormatPolicy::Tq4,
+            false,
+            16_384,
+            64,
+            true,
+            true,
+            0,
+            0,
+            LoraCapacityReserve::default(),
+            true,
+        );
+        assert!(
+            fits_tp2_24g,
+            "Qwen4-35B-A3B should select resident MoE on 2x 24 GiB"
+        );
+
+        let fits_tp1_24g = super::rank_capacity::plan_resident_moe_fits(
+            &qwen4_35b,
+            1,
+            23 * gib,
+            19_460 * mib,
+            256 * mib,
+            8 * mib,
+            true,
+            KvFormatPolicy::Tq4,
+            false,
+            4096,
+            16,
+            true,
+            true,
+            0,
+            0,
+            LoraCapacityReserve::default(),
+            true,
+        );
+        assert!(
+            fits_tp1_24g,
+            "Qwen4-35B-A3B should select resident MoE on 1x 24 GiB"
+        );
+
+        let fits_tp1_16g = super::rank_capacity::plan_resident_moe_fits(
+            &qwen4_35b,
+            1,
+            15 * gib,
+            19_460 * mib,
+            256 * mib,
+            8 * mib,
+            true,
+            KvFormatPolicy::Tq4,
+            false,
+            4096,
+            16,
+            true,
+            true,
+            0,
+            0,
+            LoraCapacityReserve::default(),
+            true,
+        );
+        assert!(
+            !fits_tp1_16g,
+            "Qwen4-35B-A3B must fall back to tiered MoE on a 16 GiB GPU"
+        );
+
+        // 80B Flash-Next (512 experts, ~22 GiB/rank on TP=2) must stay tiered on 2x 24 GiB.
+        let flash_next = synthetic_qwen4_moe_cfg(512, 512, 48);
+        let flash_fits_tp2_24g = super::rank_capacity::plan_resident_moe_fits(
+            &flash_next,
+            2,
+            23 * gib,
+            22_500 * mib,
+            256 * mib,
+            8 * mib,
+            false,
+            KvFormatPolicy::Tq4,
+            false,
+            4096,
+            16,
+            true,
+            true,
+            0,
+            0,
+            LoraCapacityReserve::default(),
+            true,
+        );
+        assert!(
+            !flash_fits_tp2_24g,
+            "80B Flash-Next must stay tiered on 2x 24 GiB"
+        );
+    }
+
+    fn synthetic_qwen4_moe_cfg(
+        num_experts: usize,
+        moe_intermediate_size: usize,
+        num_hidden_layers: usize,
+    ) -> ModelConfig {
+        let mut cfg = ModelConfig::from_json(&serde_json::json!({
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": num_hidden_layers,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "intermediate_size": 512,
+            "moe_intermediate_size": moe_intermediate_size,
+            "shared_expert_intermediate_size": 512,
+            "num_experts": num_experts,
+            "num_experts_per_tok": 8,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "full_attention_interval": 4,
+            "hyper_connection_num_streams": 4,
+            "hyper_connection_rank": 256,
+            "ple_embed_dim": 1024,
+            "ple_layer_ids": [1],
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "int",
+                            "symmetric": true,
+                            "strategy": "group",
+                            "group_size": 64
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cfg.tiered_moe_override = None;
+        cfg
+    }
 }

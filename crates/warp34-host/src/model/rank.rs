@@ -1063,37 +1063,6 @@ impl Qwen3_5ModelRank {
         let _ = cell.get_or_init(|| Self::load_embed_tokens_f16(archive, cfg));
     }
 
-    #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fit_serving_plan(
-        archive: &SafetensorsArchive,
-        cfg: &ModelConfig,
-        tp_size: usize,
-        requested_policy: KvFormatPolicy,
-        allow_kv_format_stepdown: bool,
-        requested_kv_pages: Option<usize>,
-        requested_state_slots: usize,
-        native_mtp: bool,
-        dflash_draft_dir: Option<&Path>,
-        dflash_block_size: Option<usize>,
-        lora_reserve: LoraCapacityReserve,
-    ) -> Result<(ServingAutoFitPlan, usize, usize)> {
-        let devices: Vec<i32> = (0..tp_size).map(|r| r as i32).collect();
-        Self::fit_serving_plan_on_devices(
-            archive,
-            cfg,
-            &devices,
-            requested_policy,
-            allow_kv_format_stepdown,
-            requested_kv_pages,
-            requested_state_slots,
-            native_mtp,
-            dflash_draft_dir,
-            dflash_block_size,
-            lora_reserve,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fit_serving_plan_on_devices(
         archive: &SafetensorsArchive,
@@ -1301,6 +1270,7 @@ impl Qwen3_5ModelRank {
             }
         }
 
+        let fitted = selected_fit.is_some();
         let (fitted_pages, estimated_state_slots, host_embed_offload) = selected_fit
             .unwrap_or_else(|| {
                 let fallback_pages = requested_kv_pages.unwrap_or(DEFAULT_TARGET_KV_PAGES);
@@ -1332,10 +1302,87 @@ impl Qwen3_5ModelRank {
                 total_vram_bytes: min_total_vram,
                 kv_policy_auto_adjusted: policy_adjusted,
                 kv_pages_auto_fitted: requested_kv_pages.is_none(),
+                fitted,
             },
             final_dflash_reserve,
             final_dflash_slots,
         ))
+    }
+
+    /// Runs `fit_serving_plan_on_devices`, probing 100% resident MoE placement first for
+    /// tiered-capable checkpoints and falling back to tiered `HotExpertCache` + `HostExpertStore`
+    /// whenever the resident placement does not fit in live free VRAM (`!plan.fitted`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fit_serving_plan_with_moe_residency_on_devices(
+        archive: &SafetensorsArchive,
+        cfg: &ModelConfig,
+        devices: &[i32],
+        requested_policy: KvFormatPolicy,
+        allow_kv_format_stepdown: bool,
+        requested_kv_pages: Option<usize>,
+        requested_state_slots: usize,
+        native_mtp: bool,
+        dflash_draft_dir: Option<&Path>,
+        dflash_block_size: Option<usize>,
+        lora_reserve: LoraCapacityReserve,
+    ) -> Result<(ModelConfig, ServingAutoFitPlan, usize, usize)> {
+        if cfg.supports_tiered_moe() && cfg.tiered_moe_override.is_none() {
+            let resident_cfg = cfg.with_tiered_moe_override(false);
+            let resident_plan = Self::fit_serving_plan_on_devices(
+                archive,
+                &resident_cfg,
+                devices,
+                requested_policy,
+                allow_kv_format_stepdown,
+                requested_kv_pages,
+                requested_state_slots,
+                native_mtp,
+                dflash_draft_dir,
+                dflash_block_size,
+                lora_reserve,
+            )?;
+            let min_resident_pages = requested_kv_pages.unwrap_or(
+                TIERED_MOE_AUTO_FIT_FLOOR_KV_PAGES
+                    .min(resident_plan.0.max_model_context_tokens / 16),
+            );
+            if resident_plan.0.fitted && resident_plan.0.kv_pages >= min_resident_pages {
+                return Ok((
+                    resident_cfg,
+                    resident_plan.0,
+                    resident_plan.1,
+                    resident_plan.2,
+                ));
+            }
+            let tiered_cfg = cfg.with_tiered_moe_override(true);
+            let tiered_plan = Self::fit_serving_plan_on_devices(
+                archive,
+                &tiered_cfg,
+                devices,
+                requested_policy,
+                allow_kv_format_stepdown,
+                requested_kv_pages,
+                requested_state_slots,
+                native_mtp,
+                dflash_draft_dir,
+                dflash_block_size,
+                lora_reserve,
+            )?;
+            return Ok((tiered_cfg, tiered_plan.0, tiered_plan.1, tiered_plan.2));
+        }
+        let plan = Self::fit_serving_plan_on_devices(
+            archive,
+            cfg,
+            devices,
+            requested_policy,
+            allow_kv_format_stepdown,
+            requested_kv_pages,
+            requested_state_slots,
+            native_mtp,
+            dflash_draft_dir,
+            dflash_block_size,
+            lora_reserve,
+        )?;
+        Ok((cfg.clone(), plan.0, plan.1, plan.2))
     }
 
     #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
@@ -1360,6 +1407,95 @@ impl Qwen3_5ModelRank {
             shared_vocab,
         )?;
         pre.finalize_runtime_and_pools(archive, kv_policy, capacity, None)
+    }
+
+    /// Resolves whether a tiered-capable MoE checkpoint should use tiered VRAM/host offload
+    /// (`true`) or 100% resident VRAM experts (`false`) on `devices`, based on live free VRAM
+    /// (including `--max-vram`) and the requested KV/state/speculative/LoRA budgets.
+    pub(super) fn plan_tiered_moe_on_devices(
+        archive: &SafetensorsArchive,
+        cfg: &ModelConfig,
+        devices: &[i32],
+        kv_policy: KvFormatPolicy,
+        capacity: PoolCapacity,
+    ) -> Result<bool> {
+        if !cfg.supports_tiered_moe() {
+            return Ok(false);
+        }
+        if let Some(tiered) = capacity.tiered_moe_override.or(cfg.tiered_moe_override) {
+            return Ok(tiered);
+        }
+        let tp_size = devices.len();
+        Self::validate_tp_geometry(cfg, tp_size)?;
+        let mut min_free_vram = usize::MAX;
+        let mut supports_fp8_kv = true;
+        let mut marlin_ws_bytes = 0usize;
+        for &device_id in devices {
+            prepare_execution_plan(device_id)?;
+            let device = CudaDevice::set_current(device_id)?;
+            let dev_props = device.props()?;
+            dev_props.validate_supported()?;
+            supports_fp8_kv &= dev_props.supports_fp8_kv();
+            marlin_ws_bytes = marlin_ws_bytes.max(dev_props.marlin_workspace_bytes());
+            let (free_vram, _) = device.mem_info()?;
+            min_free_vram = min_free_vram.min(free_vram);
+        }
+        if let Some(&first_dev) = devices.first() {
+            let _ = CudaDevice::set_current(first_dev)?;
+        }
+        let resident_cfg = cfg.with_tiered_moe_override(false);
+        let pages = capacity.kv_pages.unwrap_or(DEFAULT_TARGET_KV_PAGES);
+        let resident_raw_est =
+            Self::estimate_weight_arena_bytes(&resident_cfg, archive, tp_size, Some(pages));
+        let max_packed_tensor_bytes = archive
+            .iter_entries()
+            .filter(|(name, info)| {
+                matches!(info.dtype.as_str(), "I32" | "U32") && !name.contains(".ple_embedding.")
+            })
+            .map(|(name, info)| {
+                let bytes = info.len_bytes as usize;
+                if name.starts_with("lm_head.")
+                    || name.contains(".lm_head.")
+                    || name.contains(".experts.")
+                {
+                    bytes.div_ceil(tp_size)
+                } else {
+                    bytes
+                        .div_ceil(tp_size)
+                        .saturating_mul(REPACK_STAGING_TENSOR_MULTIPLIER)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let staging_bytes = MIN_REPACK_STAGING_BYTES.max(max_packed_tensor_bytes);
+        let archive_has_vision = has_vision_weights(&resident_cfg, archive);
+        let mtp_experts_w4 = resident_cfg.quant.bits() == 4
+            && (archive
+                .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.qweight")
+                .is_some()
+                || archive
+                    .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
+                    .is_some());
+        let fits_resident = plan_resident_moe_fits(
+            &resident_cfg,
+            tp_size,
+            min_free_vram,
+            resident_raw_est,
+            staging_bytes,
+            marlin_ws_bytes,
+            archive_has_vision,
+            kv_policy,
+            supports_fp8_kv,
+            pages,
+            capacity.state_slots.unwrap_or(MIN_ACTIVE_STATE_SLOTS),
+            capacity.native_mtp,
+            mtp_experts_w4,
+            capacity.dflash_reserve_bytes,
+            capacity.dflash_min_state_slots,
+            capacity.lora_reserve,
+            capacity.state_slots.is_some(),
+        );
+        Ok(!fits_resident)
     }
 
     #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]

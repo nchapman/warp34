@@ -397,6 +397,9 @@ pub struct ModelConfig {
     pub indexer_compress_ratio: usize,
     pub output_gate_type: String,
     pub vision_preprocessor: crate::vision::VisionPreprocessorConfig,
+    /// Planner-resolved MoE residency override (`Some(false)` = resident VRAM MoE,
+    /// `Some(true)` = tiered `HotExpertCache` + `HostExpertStore`, `None` = standalone fallback).
+    pub tiered_moe_override: Option<bool>,
 }
 
 impl ModelConfig {
@@ -1370,6 +1373,7 @@ impl ModelConfig {
             indexer_compress_ratio,
             output_gate_type,
             vision_preprocessor: crate::vision::VisionPreprocessorConfig::default(),
+            tiered_moe_override: None,
         })
     }
 
@@ -2471,19 +2475,35 @@ impl ModelConfig {
         total
     }
 
-    pub fn uses_tiered_moe(&self) -> bool {
-        // Use host/VRAM tiered MoE storage whenever all layers are MoE layers with a compatible
-        // symmetric U2B2/U4B8 expert layout and either:
-        // - the model uses the Qwen4 high-expert-count architecture (including small synthetic test fixtures), or
-        // - the total routed-expert footprint exceeds a single 24 GiB GPU budget (> 20 GiB).
-        const TIERED_MOE_MIN_TOTAL_EXPERT_BYTES: usize = 20 * 1024 * 1024 * 1024;
+    /// Returns a clone of this config with an explicit planner-resolved MoE residency decision.
+    pub fn with_tiered_moe_override(&self, tiered: bool) -> Self {
+        let mut cfg = self.clone();
+        cfg.tiered_moe_override = Some(tiered);
+        cfg
+    }
+
+    /// Returns `true` when this checkpoint has a symmetric `U2B2`/`U4B8` packed all-MoE
+    /// expert layout that `RankTieredMoe` can offload between VRAM and pinned host RAM.
+    pub fn supports_tiered_moe(&self) -> bool {
         self.mlp_only_layers.is_empty()
             && self.moe_expert_pack_layout().is_some()
             && (self.is_qwen4_exp()
-                || (self
+                || self
                     .layer_routed_expert_bits_and_group_size(0)
-                    .is_some_and(|(bits, gs, sym, _)| sym && matches!(bits, 2 | 4) && gs > 0)
-                    && self.routed_expert_total_bytes() > TIERED_MOE_MIN_TOTAL_EXPERT_BYTES))
+                    .is_some_and(|(bits, gs, sym, _)| sym && matches!(bits, 2 | 4) && gs > 0))
+    }
+
+    pub fn uses_tiered_moe(&self) -> bool {
+        if !self.supports_tiered_moe() {
+            return false;
+        }
+        if let Some(tiered) = self.tiered_moe_override {
+            return tiered;
+        }
+        // Fallback heuristic when no per-device VRAM planner has resolved residency yet
+        // (e.g. standalone config inspection or unit tests): Qwen4 fixtures or >20 GiB experts.
+        const TIERED_MOE_MIN_TOTAL_EXPERT_BYTES: usize = 20 * 1024 * 1024 * 1024;
+        self.is_qwen4_exp() || self.routed_expert_total_bytes() > TIERED_MOE_MIN_TOTAL_EXPERT_BYTES
     }
 
     /// Returns true when the checkpoint requires atomic (unsplit) prefix prefill
