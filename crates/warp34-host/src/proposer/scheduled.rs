@@ -561,6 +561,16 @@ impl NativeProposer {
         }
     }
 
+    /// Stable, page-budget-derived maximum slot count (not the transiently
+    /// shrunk `active_batch_slots`). Used by the promotion offered-load gate so a
+    /// prior page-pressure shrink cannot latch promotion off permanently.
+    pub(crate) fn max_batch_slot_count(&self) -> usize {
+        match &self.ranks {
+            Ranks::Mtp(rs) => rs.first().map_or(0, |r| r.max_batch_slot_count()),
+            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.max_batch_slot_count()),
+        }
+    }
+
     pub(crate) fn batch_slot_capacity_for(&self, slot: usize) -> usize {
         match &self.ranks {
             Ranks::Mtp(rs) => rs.first().map_or(0, |r| r.slot_capacity(slot)),

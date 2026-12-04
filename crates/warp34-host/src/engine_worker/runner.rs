@@ -419,6 +419,22 @@ fn effective_spec_batch_limit(
     max_num_seqs.min(proposer.batch_slot_count()).min(kind_cap)
 }
 
+/// Upper bound on the speculative slot budget using the *stable* page-budget
+/// maximum rather than the transiently shrunk active layout. The promotion
+/// offered-load gate uses this so a prior shrink cannot permanently block a
+/// small handoff; the post-adapt `effective_spec_batch_limit` check remains the
+/// real admission bound.
+fn max_spec_batch_limit(max_num_seqs: usize, proposer: &crate::proposer::NativeProposer) -> usize {
+    let kind_cap = if proposer.is_dflash() {
+        crate::dflash::MAX_DFLASH_DRAFT_BATCH
+    } else {
+        crate::mtp::MAX_MTP_BATCH_SLOTS
+    };
+    max_num_seqs
+        .min(proposer.max_batch_slot_count())
+        .min(kind_cap)
+}
+
 fn admit_into_mtp_batch_slots(
     engine: &mut Qwen3_5Engine,
     proposer: &mut crate::proposer::NativeProposer,
@@ -923,6 +939,16 @@ fn extend_or_yield_mtp_batch(
     }
 }
 
+/// Mid-flight plain→MTP promotion is only worthwhile when the *offered* load
+/// (active + waiting) fits the speculative slot budget. Under a saturated burst
+/// (e.g. C=16 against an 8-slot MTP pool) promoting mid-decode bounces the batch
+/// between plain and speculative modes and re-prefills GDN state on every switch,
+/// which is strictly slower than staying in the wide plain batch. Small offered
+/// loads (the B=4 SWE-bench handoff case) still promote.
+fn promotion_fits_offered_load(active: usize, waiting: usize, slot_limit: usize) -> bool {
+    active > 0 && active.saturating_add(waiting) <= slot_limit
+}
+
 fn try_promote_plain_active_to_mtp_batch(
     engine: &mut Qwen3_5Engine,
     sched: &mut SchedulerV1,
@@ -935,6 +961,17 @@ fn try_promote_plain_active_to_mtp_batch(
         || sched.cfg.max_num_seqs < 2
     {
         return;
+    }
+    // Cheap offered-load gate before any slot-layout adaptation: a saturated
+    // plain batch must not be pulled back into speculative mode. Use the stable
+    // maximum slot budget so a transient page-pressure shrink cannot latch
+    // promotion off for a later small handoff.
+    {
+        let proposer = engine.speculative.as_ref().unwrap();
+        let slot_limit = max_spec_batch_limit(sched.cfg.max_num_seqs, proposer);
+        if !promotion_fits_offered_load(sched.active.len(), sched.waiting.len(), slot_limit) {
+            return;
+        }
     }
     let Some(mut proposer) = engine.speculative.take() else {
         return;
@@ -1959,6 +1996,21 @@ pub(super) fn fail_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_fits_offered_load_gates_saturated_bursts_but_keeps_small_handoffs() {
+        // C=16 against an 8-slot MTP pool: offered load exceeds the budget, so the
+        // plain batch must NOT be promoted mid-flight (regression 4b933f6).
+        assert!(!promotion_fits_offered_load(16, 0, 8));
+        assert!(!promotion_fits_offered_load(8, 8, 8));
+        assert!(!promotion_fits_offered_load(6, 4, 8));
+        // Small offered load that fits the slots still promotes (B=4 SWE handoff).
+        assert!(promotion_fits_offered_load(4, 0, 8));
+        assert!(promotion_fits_offered_load(6, 2, 8));
+        assert!(promotion_fits_offered_load(8, 0, 8));
+        // Empty active set never promotes.
+        assert!(!promotion_fits_offered_load(0, 4, 8));
+    }
 
     #[test]
     fn mtp_batch_pages_needed_respects_reserved_and_proposer_cap() {
