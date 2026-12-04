@@ -1487,11 +1487,18 @@ mod serving_capacity_tests {
         // Non-serving or non-MTP leaves single-request / non-MTP budgets untouched.
         assert_eq!(resident_moe_mtp_serving_reserve(&cfg, false, true, true), 0);
         assert_eq!(resident_moe_mtp_serving_reserve(&cfg, true, false, true), 0);
-        // Tiered MoE and dense models have their own dedicated reserves.
+        // Tiered MoE and dense models have their own dedicated reserves, while a
+        // planner-selected resident Qwen4/QSA MoE must still reserve its resident MTP MoE layer.
         let tiered = sample_qwen4_exp_config();
         assert_eq!(
             resident_moe_mtp_serving_reserve(&tiered, true, true, true),
             0
+        );
+        let resident_qwen4 = tiered.with_tiered_moe_override(false);
+        assert!(resident_qwen4.uses_qsa());
+        assert_eq!(
+            resident_moe_mtp_serving_reserve(&resident_qwen4, true, true, true),
+            768 * mib
         );
         cfg.num_experts = 0;
         assert_eq!(resident_moe_mtp_serving_reserve(&cfg, true, true, true), 0);

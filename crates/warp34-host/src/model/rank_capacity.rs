@@ -1019,7 +1019,6 @@ pub(super) fn resident_moe_mtp_serving_reserve(
         && cfg.num_experts > 0
         && !cfg.uses_tiered_moe()
         && !cfg.uses_host_f16_experts()
-        && !cfg.uses_qsa()
     {
         if mtp_experts_w4 {
             768 * 1024 * 1024
