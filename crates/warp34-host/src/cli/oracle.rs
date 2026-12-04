@@ -144,11 +144,20 @@ pub(crate) fn evaluate_moe_or_golden_tensor_diff(
     // Diagnostic: trace every tensor's TP1-vs-TP2 drift so a tolerance failure can be read as
     // a profile (lone outlier vs. depth-compounding drift) instead of a single aborting line.
     if std::env::var_os("WARP34_DUMP_DIFF_TRACE").is_some_and(|v| v != "0") {
-        let (d, rel, cos) = tensor_diff_metrics(vals, ref_vals);
-        eprintln!(
-            "[dump-diff trace] {name}: rel_l2={rel:.6} cos={cos:.6} max_abs={d:.6} n={}",
-            vals.len()
-        );
+        if vals.len() == ref_vals.len() {
+            let (d, rel, cos) = tensor_diff_metrics(vals, ref_vals);
+            eprintln!(
+                "[dump-diff trace] {name}: rel_l2={rel:.6} cos={cos:.6} max_abs={d:.6} n={}",
+                vals.len()
+            );
+        } else {
+            // zip would silently truncate; say so rather than print misleading metrics.
+            eprintln!(
+                "[dump-diff trace] {name}: length mismatch {} vs {}",
+                vals.len(),
+                ref_vals.len()
+            );
+        }
     }
     let is_deep_post_router = is_moe
         && shape.len() == 2
@@ -266,7 +275,19 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
         if let Some(prefix) = name.strip_suffix("_attn_or_gdn_out")
             && tp1_tensors.contains_key(&format!("{prefix}_mhc_after"))
         {
-            continue; // superseded by the stricter, post-mix `_mhc_after` comparison below
+            // Superseded by the stricter, post-mix `_mhc_after` comparison below. Still trace it:
+            // the skipped raw stream is the tensor whose inflated drift motivates the skip.
+            if std::env::var_os("WARP34_DUMP_DIFF_TRACE").is_some_and(|v| v != "0")
+                && let Some((_, vals2)) = tp2_tensors.get(name)
+                && vals1.len() == vals2.len()
+            {
+                let (d, rel, cos) = tensor_diff_metrics(vals1, vals2);
+                eprintln!(
+                    "[dump-diff trace] {name}: rel_l2={rel:.6} cos={cos:.6} max_abs={d:.6} n={} (skipped: mHC mix compared instead)",
+                    vals1.len()
+                );
+            }
+            continue;
         }
         let (shape2, vals2) = tp2_tensors
             .get(name)
