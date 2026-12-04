@@ -256,15 +256,16 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
     // intermediate and its `_mhc_after` mix. The raw stream has a small norm, so its relative
     // drift inflates ~5x on the same absolute error that the mHC mix immediately collapses, and
     // the loop re-applies the block so that inflation compounds across execs. The mix is what
-    // feeds the residual stream, so when it is present compare that (at the strict tolerance) and
-    // skip the raw stream; the residual `hidden_after` tensors remain compared as before.
-    let has_mhc = tp1_tensors.keys().any(|n| n.ends_with("_mhc_after"));
+    // feeds the residual stream, so skip a raw stream only when its own sibling mix is present;
+    // the loop's leave layer emits `hidden_after` instead, and that raw stream stays compared.
     for name in names {
         let (shape1, vals1) = &tp1_tensors[name];
         if matches!(name.as_str(), "logits" | "logits_last") {
             continue; // logits_buf on rank 0 is vocab-sharded under TP=2
         }
-        if has_mhc && name.ends_with("_attn_or_gdn_out") {
+        if let Some(prefix) = name.strip_suffix("_attn_or_gdn_out")
+            && tp1_tensors.contains_key(&format!("{prefix}_mhc_after"))
+        {
             continue; // superseded by the stricter, post-mix `_mhc_after` comparison below
         }
         let (shape2, vals2) = tp2_tensors
@@ -1356,17 +1357,53 @@ mod tests {
 
         let summary = compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false)
             .expect("raw stream must be superseded by its mHC mix");
-        assert!(
-            summary.target_max_rel_l2 < 0.01,
-            "{}",
-            summary.target_max_rel_l2
-        );
+        // The mix itself is compared (not skipped): its drift is what the summary reports.
+        let (mix_shape, mix_vals) = &mix_tp1;
+        let (_, mix_rel, _) = tensor_diff_metrics(mix_vals, &mix_tp2.1);
+        assert!(mix_rel > 0.0);
+        assert_eq!(summary.target_max_rel_l2, mix_rel);
+        assert!(mix_shape[0] > 0);
 
         // Without the mix (dense model), the same raw drift is still compared and still fails:
-        // the skip is scoped to loop-mHC dumps, not a blanket exemption for `_attn_or_gdn_out`.
+        // the skip is per-tensor, not a blanket exemption for `_attn_or_gdn_out`.
         tp1.remove("exec_15_layer_15_mhc_after");
         tp2.remove("exec_15_layer_15_mhc_after");
         assert!(compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false).is_err());
+    }
+
+    /// The loop's leave layer emits `hidden_after` rather than `mhc_after`, so its raw stream has
+    /// no sibling mix and must stay compared even when other layers in the same dump do have one.
+    #[test]
+    fn compare_tp1_vs_tp2_keeps_leave_layer_raw_stream_without_a_sibling_mix() {
+        let raw_tp1 = (vec![1usize, 4usize], vec![0.01f32, 0.02, 0.03, 0.04]);
+        let raw_tp2 = (
+            vec![1usize, 4usize],
+            vec![0.0107f32, 0.0214, 0.0321, 0.0428],
+        );
+        let clean = (vec![1usize, 4usize], vec![1.0f32, 2.0, 3.0, 4.0]);
+        let mut tp1 = HashMap::new();
+        let mut tp2 = HashMap::new();
+        // A non-leave layer whose mix supersedes its raw stream.
+        for (map, mix) in [(&mut tp1, 0.1f32), (&mut tp2, 0.1007)] {
+            map.insert(
+                "exec_15_layer_14_mhc_after".to_string(),
+                (vec![1, 4], vec![mix, mix * 2.0, mix * 3.0, mix * 4.0]),
+            );
+            map.insert(
+                "exec_15_layer_14_attn_or_gdn_out".to_string(),
+                clean.clone(),
+            );
+        }
+        // The leave layer: raw stream + `hidden_after`, no `_mhc_after` anywhere for layer 15.
+        tp1.insert("exec_15_layer_15_attn_or_gdn_out".to_string(), raw_tp1);
+        tp2.insert("exec_15_layer_15_attn_or_gdn_out".to_string(), raw_tp2);
+        tp1.insert("exec_15_layer_15_hidden_after".to_string(), clean.clone());
+        tp2.insert("exec_15_layer_15_hidden_after".to_string(), clean);
+
+        let Err(err) = compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false) else {
+            panic!("leave-layer raw stream must still be gated")
+        };
+        assert!(err.contains("exec_15_layer_15_attn_or_gdn_out"), "{err}");
     }
 
     #[test]
