@@ -1,6 +1,6 @@
 # warp34
 
-A [fast](#performance) single-binary inference engine for **Qwen 3.5–3.8 Flash-Next**, **PrismML Ternary Bonsai**, and **Qwen-Image-2.1** on **NVIDIA RTX 30 and 40-series GPUs**—outperforming `vLLM`, `SGLang`, and `llama.cpp` across prefill, decode, continuous batching, and long-context coding agents.
+A [fast](#performance) single-binary inference engine for **Qwen 3.5–4**, **PrismML Ternary Bonsai**, and **Qwen-Image-2.1** on **NVIDIA RTX 30 and 40-series GPUs**—outperforming `vLLM`, `SGLang`, and `llama.cpp` across prefill, decode, continuous batching, and long-context coding agents.
 
 [![Release](https://img.shields.io/github/v/release/nchapman/warp34.svg)](https://github.com/nchapman/warp34/releases/latest)
 [![Docker](https://github.com/nchapman/warp34/actions/workflows/docker.yml/badge.svg)](https://github.com/nchapman/warp34/actions/workflows/docker.yml)
@@ -20,7 +20,7 @@ Written in Rust and CUDA with zero Python and zero NCCL. Built specifically for 
 
 **Requirements:** Linux `x86_64` (AVX2/FMA), an NVIDIA RTX 30 or 40-series GPU, and a CUDA 13-capable driver (R580+).
 
-> The examples below use `Qwen3.8-27B-W4A16-HGPTQ` (24 GB GPU). On **8–16 GB GPUs**, swap in a smaller checkpoint from [Pick a Model for Your GPU](#pick-a-model-for-your-gpu).
+> The examples below use `Qwen4-35B-A3B-W4A16-HGPTQ` (runs 100% resident on 24 GB GPUs and automatically tiers on 16 GB GPUs). On **8–12 GB GPUs**, swap in a smaller checkpoint from [Pick a Model for Your GPU](#pick-a-model-for-your-gpu).
 
 ### Install binary (Linux)
 
@@ -28,7 +28,7 @@ Downloads a self-contained release bundle (no CUDA toolkit or Docker required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nchapman/warp34/main/install.sh | sh
-warp34 serve nchapman/Qwen3.8-27B-W4A16-HGPTQ
+warp34 serve nchapman/Qwen4-35B-A3B-W4A16-HGPTQ
 ```
 
 Upgrade anytime with `warp34 update` (or `warp34 update --check`).
@@ -41,7 +41,7 @@ Requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-nat
 docker run --rm --gpus all -p 127.0.0.1:8000:8000 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   ghcr.io/nchapman/warp34:latest \
-  serve nchapman/Qwen3.8-27B-W4A16-HGPTQ
+  serve nchapman/Qwen4-35B-A3B-W4A16-HGPTQ
 ```
 
 ### Build from source
@@ -51,7 +51,7 @@ Requires CUDA 13.4 (`/usr/local/cuda` or `/opt/cuda`) and [mise](https://mise.jd
 ```sh
 git clone https://github.com/nchapman/warp34.git && cd warp34
 mise install && mise run build
-./target/release/warp34 serve nchapman/Qwen3.8-27B-W4A16-HGPTQ
+./target/release/warp34 serve nchapman/Qwen4-35B-A3B-W4A16-HGPTQ
 ```
 
 *(Tip: set `WARP34_ARCH=sm_89` or `sm_86` before `mise run build` to compile only your GPU arch.)*
@@ -64,7 +64,7 @@ mise install && mise run build
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "nchapman/Qwen3.8-27B-W4A16-HGPTQ",
+    "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
     "messages": [{"role": "user", "content": "Say hello in one sentence."}],
     "max_tokens": 64
   }'
@@ -93,8 +93,8 @@ All checkpoints below come from [`nchapman/models`](https://huggingface.co/nchap
 |---|---|---:|---|
 | **8 GB** | `Qwen3.5-9B-W2.6A16-HGPTQ-RCO` | `6.0 GiB` | Vision + `MTP-3` + `128K` on 8 GB; ultra-compact alt: `Ternary-Bonsai-2-9B-warp34` (`1.75 bpw`) |
 | **12 GB** | `Qwen3.5-9B-W4A16-HGPTQ` | `8.6 GiB` | Full 4-bit quality; 27B alts: `Ternary-Bonsai-2.5-27B-warp34` (`1.75 bpw`) or `Qwen3.8-27B-W2.2A16-HGPTQ-RCO` |
-| **16 GB** | `Qwen3.8-27B-W2.6A16-HGPTQ-RCO` | `14.6 GiB` | Flagship 27B; fast MoE alt: `Qwen3.6-35B-A3B-W2.6A16-HGPTQ-RCO` |
-| **1× 24 GB** | `Qwen3.8-27B-W4A16-HGPTQ` | `~19 GiB` | Flagship 27B (`128K–256K`); also fits `35B-A3B` W4 or `180B Flash-Next` W2.6 |
+| **16 GB** | `Qwen3.8-27B-W2.6A16-HGPTQ-RCO` | `14.6 GiB` | Flagship 27B; MoE alts: `Qwen4-35B-A3B-W4A16-HGPTQ` (auto-tiered) or `Qwen3.6-35B-A3B-W2.6A16-HGPTQ-RCO` |
+| **1× 24 GB** | `Qwen4-35B-A3B-W4A16-HGPTQ` | `~20.5 GiB` | Flagship Qwen4 MoE (resident + `MTP-3` + Vision); dense alt: `Qwen3.8-27B-W4A16-HGPTQ` (`~19 GiB`) |
 | **2× 24 GB** (`--tp 2`) | `Qwen3.8-Flash-Next-W2.6A16-HGPTQ-RCO` | `20.8 GiB/GPU` | Flagship 180B MoE + `128K–256K` + `MTP-3` / `DFlash2` |
 
 **PrismML Ternary Bonsai (`1.75 bpw` native 5-Trit):** `Ternary-Bonsai-2-2B-warp34`, `Ternary-Bonsai-2-4B-warp34`, `Ternary-Bonsai-2-9B-warp34`, and `Ternary-Bonsai-2.5-27B-warp34` run directly with `warp34 serve nchapman/<model>` (automatic `MTP-3` on `4B`/`9B`/`27B`).
