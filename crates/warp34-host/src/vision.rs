@@ -838,8 +838,59 @@ pub fn parse_image_url_to_rgb(url: &str) -> std::result::Result<(Vec<u8>, usize,
     parse_image_url_with_policy(url, false)
 }
 
-/// Bound aggregate image work before decoding or fetching any parts of a request.
-pub const MAX_IMAGES_PER_REQUEST: usize = 4;
+/// Fixed pre-decode work guard: bounds decode/resize iterations and outbound remote-image
+/// fetches per request before any image work runs. This is NOT a memory proxy — aggregate
+/// host memory is bounded by `MAX_VISION_PATCH_BYTES` and total vision tokens by the serving
+/// context limit. 256 is far above any realistic session (meaningful resolutions exhaust the
+/// context or byte budget first) while keeping a small body from forcing thousands of decodes.
+pub const MAX_IMAGES_PER_REQUEST: usize = 256;
+
+/// Per-request host patch-row budget (2 GiB). Retained vision state scales with vision
+/// tokens, not image count: host patches cost `merge² × patch_input_dim × 4 B` per merged
+/// token (~24 KiB), and per-image cost varies ~100× with resolution, so a count cap is the
+/// wrong unit. The serving context limit already bounds total vision tokens (and thus KV
+/// and device embeddings); this bounds the host-side constant, which is the heaviest.
+pub const MAX_VISION_PATCH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Host patch-row bytes retained for one preprocessed image.
+pub fn vision_patch_bytes(image: &PreprocessedImage) -> usize {
+    image.patches_f32.len() * std::mem::size_of::<f32>()
+}
+
+/// Exact host patch bytes `preprocess_rgb_image*` will allocate for `(height, width)` under
+/// the given resize bounds, from `smart_resize` arithmetic alone — no decode or allocation.
+/// Lets ingress reject an over-budget request *before* materializing its patches.
+pub fn expected_patch_bytes(
+    height: usize,
+    width: usize,
+    patch_size: usize,
+    temporal_patch_size: usize,
+    spatial_merge_size: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> usize {
+    let (out_h, out_w) = smart_resize(
+        height,
+        width,
+        patch_size * spatial_merge_size,
+        min_pixels,
+        max_pixels,
+    );
+    let patch_dim = 3 * temporal_patch_size * patch_size * patch_size;
+    (out_h / patch_size) * (out_w / patch_size) * patch_dim * std::mem::size_of::<f32>()
+}
+
+/// Reject a request whose aggregate host patch rows exceed the per-request budget.
+pub fn check_vision_patch_budget(total_bytes: usize) -> std::result::Result<(), String> {
+    if total_bytes > MAX_VISION_PATCH_BYTES {
+        return Err(format!(
+            "vision payload too large: {} MiB of image patch data exceeds the {} MiB per-request budget; reduce image count or resolution",
+            total_bytes / (1024 * 1024),
+            MAX_VISION_PATCH_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
 
 /// Fetch public HTTP(S) images only when explicitly enabled by the server operator.
 pub fn parse_image_url_with_policy(
@@ -2232,6 +2283,47 @@ impl Qwen3VisionEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_patch_budget_bounds_aggregate_host_memory() {
+        // The per-request bound is aggregate patch bytes (host RAM), not image count:
+        // per-image cost varies ~100x with resolution.
+        let img = PreprocessedImage {
+            patches_f32: vec![0f32; 1536].into(),
+            grid_thw: [1, 2, 2],
+            content_hash: 0,
+        };
+        assert_eq!(vision_patch_bytes(&img), 1536 * 4);
+        assert!(check_vision_patch_budget(MAX_VISION_PATCH_BYTES).is_ok());
+        let err = check_vision_patch_budget(MAX_VISION_PATCH_BYTES + 1).unwrap_err();
+        assert!(err.contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn expected_patch_bytes_matches_preprocess_allocation() {
+        // The pre-allocation ingress check must predict the exact patch cost, including
+        // min_pixels upscaling of tiny images and max_pixels clamping of large ones.
+        let cfg = VisionPreprocessorConfig::default();
+        for (h, w) in [
+            (1usize, 1usize),
+            (64, 64),
+            (128, 256),
+            (1080, 1920),
+            (4096, 4096),
+        ] {
+            let prep = preprocess_rgb_image_with_config(&vec![7u8; h * w * 3], h, w, &cfg);
+            let expected = expected_patch_bytes(
+                h,
+                w,
+                cfg.patch_size,
+                cfg.temporal_patch_size,
+                cfg.spatial_merge_size,
+                cfg.min_pixels,
+                cfg.max_pixels,
+            );
+            assert_eq!(expected, vision_patch_bytes(&prep), "({h}, {w})");
+        }
+    }
 
     #[test]
     fn test_smart_resize_rounding_and_clamps() {

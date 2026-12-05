@@ -64,6 +64,7 @@ pub fn parse_decision_images(
     let (min_pixels, max_pixels) = profile.image_pixel_bounds();
     let deadline = std::time::Instant::now() + crate::remote_images::REMOTE_IMAGE_TIMEOUT;
     let mut out = Vec::with_capacity(arr.len());
+    let mut patch_bytes = 0usize;
     for (idx, item) in arr.iter().enumerate() {
         let url: String = if let Some(s) = item.as_str() {
             s.to_owned()
@@ -96,7 +97,19 @@ pub fn parse_decision_images(
                 .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
         crate::vision::validate_image_aspect_ratio(h, w)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
-        out.push(crate::vision::preprocess_rgb_image(
+        // Reject over-budget payloads before allocating their patches.
+        let expected = crate::vision::expected_patch_bytes(
+            h,
+            w,
+            vcfg.patch_size,
+            vcfg.temporal_patch_size,
+            vcfg.spatial_merge_size,
+            min_pixels,
+            max_pixels,
+        );
+        crate::vision::check_vision_patch_budget(patch_bytes + expected)
+            .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
+        let prep = crate::vision::preprocess_rgb_image(
             &rgb,
             h,
             w,
@@ -105,7 +118,9 @@ pub fn parse_decision_images(
             vcfg.spatial_merge_size,
             min_pixels,
             max_pixels,
-        ));
+        );
+        patch_bytes += crate::vision::vision_patch_bytes(&prep);
+        out.push(prep);
     }
     Ok(out)
 }
@@ -596,4 +611,19 @@ pub(super) fn tokenize_candidate_prompts_with_media(
         .map(|f| codes[..f.keys.len()].to_vec())
         .collect();
     Ok((prompts, candidates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_image_decision_payload_passes_media_validation() {
+        // Regression: accumulated screenshot history (5+ images) must not be count-capped.
+        let body = serde_json::json!({
+            "images": ["rgb://a", "rgb://b", "rgb://c", "rgb://d", "rgb://e"]
+        });
+        let obj = body.as_object().unwrap();
+        assert!(validate_decision_media_fields(obj).unwrap().is_some());
+    }
 }

@@ -720,6 +720,7 @@ pub fn parse_openai_messages_with_vision_config(
     let deadline = std::time::Instant::now() + crate::remote_images::REMOTE_IMAGE_TIMEOUT;
     let mut out = Vec::with_capacity(arr.len());
     let mut images = Vec::new();
+    let mut patch_bytes = 0usize;
     for item in arr {
         let raw_role = item
             .get("role")
@@ -769,6 +770,17 @@ pub fn parse_openai_messages_with_vision_config(
                             .map_err(|e| format!("invalid image_url: {e}"))?;
                             crate::vision::validate_image_aspect_ratio(h, w)
                                 .map_err(|e| format!("invalid image_url: {e}"))?;
+                            // Reject over-budget payloads before allocating their patches.
+                            let expected = crate::vision::expected_patch_bytes(
+                                h,
+                                w,
+                                vision_preprocessor.patch_size,
+                                vision_preprocessor.temporal_patch_size,
+                                vision_preprocessor.spatial_merge_size,
+                                vision_preprocessor.min_pixels,
+                                vision_preprocessor.max_pixels,
+                            );
+                            crate::vision::check_vision_patch_budget(patch_bytes + expected)?;
                             let prep = crate::vision::preprocess_rgb_image_with_config(
                                 &rgb,
                                 h,
@@ -782,6 +794,7 @@ pub fn parse_openai_messages_with_vision_config(
                                 text.push_str("<|image_pad|>");
                             }
                             text.push_str("<|vision_end|>");
+                            patch_bytes += crate::vision::vision_patch_bytes(&prep);
                             images.push(prep);
                         }
                         other => {
@@ -1258,5 +1271,39 @@ mod tests {
         // Small max_tokens always leaves at least 1 token for visible output
         assert_eq!(compute_effort_reasoning_budget(Some("max"), 2), Some(1));
         assert_eq!(compute_effort_reasoning_budget(Some("medium"), 1), None);
+    }
+
+    #[test]
+    fn screenshot_history_over_four_images_is_accepted() {
+        // Regression: a coding agent accumulates screenshots across turns; five images
+        // in one request's history must parse (count is not a resource bound).
+        let mut content: Vec<serde_json::Value> = (0..5)
+            .map(|i| {
+                serde_json::json!({"type": "image_url", "image_url": {"url": format!("rgb://shot{i}")}})
+            })
+            .collect();
+        content.push(serde_json::json!({"type": "text", "text": "review these screenshots"}));
+        let (_, images) = parse_openai_messages_multimodal(&serde_json::json!([
+            {"role": "user", "content": content}
+        ]))
+        .unwrap();
+        assert_eq!(images.len(), 5);
+    }
+
+    #[test]
+    fn tiny_image_flood_is_rejected_before_decode_work() {
+        // Regression: min_pixels upscaling makes even 1x1 images cost ~1.5 MiB of patches;
+        // a small body with hundreds of tiny images must hit the cheap pre-decode work
+        // guard, not run hundreds of decodes before the byte budget rejects it.
+        let content: Vec<serde_json::Value> = (0..300)
+            .map(|i| {
+                serde_json::json!({"type": "image_url", "image_url": {"url": format!("rgb://flood{i}")}})
+            })
+            .collect();
+        let err = parse_openai_messages_multimodal(&serde_json::json!([
+            {"role": "user", "content": content}
+        ]))
+        .unwrap_err();
+        assert!(err.contains("at most 256 images"), "{err}");
     }
 }
