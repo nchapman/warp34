@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "warp34-host"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "async-stream",
  "axum",
@@ -3498,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "warp34-kernels"
-version = "0.6.2"
+version = "0.6.3"
 
 [[package]]
 name = "wasi"
