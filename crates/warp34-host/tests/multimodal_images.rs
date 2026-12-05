@@ -34,15 +34,23 @@ fn multimodal_requests_use_operator_policy_not_client_opt_in() {
 }
 
 #[test]
-fn image_count_is_checked_before_any_network_or_decoding() {
+fn image_work_guard_is_checked_before_any_network_or_decoding() {
+    // 257 unreachable URLs: the fixed work guard (256) must reject before any fetch,
+    // so the error is the guard message, not a network failure.
     let parts = vec![
         serde_json::json!({"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/image"}});
-        5
+        warp34_host::vision::MAX_IMAGES_PER_REQUEST + 1
     ];
     let messages = serde_json::json!([{"role":"user", "content":parts}]);
     let error =
         warp34_host::server::parse_openai_messages_with_image_policy(&messages, true).unwrap_err();
-    assert!(error.contains("at most 4 images"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "at most {} images",
+            warp34_host::vision::MAX_IMAGES_PER_REQUEST
+        )),
+        "{error}"
+    );
 }
 
 #[test]
