@@ -2,8 +2,6 @@
 
 Current verification status, architectural capabilities, and benchmark records for `warp34` across NVIDIA RTX 30-series (`sm_86`) and RTX 40-series (`sm_89`) GPUs.
 
-> **Known issues (v0.6.3, pre-existing — under investigation):** two bench-gate-full metrics drift below their floors independent of the v0.6.3 vision work (identical failures in the 2026-12-03 qualify run): `sensenova_9b_tp1_plain.prefill_tok_per_s` (~2930–3010 vs 3353 floor, baseline 3810) and `flash_next_tp2_mtp_synth.mean_accepted_drafts` (2.15 vs 2.20 floor, baseline 2.50). All other qualify stages pass (full tests, sanitizers, oracle-dump/greedy, remaining benches).
-
 ---
 
 ## 1. Engine Status & Capabilities Summary
