@@ -245,6 +245,21 @@ export function appendSnapshot(
   ].slice(-MAX_SAMPLES);
 }
 
+/** Fold a server history buffer (oldest→newest) into a clean chart window, skipping any entry
+ *  this client cannot parse. The server ring buffer is the source of truth on load / tab return,
+ *  so a backgrounded or refreshed tab backfills the blind spot instead of showing a gap. */
+export function hydrateHistory(values: unknown[]): Snapshot[] {
+  let history: Snapshot[] = [];
+  for (const value of values) {
+    try {
+      history = appendSnapshot(history, parseSnapshot(value));
+    } catch {
+      // Skip an incompatible entry rather than displaying invented zeroes.
+    }
+  }
+  return history;
+}
+
 export function histogramDelta(
   before: Histogram,
   after: Histogram,

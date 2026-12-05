@@ -75,7 +75,7 @@ fn serve_exposure_help_and_notices() {
         "all API operations",
         "including aliases",
         "not only /v1",
-        "/metrics and /api/metrics",
+        "/metrics, /api/metrics, and /api/metrics/history",
         "minimal health",
         "enabled webui remain unauthenticated",
         "UI only; metrics and API remain available",
@@ -101,7 +101,7 @@ fn serve_exposure_help_and_notices() {
                     "API auth disabled"
                 }));
                 assert!(notice.contains(
-                    "metrics (/metrics and /api/metrics) and minimal health are unauthenticated"
+                    "metrics (/metrics, /api/metrics, and /api/metrics/history) and minimal health are unauthenticated"
                 ));
                 assert!(notice.contains(if webui {
                     "webui enabled and unauthenticated"

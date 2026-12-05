@@ -167,7 +167,7 @@ Serving Options (warp34 serve):
                                       auto-expands KV pool when --ctx-size/--kv-pages is omitted)
   --served-model-name, --alias <name> Public model ID advertised on /v1/models (default: model ID)
   --api-key <val> | --api-key-env <v> Optional bearer token auth for all API operations, including aliases (not only /v1)
-                                      Metrics (/metrics and /api/metrics), minimal health, and enabled webui remain unauthenticated
+                                      Metrics (/metrics, /api/metrics, and /api/metrics/history), minimal health, and enabled webui remain unauthenticated
   --no-webui                         Disable the web UI only; metrics and API remain available
   --reasoning-effort <level>          Default reasoning_effort (off|none|minimal|low|medium|high|xhigh|max)
   --reasoning-budget <auto|off|n>     Default thinking token budget (default: auto; off/-1 = unlimited, disables effort cap)

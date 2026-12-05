@@ -53,6 +53,7 @@ pub struct OpenAiServerState {
     dp_prefix_pool: Option<Arc<crate::dp_prefix_pool::SharedDpPrefixPool>>,
     pub cascade_router: Option<Arc<crate::cascade_router::CascadeRouter>>,
     pub metrics: Arc<crate::telemetry::Telemetry>,
+    pub metrics_history: Arc<MetricsHistory>,
     next_request_id: AtomicU64,
     pub allow_remote_images: bool,
     pub response_store: crate::responses_api::ResponseStore,
@@ -288,6 +289,7 @@ impl OpenAiServerState {
             constraint_factory,
             decoded_vocab,
             metrics,
+            metrics_history: Arc::new(MetricsHistory::new()),
             next_request_id: AtomicU64::new(0),
             preprocessing: Arc::new(Semaphore::new(32 * dp_size)),
             admission: Arc::new(Semaphore::new(32 * dp_size)),
@@ -639,7 +641,8 @@ pub fn router(state: Arc<OpenAiServerState>) -> Router {
         ))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
-        .route("/api/metrics", get(metrics_json));
+        .route("/api/metrics", get(metrics_json))
+        .route("/api/metrics/history", get(metrics_history_json));
     // UI visibility is independent of API authentication and telemetry exposure.
     let app = if state.webui {
         app.merge(crate::dashboard::router())
@@ -782,7 +785,47 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
         body,
     )
 }
-async fn metrics_json(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
+/// Server-side ring buffer of recent `/api/metrics` snapshots, sampled every 2s for a 5-minute
+/// window (151 slots, matching the dashboard's `MAX_SAMPLES`). Lets the dashboard backfill the
+/// full chart window on load, on return from a background tab, or after a refresh — the server,
+/// not the tab, is the source of truth for history (issue #30).
+pub struct MetricsHistory {
+    inner: std::sync::Mutex<MetricsHistoryInner>,
+}
+struct MetricsHistoryInner {
+    samples: std::collections::VecDeque<Value>,
+    /// Pre-serialized JSON array, refreshed on each sample so the unauthenticated endpoint serves
+    /// a cached string instead of re-cloning and re-serializing every snapshot tree per request.
+    serialized: String,
+}
+impl MetricsHistory {
+    /// 5 minutes at a 2s cadence, 1:1 with the dashboard chart window.
+    const CAPACITY: usize = 151;
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(MetricsHistoryInner {
+                samples: std::collections::VecDeque::new(),
+                serialized: "[]".to_string(),
+            }),
+        }
+    }
+    fn push(&self, sample: Value) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.samples.len() >= Self::CAPACITY {
+            inner.samples.pop_front();
+        }
+        inner.samples.push_back(sample);
+        inner.serialized =
+            serde_json::to_string(&inner.samples).unwrap_or_else(|_| "[]".to_string());
+    }
+    fn serialized(&self) -> String {
+        self.inner.lock().unwrap().serialized.clone()
+    }
+}
+
+/// The full `/api/metrics` payload: the telemetry snapshot plus cascade-router metrics when a
+/// router is attached. Shared by the live endpoint and the history sampler so they never drift.
+fn metrics_snapshot_json(s: &OpenAiServerState) -> Value {
     let mut val = serde_json::to_value(s.snapshot_metrics()).unwrap_or_else(|_| json!({}));
     if let Some(router) = &s.cascade_router
         && let Some(obj) = val.as_object_mut()
@@ -792,7 +835,24 @@ async fn metrics_json(State(s): State<Arc<OpenAiServerState>>) -> impl IntoRespo
             serde_json::to_value(router.metrics().snapshot()).unwrap_or(Value::Null),
         );
     }
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(val))
+    val
+}
+
+async fn metrics_json(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(metrics_snapshot_json(&s)),
+    )
+}
+
+async fn metrics_history_json(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+        ],
+        s.metrics_history.serialized(),
+    )
 }
 fn is_inference_endpoint(method: &axum::http::Method, path: &str) -> bool {
     *method == axum::http::Method::POST
@@ -3421,6 +3481,20 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let drain_state = state.clone();
+    // Sample telemetry into the server-side history ring every 2s so the dashboard can backfill
+    // the chart window after a background tab, refresh, or late open (issue #30). Runs for the
+    // server lifetime and is aborted once serving drains.
+    let sampler_state = state.clone();
+    let sampler = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            sampler_state
+                .metrics_history
+                .push(metrics_snapshot_json(&sampler_state));
+        }
+    });
     let result =
         serve_with_graceful_shutdown(listener, router(state.clone()), shutdown, move || {
             for w in drain_state.all_workers() {
@@ -3430,6 +3504,7 @@ pub async fn serve(
             drain_state.preprocessing.close();
         })
         .await;
+    sampler.abort();
     state.shutdown_all().await.map_err(std::io::Error::other)?;
     result
 }
@@ -3451,7 +3526,7 @@ pub(crate) fn serve_exposure_notice(
         "WARNING: non-loopback listener exposes public endpoints; "
     };
     format!(
-        "[warp34 serve] {warning}ready on http://{addr}; API auth {auth} (all API operations including aliases); metrics (/metrics and /api/metrics) and minimal health are unauthenticated; {ui}"
+        "[warp34 serve] {warning}ready on http://{addr}; API auth {auth} (all API operations including aliases); metrics (/metrics, /api/metrics, and /api/metrics/history) and minimal health are unauthenticated; {ui}"
     )
 }
 
@@ -3480,6 +3555,21 @@ mod tests {
     use super::{Qwen3Parser, StopBuffer, admission_error, json, to_anthropic_err, worker_api_err};
     use crate::engine_worker::WorkerError;
     use axum::http::StatusCode;
+
+    #[test]
+    fn metrics_history_ring_buffers_capacity_and_order() {
+        let history = super::MetricsHistory::new();
+        assert_eq!(history.serialized(), "[]");
+        for i in 0..200 {
+            history.push(json!({ "i": i }));
+        }
+        // Assert against the exact payload the endpoint serves.
+        let snaps: Vec<serde_json::Value> = serde_json::from_str(&history.serialized()).unwrap();
+        assert_eq!(snaps.len(), super::MetricsHistory::CAPACITY);
+        // Oldest samples are evicted; the newest are retained in order.
+        assert_eq!(snaps[0]["i"], 200 - super::MetricsHistory::CAPACITY);
+        assert_eq!(snaps.last().unwrap()["i"], 199);
+    }
 
     #[test]
     fn stop_holdback_handles_every_utf8_split_and_overlaps() {

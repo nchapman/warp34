@@ -3,6 +3,7 @@ import {
   appendSnapshot,
   counterRate,
   histogramDelta,
+  hydrateHistory,
   parseSnapshot,
   percentile,
   quantile,
@@ -47,6 +48,18 @@ describe("shared metric derivations", () => {
     expect(
       appendSnapshot(history, snapshot({ uptime_seconds: 2000 })),
     ).toHaveLength(1);
+  });
+  it("hydrates a server history buffer, skipping incompatible entries", () => {
+    const buffer = [
+      snapshot({ uptime_seconds: 96 }),
+      { schema_version: 99 }, // incompatible -> skipped, not zeroed
+      snapshot({ uptime_seconds: 98 }),
+      snapshot({ uptime_seconds: 100 }),
+    ];
+    expect(hydrateHistory(buffer).map((s) => s.uptime_seconds)).toEqual([
+      96, 98, 100,
+    ]);
+    expect(hydrateHistory([])).toEqual([]);
   });
   it("derives histogram intervals from cumulative buckets", () => {
     const delta = histogramDelta(histogram(4), histogram(10));
