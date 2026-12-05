@@ -1287,6 +1287,7 @@ fn prepare(
             request.get("messages").ok_or("missing messages")?,
             s.allow_remote_images,
             &s.worker.vision_preprocessor,
+            Some(s.worker.max_model_len()),
         )?;
         let mut template_kwargs = match request.get("chat_template_kwargs").filter(|v| !v.is_null())
         {

@@ -288,6 +288,11 @@ impl ScheduledVision {
                     self.rank_device_embeds[image] = Some(shared);
                 }
             }
+            // Patches are read only at encode time (fresh or cache-hit). Release the host
+            // bytes and pool share now instead of pinning them through decode; the last DP
+            // fan-out clone to clear returns the reservation to the pool.
+            self.images[image].patches_f32 = Arc::from(Vec::<f32>::new());
+            self.images[image].ingress_reservation = None;
             if row >= self.visual_counts[image] {
                 return Err(loader_err("missing visual token embedding"));
             }
@@ -405,6 +410,9 @@ impl ScheduledVision {
         }
         if slice.is_final_prefill_chunk {
             self.rank_device_embeds.clear();
+            // Images fully inside a radix-hit prefix were never encoded; drop their patches
+            // and reservations here at the latest.
+            self.images.clear();
         }
         let token = result?;
         sync_result?;
@@ -443,6 +451,7 @@ mod tests {
             grid_thw,
             patches_f32: vec![0.25; len].into(),
             content_hash: 0x1234_5678_9abc_def0,
+            ingress_reservation: None,
         }
     }
 

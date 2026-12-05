@@ -380,6 +380,7 @@ pub(crate) async fn execute_systemone_json(
                 vision_config: prep_state.worker.vision_config.clone(),
                 has_vision_weights: prep_state.worker.has_vision_weights,
                 allow_remote_images: prep_state.allow_remote_images,
+                max_vision_tokens: Some(prep_state.worker.kv_token_capacity),
             };
             let images = crate::decision::parse_decision_images(&body, decision_profile, &vctx)
                 .map_err(decision_err)?;

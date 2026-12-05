@@ -57,6 +57,7 @@ fn invalid_vision_request_does_not_abort_text_peer() {
                 patches_f32: vec![0.0; 6144].into(),
                 grid_thw: [1, 2, 2],
                 content_hash: 123,
+                ingress_reservation: None,
             };
             let mut invalid = state
                 .worker

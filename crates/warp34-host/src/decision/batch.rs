@@ -12,6 +12,8 @@ pub struct DecisionVisionContext {
     pub vision_config: Option<crate::vision::VisionConfig>,
     pub has_vision_weights: bool,
     pub allow_remote_images: bool,
+    /// Serving context ceiling for the pre-allocation vision-token check (`None` skips it).
+    pub max_vision_tokens: Option<usize>,
 }
 
 /// Decodes and preprocesses optional `images` on a `/v1/systemone` or `/v1/decisions` request.
@@ -63,8 +65,12 @@ pub fn parse_decision_images(
     };
     let (min_pixels, max_pixels) = profile.image_pixel_bounds();
     let deadline = std::time::Instant::now() + crate::remote_images::REMOTE_IMAGE_TIMEOUT;
-    let mut out = Vec::with_capacity(arr.len());
-    let mut patch_bytes = 0usize;
+    // Phase 1: resolve URLs, fetch compressed payloads, sniff header dimensions. Check the
+    // whole request against the serving context and reserve host patch bytes before decoding.
+    let mut fetched = Vec::with_capacity(arr.len());
+    let mut expected_tokens = 0usize;
+    let mut expected_bytes = Vec::with_capacity(arr.len());
+    let mut fetched_bytes = 0usize;
     for (idx, item) in arr.iter().enumerate() {
         let url: String = if let Some(s) = item.as_str() {
             s.to_owned()
@@ -92,13 +98,43 @@ pub fn parse_decision_images(
                 "images[{idx}] must be an image URL string or object"
             )));
         };
-        let (rgb, h, w) =
-            crate::vision::parse_image_url_with_deadline(&url, ctx.allow_remote_images, deadline)
-                .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
+        let payload = crate::vision::fetch_image_payload_with_deadline(
+            &url,
+            ctx.allow_remote_images,
+            deadline,
+        )
+        .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
+        fetched_bytes += match &payload {
+            crate::vision::ImagePayload::Encoded { bytes, .. } => bytes.len(),
+            crate::vision::ImagePayload::FixtureRgb { rgb, .. } => rgb.len(),
+        };
+        if fetched_bytes > crate::vision::MAX_FETCHED_IMAGE_BYTES {
+            return Err(DecisionError::bad_request(format!(
+                "images[{idx}]: image payloads exceed the {} MiB per-request fetch budget",
+                crate::vision::MAX_FETCHED_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
+        let (h, w) = crate::vision::image_payload_dimensions(&payload)
+            .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
         crate::vision::validate_image_aspect_ratio(h, w)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
-        // Reject over-budget payloads before allocating their patches.
-        let expected = crate::vision::expected_patch_bytes(
+        expected_tokens += crate::vision::expected_vision_tokens(
+            h,
+            w,
+            vcfg.patch_size,
+            vcfg.spatial_merge_size,
+            min_pixels,
+            max_pixels,
+        );
+        // Reject over-context requests incrementally, before fetching more images.
+        if let Some(limit) = ctx.max_vision_tokens
+            && expected_tokens > limit
+        {
+            return Err(DecisionError::bad_request(format!(
+                "images[{idx}]: images expand to {expected_tokens} vision tokens, exceeding the {limit}-token serving context; reduce image count, resolution, or history length"
+            )));
+        }
+        let exp_bytes = crate::vision::expected_patch_bytes(
             h,
             w,
             vcfg.patch_size,
@@ -107,9 +143,20 @@ pub fn parse_decision_images(
             min_pixels,
             max_pixels,
         );
-        crate::vision::check_vision_patch_budget(patch_bytes + expected)
+        expected_bytes.push(exp_bytes);
+        fetched.push((payload, exp_bytes));
+    }
+    let mut guards = crate::vision::ingress::patch_pool()
+        .reserve_many(&expected_bytes, crate::vision::ingress::RESERVE_TIMEOUT)
+        .map_err(DecisionError::bad_request)?;
+    // Phase 2: decode + preprocess under the reservation.
+    let mut out = Vec::with_capacity(fetched.len());
+    for (idx, ((payload, recorded_bytes), guard)) in
+        fetched.into_iter().zip(guards.drain(..)).enumerate()
+    {
+        let (rgb, h, w) = crate::vision::decode_image_payload(payload)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
-        let prep = crate::vision::preprocess_rgb_image(
+        let mut prep = crate::vision::preprocess_rgb_image(
             &rgb,
             h,
             w,
@@ -119,7 +166,9 @@ pub fn parse_decision_images(
             min_pixels,
             max_pixels,
         );
-        patch_bytes += crate::vision::vision_patch_bytes(&prep);
+        // Guard against header-sniff vs decode geometry drift (reservation sized in phase 1).
+        debug_assert_eq!(crate::vision::vision_patch_bytes(&prep), recorded_bytes);
+        prep.ingress_reservation = Some(guard);
         out.push(prep);
     }
     Ok(out)
@@ -625,5 +674,31 @@ mod tests {
         });
         let obj = body.as_object().unwrap();
         assert!(validate_decision_media_fields(obj).unwrap().is_some());
+    }
+
+    #[test]
+    fn decision_vision_tokens_over_context_rejected_before_allocation() {
+        // Five 64x64 fixtures at decision pixel bounds (1024..1M) expand to 5 * 4 = 20
+        // vision tokens; a 12-token ceiling must reject from header arithmetic.
+        let profile = crate::decision::DecisionModelProfile::CausalLm { temperature: 1.0 };
+        let vcfg: crate::vision::VisionConfig =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut ctx = DecisionVisionContext {
+            vision_config: Some(vcfg),
+            has_vision_weights: true,
+            allow_remote_images: false,
+            max_vision_tokens: Some(12),
+        };
+        let body = serde_json::json!({
+            "images": ["rgb://a", "rgb://b", "rgb://c", "rgb://d", "rgb://e"]
+        });
+        let err = parse_decision_images(&body, &profile, &ctx).unwrap_err();
+        assert!(err.is_bad_request);
+        assert!(err.message.contains("vision tokens"), "{}", err.message);
+        ctx.max_vision_tokens = Some(20);
+        assert_eq!(
+            parse_decision_images(&body, &profile, &ctx).unwrap().len(),
+            5
+        );
     }
 }

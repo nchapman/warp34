@@ -5,6 +5,9 @@
 use serde::Deserialize;
 use std::sync::Arc;
 
+#[path = "vision/ingress.rs"]
+pub mod ingress;
+
 #[cfg(feature = "cuda")]
 use crate::cuda::{
     CublasHandle, CudaDevice, CudaError, CudaStream, DeviceArena, DeviceBuffer, MappedHostBuffer,
@@ -101,9 +104,11 @@ impl VisionPreprocessorConfig {
     pub fn from_model_dir(model_dir: &std::path::Path, vision_cfg: Option<&VisionConfig>) -> Self {
         let mut cfg = Self::default();
         if let Some(vc) = vision_cfg {
-            cfg.patch_size = vc.patch_size;
-            cfg.temporal_patch_size = vc.temporal_patch_size;
-            cfg.spatial_merge_size = vc.spatial_merge_size;
+            // Sanity-clamp model-supplied geometry: a zero patch/temporal/merge size would
+            // divide by zero in resize/patch math; huge pixel bounds would overflow it.
+            cfg.patch_size = vc.patch_size.max(1);
+            cfg.temporal_patch_size = vc.temporal_patch_size.max(1);
+            cfg.spatial_merge_size = vc.spatial_merge_size.max(1);
         }
         let read_json = |filename: &str| -> Option<serde_json::Value> {
             let path = model_dir.join(filename);
@@ -178,6 +183,7 @@ impl VisionPreprocessorConfig {
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0)
+            .map(|n| n.min(u32::MAX as usize))
         {
             self.min_pixels = min_p;
         }
@@ -188,6 +194,7 @@ impl VisionPreprocessorConfig {
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0)
+            .map(|n| n.min(u32::MAX as usize))
         {
             self.max_pixels = max_p;
             if self.min_pixels > max_p {
@@ -289,6 +296,10 @@ pub struct PreprocessedImage {
     pub grid_thw: [usize; 3],
     /// Deterministic 64-bit content digest of the image for `MambaRadixCache` multimodal keys.
     pub content_hash: u64,
+    /// Host patch-byte pool reservation share (vision ingress). `None` for CLI/oracle fixtures
+    /// and the image-generation pipeline. Cleared together with `patches_f32` once the image
+    /// is encoded; the last DP fan-out clone to clear returns the bytes to the pool.
+    pub ingress_reservation: Option<ingress::PoolGuard>,
 }
 
 impl PreprocessedImage {
@@ -560,6 +571,7 @@ fn preprocess_rgb_image_inner(
         patches_f32: patches.into(),
         grid_thw: [grid_t, grid_h, grid_w],
         content_hash,
+        ingress_reservation: None,
     }
 }
 
@@ -739,12 +751,10 @@ fn decode_jpeg_rgb(raw: &[u8]) -> std::result::Result<(Vec<u8>, usize, usize), S
     }
 }
 
-fn decode_ppm_p6(raw_bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
-    if !raw_bytes.starts_with(b"P6") {
-        return None;
-    }
-    let mut pos = 2;
-    let skip_ws_and_comments = |data: &[u8], p: &mut usize| loop {
+/// PPM header token: skips ASCII whitespace and `#`-to-EOL comments. Shared by the decoder
+/// and the ingress header sniffer so both agree on valid P6 geometry.
+fn ppm_next_token(data: &[u8], p: &mut usize) -> Option<usize> {
+    loop {
         while *p < data.len() && data[*p].is_ascii_whitespace() {
             *p += 1;
         }
@@ -755,18 +765,22 @@ fn decode_ppm_p6(raw_bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
         } else {
             break;
         }
-    };
-    let next_token = |data: &[u8], p: &mut usize| -> Option<usize> {
-        skip_ws_and_comments(data, p);
-        let start = *p;
-        while *p < data.len() && data[*p].is_ascii_digit() {
-            *p += 1;
-        }
-        std::str::from_utf8(&data[start..*p]).ok()?.parse().ok()
-    };
-    let w = next_token(raw_bytes, &mut pos)?;
-    let h = next_token(raw_bytes, &mut pos)?;
-    let maxv = next_token(raw_bytes, &mut pos)?;
+    }
+    let start = *p;
+    while *p < data.len() && data[*p].is_ascii_digit() {
+        *p += 1;
+    }
+    std::str::from_utf8(&data[start..*p]).ok()?.parse().ok()
+}
+
+fn decode_ppm_p6(raw_bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    if !raw_bytes.starts_with(b"P6") {
+        return None;
+    }
+    let mut pos = 2;
+    let w = ppm_next_token(raw_bytes, &mut pos)?;
+    let h = ppm_next_token(raw_bytes, &mut pos)?;
+    let maxv = ppm_next_token(raw_bytes, &mut pos)?;
     if !(1..=16_384).contains(&w) || !(1..=16_384).contains(&h) || maxv != 255 {
         return None;
     }
@@ -839,18 +853,17 @@ pub fn parse_image_url_to_rgb(url: &str) -> std::result::Result<(Vec<u8>, usize,
 }
 
 /// Fixed pre-decode work guard: bounds decode/resize iterations and outbound remote-image
-/// fetches per request before any image work runs. This is NOT a memory proxy — aggregate
-/// host memory is bounded by `MAX_VISION_PATCH_BYTES` and total vision tokens by the serving
-/// context limit. 256 is far above any realistic session (meaningful resolutions exhaust the
-/// context or byte budget first) while keeping a small body from forcing thousands of decodes.
+/// fetches per request before any image work runs. This is NOT a memory proxy — per-request
+/// vision tokens are bounded by the serving context limit (checked from image headers before
+/// allocation) and aggregate host patch bytes by the process-wide `ingress::patch_pool()`.
+/// 256 is far above any realistic session (meaningful resolutions exhaust the context or pool
+/// first) while keeping a small body from forcing thousands of decodes.
 pub const MAX_IMAGES_PER_REQUEST: usize = 256;
 
-/// Per-request host patch-row budget (2 GiB). Retained vision state scales with vision
-/// tokens, not image count: host patches cost `merge² × patch_input_dim × 4 B` per merged
-/// token (~24 KiB), and per-image cost varies ~100× with resolution, so a count cap is the
-/// wrong unit. The serving context limit already bounds total vision tokens (and thus KV
-/// and device embeddings); this bounds the host-side constant, which is the heaviest.
-pub const MAX_VISION_PATCH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Per-request cap on retained compressed image payloads during phase-1 ingress. Data URIs
+/// are already bounded by the 32 MiB request body; this bounds `--allow-remote-images`
+/// deployments (256 fetches × 16 MiB would otherwise buffer ~4 GiB outside the patch pool).
+pub const MAX_FETCHED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Host patch-row bytes retained for one preprocessed image.
 pub fn vision_patch_bytes(image: &PreprocessedImage) -> usize {
@@ -880,16 +893,26 @@ pub fn expected_patch_bytes(
     (out_h / patch_size) * (out_w / patch_size) * patch_dim * std::mem::size_of::<f32>()
 }
 
-/// Reject a request whose aggregate host patch rows exceed the per-request budget.
-pub fn check_vision_patch_budget(total_bytes: usize) -> std::result::Result<(), String> {
-    if total_bytes > MAX_VISION_PATCH_BYTES {
-        return Err(format!(
-            "vision payload too large: {} MiB of image patch data exceeds the {} MiB per-request budget; reduce image count or resolution",
-            total_bytes / (1024 * 1024),
-            MAX_VISION_PATCH_BYTES / (1024 * 1024)
-        ));
-    }
-    Ok(())
+/// Merged vision tokens `preprocess_rgb_image*` will splice into the prompt for `(h, w)`
+/// under the given resize bounds — pure `smart_resize` arithmetic, no decode or allocation.
+/// Lets ingress check the serving context limit *before* materializing patches.
+pub fn expected_vision_tokens(
+    height: usize,
+    width: usize,
+    patch_size: usize,
+    spatial_merge_size: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> usize {
+    let (out_h, out_w) = smart_resize(
+        height,
+        width,
+        patch_size * spatial_merge_size,
+        min_pixels,
+        max_pixels,
+    );
+    let merged = patch_size * spatial_merge_size;
+    (out_h / merged) * (out_w / merged)
 }
 
 /// Fetch public HTTP(S) images only when explicitly enabled by the server operator.
@@ -909,6 +932,32 @@ pub(crate) fn parse_image_url_with_deadline(
     allow_remote_images: bool,
     deadline: std::time::Instant,
 ) -> std::result::Result<(Vec<u8>, usize, usize), String> {
+    decode_image_payload(fetch_image_payload_with_deadline(
+        url,
+        allow_remote_images,
+        deadline,
+    )?)
+}
+
+/// Fetched-but-undecoded image payload. Ingress sniffs dimensions from the encoded header
+/// (or the fixture's known geometry) to reserve context + pool bytes *before* decoding.
+pub enum ImagePayload {
+    Encoded {
+        bytes: Vec<u8>,
+        mime_hint: Option<String>,
+    },
+    FixtureRgb {
+        rgb: Vec<u8>,
+        height: usize,
+        width: usize,
+    },
+}
+
+pub fn fetch_image_payload_with_deadline(
+    url: &str,
+    allow_remote_images: bool,
+    deadline: std::time::Instant,
+) -> std::result::Result<ImagePayload, String> {
     if url.starts_with("file://") {
         return Err("file:// URLs are not permitted in image_url".to_string());
     }
@@ -916,7 +965,7 @@ pub(crate) fn parse_image_url_with_deadline(
         if !url.starts_with("data:") {
             return Err("base64 image_url must start with data:".to_string());
         }
-        let mime_hint = &url[5..idx];
+        let mime_hint = url[5..idx].to_string();
         let b64 = &url[idx + 8..];
         if b64.len() as u64 > crate::remote_images::MAX_REMOTE_IMAGE_BYTES.div_ceil(3) * 4 {
             return Err("base64 image exceeds 16 MiB limit".into());
@@ -929,7 +978,10 @@ pub(crate) fn parse_image_url_with_deadline(
         if raw_bytes.len() as u64 > crate::remote_images::MAX_REMOTE_IMAGE_BYTES {
             return Err("decoded image exceeds 16 MiB limit".into());
         }
-        decode_image_bytes_to_rgb(&raw_bytes, Some(mime_hint), true)
+        Ok(ImagePayload::Encoded {
+            bytes: raw_bytes,
+            mime_hint: Some(mime_hint),
+        })
     } else if url.starts_with("http://") || url.starts_with("https://") {
         if !allow_remote_images {
             return Err("remote images are disabled; enable --allow-remote-images to fetch public HTTP(S) URLs".into());
@@ -938,7 +990,10 @@ pub(crate) fn parse_image_url_with_deadline(
             url,
             deadline.saturating_duration_since(std::time::Instant::now()),
         )?;
-        decode_image_bytes_to_rgb(&bytes, None, true)
+        Ok(ImagePayload::Encoded {
+            bytes,
+            mime_hint: None,
+        })
     } else if let Some(seed) = url.strip_prefix("rgb://") {
         // The suffix is an opaque fixture seed, never a nested URL to fetch.
         // This lets migrated oracle fixtures preserve their original pixel bytes.
@@ -948,9 +1003,61 @@ pub(crate) fn parse_image_url_with_deadline(
         for (i, px) in rgb.iter_mut().enumerate() {
             *px = ((digest.wrapping_add((i as u64).wrapping_mul(0x9E3779B97F4A7C15))) >> 24) as u8;
         }
-        Ok((rgb, h, w))
+        Ok(ImagePayload::FixtureRgb {
+            rgb,
+            height: h,
+            width: w,
+        })
     } else {
         Err("unsupported image_url scheme (expected data:...;base64, or https://)".to_string())
+    }
+}
+
+/// Dimensions from the encoded header without a full decode: PNG IHDR, JPEG SOF (via the
+/// `image` crate), or binary PPM P6 header. Covers every format ingress accepts.
+pub fn image_payload_dimensions(
+    payload: &ImagePayload,
+) -> std::result::Result<(usize, usize), String> {
+    match payload {
+        ImagePayload::FixtureRgb { height, width, .. } => Ok((*height, *width)),
+        ImagePayload::Encoded { bytes, .. } => sniff_encoded_dimensions(bytes).ok_or_else(|| {
+            "unsupported or corrupt image header (expected PNG, JPEG, or binary PPM P6)".to_string()
+        }),
+    }
+}
+
+fn sniff_encoded_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // IHDR width/height live at fixed offsets 16..24; contract is (height, width).
+        return (bytes.len() >= 24).then(|| (be32(&bytes[20..24]), be32(&bytes[16..20])));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()
+            .map(|(w, h)| (h as usize, w as usize));
+    }
+    if bytes.starts_with(b"P6") {
+        // Same comment-aware tokenizer as the decoder.
+        let mut pos = 2;
+        let w = ppm_next_token(bytes, &mut pos)?;
+        let h = ppm_next_token(bytes, &mut pos)?;
+        return Some((h, w));
+    }
+    None
+}
+
+pub fn decode_image_payload(
+    payload: ImagePayload,
+) -> std::result::Result<(Vec<u8>, usize, usize), String> {
+    match payload {
+        ImagePayload::FixtureRgb { rgb, height, width } => Ok((rgb, height, width)),
+        ImagePayload::Encoded { bytes, mime_hint } => {
+            decode_image_bytes_to_rgb(&bytes, mime_hint.as_deref(), true)
+        }
     }
 }
 
@@ -2285,18 +2392,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vision_patch_budget_bounds_aggregate_host_memory() {
-        // The per-request bound is aggregate patch bytes (host RAM), not image count:
-        // per-image cost varies ~100x with resolution.
-        let img = PreprocessedImage {
-            patches_f32: vec![0f32; 1536].into(),
-            grid_thw: [1, 2, 2],
-            content_hash: 0,
+    fn header_sniff_matches_decode_dimensions() {
+        // Ingress reserves context + pool bytes from the header before decoding; the sniff
+        // must agree with the full decode for every accepted format.
+        let png_bytes = {
+            // Minimal 2x3 PNG via the image crate's encoder.
+            let mut buf = Vec::new();
+            let img = image::RgbImage::from_fn(2, 3, |x, y| {
+                image::Rgb([(x * 40) as u8, (y * 60) as u8, 7])
+            });
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
         };
-        assert_eq!(vision_patch_bytes(&img), 1536 * 4);
-        assert!(check_vision_patch_budget(MAX_VISION_PATCH_BYTES).is_ok());
-        let err = check_vision_patch_budget(MAX_VISION_PATCH_BYTES + 1).unwrap_err();
-        assert!(err.contains("budget"), "{err}");
+        let payload = ImagePayload::Encoded {
+            bytes: png_bytes,
+            mime_hint: None,
+        };
+        let (h, w) = image_payload_dimensions(&payload).unwrap();
+        let (rgb, dh, dw) = decode_image_payload(payload).unwrap();
+        assert_eq!((h, w), (dh, dw));
+        assert_eq!(rgb.len(), h * w * 3);
+
+        // JPEG: sniff via the image crate must agree with the turbojpeg decode path.
+        let jpeg_bytes = {
+            let mut buf = Vec::new();
+            let img = image::RgbImage::from_fn(5, 2, |x, y| {
+                image::Rgb([(x * 30) as u8, (y * 90) as u8, 11])
+            });
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut buf),
+                    image::ImageFormat::Jpeg,
+                )
+                .unwrap();
+            buf
+        };
+        let payload = ImagePayload::Encoded {
+            bytes: jpeg_bytes,
+            mime_hint: None,
+        };
+        let (h, w) = image_payload_dimensions(&payload).unwrap();
+        let (_, dh, dw) = decode_image_payload(payload).unwrap();
+        assert_eq!((h, w), (dh, dw));
+
+        // PPM with `#` comments: the sniffer must accept what the decoder accepts.
+        let mut ppm = b"P6\n# generated\n2 3\n# maxval\n255\n".to_vec();
+        ppm.extend_from_slice(&[1u8; 2 * 3 * 3]);
+        let payload = ImagePayload::Encoded {
+            bytes: ppm,
+            mime_hint: None,
+        };
+        assert_eq!(image_payload_dimensions(&payload).unwrap(), (3, 2));
+
+        let fixture = ImagePayload::FixtureRgb {
+            rgb: vec![0; 64 * 64 * 3],
+            height: 64,
+            width: 64,
+        };
+        assert_eq!(image_payload_dimensions(&fixture).unwrap(), (64, 64));
+    }
+
+    #[test]
+    fn expected_vision_tokens_matches_spliced_count() {
+        let cfg = VisionPreprocessorConfig::default();
+        for (h, w) in [(1usize, 1usize), (64, 64), (1080, 1920), (4096, 4096)] {
+            let prep = preprocess_rgb_image_with_config(&vec![7u8; h * w * 3], h, w, &cfg);
+            let expected = expected_vision_tokens(
+                h,
+                w,
+                cfg.patch_size,
+                cfg.spatial_merge_size,
+                cfg.min_pixels,
+                cfg.max_pixels,
+            );
+            assert_eq!(
+                expected,
+                prep.num_merged_tokens(cfg.spatial_merge_size),
+                "({h}, {w})"
+            );
+        }
     }
 
     #[test]

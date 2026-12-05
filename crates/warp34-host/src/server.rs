@@ -693,6 +693,7 @@ pub fn parse_openai_messages_with_image_policy(
         messages,
         allow_remote_images,
         &crate::vision::VisionPreprocessorConfig::default(),
+        None,
     )
 }
 
@@ -700,6 +701,7 @@ pub fn parse_openai_messages_with_vision_config(
     messages: &serde_json::Value,
     allow_remote_images: bool,
     vision_preprocessor: &crate::vision::VisionPreprocessorConfig,
+    max_vision_tokens: Option<usize>,
 ) -> Result<(Vec<ChatMessage>, Vec<crate::vision::PreprocessedImage>), String> {
     let arr = messages.as_array().ok_or("'messages' must be an array")?;
     if arr.is_empty() {
@@ -718,9 +720,96 @@ pub fn parse_openai_messages_with_vision_config(
         ));
     }
     let deadline = std::time::Instant::now() + crate::remote_images::REMOTE_IMAGE_TIMEOUT;
+    // Phase 1: fetch compressed payloads and sniff header dimensions (no decode allocation).
+    // The whole request's vision-token cost is checked against the serving context and its
+    // patch bytes reserved from the host pool *before* any image is decoded or preprocessed.
+    let mut fetched = Vec::with_capacity(image_count);
+    let mut expected_tokens = 0usize;
+    let mut expected_bytes = Vec::with_capacity(image_count);
+    let mut fetched_bytes = 0usize;
+    for item in arr {
+        let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        for part in parts {
+            if part.get("type").and_then(|v| v.as_str()) != Some("image_url") {
+                continue;
+            }
+            if role == "system" || role == "developer" {
+                return Err("system message cannot contain images".into());
+            }
+            let url = part
+                .get("image_url")
+                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|v| v.as_str())))
+                .ok_or("image_url part missing 'url'")?;
+            let payload = crate::vision::fetch_image_payload_with_deadline(
+                url,
+                allow_remote_images,
+                deadline,
+            )
+            .map_err(|e| format!("invalid image_url: {e}"))?;
+            fetched_bytes += match &payload {
+                crate::vision::ImagePayload::Encoded { bytes, .. } => bytes.len(),
+                crate::vision::ImagePayload::FixtureRgb { rgb, .. } => rgb.len(),
+            };
+            if fetched_bytes > crate::vision::MAX_FETCHED_IMAGE_BYTES {
+                return Err(format!(
+                    "image payloads exceed the {} MiB per-request fetch budget",
+                    crate::vision::MAX_FETCHED_IMAGE_BYTES / (1024 * 1024)
+                ));
+            }
+            let (h, w) = crate::vision::image_payload_dimensions(&payload)
+                .map_err(|e| format!("invalid image_url: {e}"))?;
+            crate::vision::validate_image_aspect_ratio(h, w)
+                .map_err(|e| format!("invalid image_url: {e}"))?;
+            expected_tokens += crate::vision::expected_vision_tokens(
+                h,
+                w,
+                vision_preprocessor.patch_size,
+                vision_preprocessor.spatial_merge_size,
+                vision_preprocessor.min_pixels,
+                vision_preprocessor.max_pixels,
+            );
+            // Reject over-context requests incrementally, before fetching more images.
+            if let Some(limit) = max_vision_tokens
+                && expected_tokens > limit
+            {
+                return Err(format!(
+                    "images expand to {expected_tokens} vision tokens, exceeding the {limit}-token serving context; reduce image count, resolution, or history length"
+                ));
+            }
+            let exp_bytes = crate::vision::expected_patch_bytes(
+                h,
+                w,
+                vision_preprocessor.patch_size,
+                vision_preprocessor.temporal_patch_size,
+                vision_preprocessor.spatial_merge_size,
+                vision_preprocessor.min_pixels,
+                vision_preprocessor.max_pixels,
+            );
+            expected_bytes.push(exp_bytes);
+            fetched.push((payload, exp_bytes));
+        }
+    }
+    let mut guards = crate::vision::ingress::patch_pool()
+        .reserve_many(&expected_bytes, crate::vision::ingress::RESERVE_TIMEOUT)?;
+    // Phase 2: decode + preprocess under the reservation; attach each image's pool share so
+    // bytes return to the pool as the GPU worker encodes and drops the patches.
+    let mut images = Vec::with_capacity(fetched.len());
+    for ((payload, recorded_bytes), guard) in fetched.into_iter().zip(guards.drain(..)) {
+        let (rgb, h, w) = crate::vision::decode_image_payload(payload)
+            .map_err(|e| format!("invalid image_url: {e}"))?;
+        let mut prep =
+            crate::vision::preprocess_rgb_image_with_config(&rgb, h, w, vision_preprocessor);
+        // Guard against header-sniff vs decode geometry drift: the reservation was sized
+        // from the sniffed dimensions recorded in phase 1.
+        debug_assert_eq!(crate::vision::vision_patch_bytes(&prep), recorded_bytes);
+        prep.ingress_reservation = Some(guard);
+        images.push(prep);
+    }
     let mut out = Vec::with_capacity(arr.len());
-    let mut images = Vec::new();
-    let mut patch_bytes = 0usize;
+    let mut image_idx = 0usize;
     for item in arr {
         let raw_role = item
             .get("role")
@@ -756,37 +845,8 @@ pub fn parse_openai_messages_with_vision_config(
                             if role == "system" {
                                 return Err("system message cannot contain images".into());
                             }
-                            let url = part
-                                .get("image_url")
-                                .and_then(|v| {
-                                    v.as_str().or_else(|| v.get("url").and_then(|v| v.as_str()))
-                                })
-                                .ok_or("image_url part missing 'url'")?;
-                            let (rgb, h, w) = crate::vision::parse_image_url_with_deadline(
-                                url,
-                                allow_remote_images,
-                                deadline,
-                            )
-                            .map_err(|e| format!("invalid image_url: {e}"))?;
-                            crate::vision::validate_image_aspect_ratio(h, w)
-                                .map_err(|e| format!("invalid image_url: {e}"))?;
-                            // Reject over-budget payloads before allocating their patches.
-                            let expected = crate::vision::expected_patch_bytes(
-                                h,
-                                w,
-                                vision_preprocessor.patch_size,
-                                vision_preprocessor.temporal_patch_size,
-                                vision_preprocessor.spatial_merge_size,
-                                vision_preprocessor.min_pixels,
-                                vision_preprocessor.max_pixels,
-                            );
-                            crate::vision::check_vision_patch_budget(patch_bytes + expected)?;
-                            let prep = crate::vision::preprocess_rgb_image_with_config(
-                                &rgb,
-                                h,
-                                w,
-                                vision_preprocessor,
-                            );
+                            let prep = &images[image_idx];
+                            image_idx += 1;
                             text.push_str("<|vision_start|>");
                             for _ in
                                 0..prep.num_merged_tokens(vision_preprocessor.spatial_merge_size)
@@ -794,8 +854,6 @@ pub fn parse_openai_messages_with_vision_config(
                                 text.push_str("<|image_pad|>");
                             }
                             text.push_str("<|vision_end|>");
-                            patch_bytes += crate::vision::vision_patch_bytes(&prep);
-                            images.push(prep);
                         }
                         other => {
                             return Err(format!("unsupported message content part type '{other}'"));
@@ -1305,5 +1363,28 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("at most 256 images"), "{err}");
+    }
+
+    #[test]
+    fn vision_tokens_over_context_rejected_before_allocation() {
+        // The per-request ceiling is the serving context: five 64x64 fixtures upscale to
+        // min_pixels (256x256) and expand to 5 * 64 = 320 vision tokens under default
+        // preprocessing; a 64-token ceiling must reject from header arithmetic, before any
+        // decode/preprocess allocation.
+        let content: Vec<serde_json::Value> = (0..5)
+            .map(|i| {
+                serde_json::json!({"type": "image_url", "image_url": {"url": format!("rgb://ctx{i}")}})
+            })
+            .collect();
+        let messages = serde_json::json!([{"role": "user", "content": content}]);
+        let cfg = crate::vision::VisionPreprocessorConfig::default();
+        let err =
+            parse_openai_messages_with_vision_config(&messages, false, &cfg, Some(64)).unwrap_err();
+        assert!(err.contains("vision tokens"), "{err}");
+        assert!(err.contains("history length"), "{err}");
+        // Under the ceiling the same request parses.
+        let (_, images) =
+            parse_openai_messages_with_vision_config(&messages, false, &cfg, Some(320)).unwrap();
+        assert_eq!(images.len(), 5);
     }
 }

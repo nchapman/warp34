@@ -1982,6 +1982,7 @@ pub(crate) mod tests {
             patches_f32: mm_pixels.into(),
             grid_thw: [1, 4, 4],
             content_hash: 0,
+            ingress_reservation: None,
         };
         let (vis_pooler_buf, ds_bufs) = encoder
             .vision
@@ -2081,11 +2082,13 @@ pub(crate) mod tests {
                 patches_f32: mm2_px1.into(),
                 grid_thw: [1, 4, 4],
                 content_hash: 1,
+                ingress_reservation: None,
             },
             PreprocessedImage {
                 patches_f32: mm2_px2.into(),
                 grid_thw: [1, 2, 4],
                 content_hash: 2,
+                ingress_reservation: None,
             },
         ];
         let mm2_expected = arch.read_f32("vl.mm2_pre_norm").unwrap();

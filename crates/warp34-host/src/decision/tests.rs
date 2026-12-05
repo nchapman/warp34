@@ -693,11 +693,13 @@ fn decision_images_and_batch_preparation_for_glide_d3_and_causal_lm() {
         vision_config: Some(vcfg),
         has_vision_weights: true,
         allow_remote_images: false,
+        max_vision_tokens: None,
     };
     let ctx_no_vis = DecisionVisionContext {
         vision_config: None,
         has_vision_weights: false,
         allow_remote_images: false,
+        max_vision_tokens: None,
     };
 
     let png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
