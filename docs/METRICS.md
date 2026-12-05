@@ -148,7 +148,7 @@ pressure can block new requests even while KV capacity remains available.
 
 ### Cascade router
 
-When `--router` is enabled, the cascade router emits Prometheus counters (all prefixed
+When `--router-cloud` is enabled, the cascade router emits Prometheus counters (all prefixed
 `warp34_cascade_router_`) and a JSON `cascade_router` block:
 
 - `warp34_cascade_router_requests_total`, `..._local_total`, `..._cloud_total`: total routed requests

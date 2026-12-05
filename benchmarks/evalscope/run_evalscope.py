@@ -4,7 +4,7 @@
 Boots `warp34 serve` on the selected GPU(s), runs a standardized EvalScope suite
 (`ifeval`, `gpqa_diamond`, `math_500`, `aime25`) via the OpenAI-compatible chat API,
 captures `/api/metrics` deltas per benchmark (decode tok/s, prompt/output tokens, and
-cascade router local/cloud split + USD spend when `--router` is enabled), and writes
+cascade router local/cloud split + USD spend when `--router-cloud` is enabled), and writes
 `summary.json` + `summary.md`.
 """
 
@@ -401,7 +401,7 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
         f"- **Model:** `{summary['model']}` (queried as `{summary['api_model']}`)",
         f"- **GPU(s):** `CUDA_VISIBLE_DEVICES={summary['gpu']}` (`tp={summary['tp']}`, `speculative={summary['speculative']}`)",
         f"- **Preset:** `{summary['preset']}` (`eval_batch_size={summary['eval_batch_size']}`, `max_tokens={summary['max_tokens']}`)",
-        f"- **Router:** `{'enabled (' + (summary['router_cloud_models'] or 'local-only') + ')' if summary['router'] else 'disabled (base model direct)'}`",
+        f"- **Router:** `{'enabled (' + (summary['router_cloud'] or 'local-only') + ')' if summary['router'] else 'disabled (base model direct)'}`",
         f"- **Total Wall Time:** `{summary['total_wall_seconds']:.1f}s`",
         "",
         "| Benchmark | Score | Out Tokens | Wall (s) | Local tok/s | MTP Accept | Cloud % | Cloud Spend ($) |",
@@ -567,13 +567,11 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--offline", action="store_true", default=True, help="Pass --offline to warp34 serve")
     ap.add_argument("--online-hub", action="store_true", help="Allow HF Hub network checks in warp34 serve")
-    ap.add_argument("--router", action="store_true", help="Enable native cascade router")
-    ap.add_argument("--router-cloud-models", default=None, help="--router-cloud-models value when --router is set")
-    ap.add_argument("--router-policy", default=None, help="--router-policy (cascade, the only policy)")
+    ap.add_argument("--router-cloud", default=None, help="Single cloud escalation target (provider/model, https://host/v1#model, or auto); enables the cascade router")
     ap.add_argument(
-        "--router-struggle-operating-point",
+        "--router-struggle",
         default=None,
-        help="--router-struggle-operating-point (p50|p70|p80|p90|p95) when --router is set",
+        help="--router-struggle (p50|p70|p80|p90|p95) when --router-cloud is set",
     )
     ap.add_argument("--work-dir", required=False, default=None, help="Output directory")
     args = ap.parse_args()
@@ -584,7 +582,7 @@ def main() -> int:
     from evalscope import TaskConfig, run_task
 
     short_model = args.model.rstrip("/").split("/")[-1]
-    label = args.label or (f"{short_model}+router" if args.router else short_model)
+    label = args.label or (f"{short_model}+router" if args.router_cloud else short_model)
     ts = time.strftime("%Y%m%d-%H%M%S")
     work_dir = pathlib.Path(args.work_dir) if args.work_dir else (REPO_ROOT / "outputs" / f"evalscope-{label}-{ts}")
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -592,7 +590,7 @@ def main() -> int:
 
     port = args.port or pick_free_port()
     base_url = f"http://127.0.0.1:{port}"
-    api_model = "router" if args.router else args.model
+    api_model = "router" if args.router_cloud else args.model
 
     cmd = [
         str(WARP34_BIN),
@@ -636,14 +634,10 @@ def main() -> int:
         cmd.append("--no-adaptive-draft")
     if args.offline and not args.online_hub:
         cmd.append("--offline")
-    if args.router:
-        cmd.append("--router")
-        if args.router_cloud_models:
-            cmd += ["--router-cloud-models", args.router_cloud_models]
-        if args.router_policy:
-            cmd += ["--router-policy", args.router_policy]
-        if args.router_struggle_operating_point:
-            cmd += ["--router-struggle-operating-point", args.router_struggle_operating_point]
+    if args.router_cloud:
+        cmd += ["--router-cloud", args.router_cloud]
+        if args.router_struggle:
+            cmd += ["--router-struggle", args.router_struggle]
 
     env = os.environ.copy()
     env["PATH"] = f"/opt/cuda/bin:{env.get('PATH', '')}"
@@ -828,9 +822,8 @@ def main() -> int:
                 "preset": args.preset,
                 "eval_batch_size": args.eval_batch_size,
                 "max_tokens": args.max_tokens,
-                "router": args.router,
-                "router_cloud_models": args.router_cloud_models,
-                "router_policy": args.router_policy,
+                "router": bool(args.router_cloud),
+                "router_cloud": args.router_cloud,
                 "total_wall_seconds": round(total_wall_s, 2),
                 "total_local_prompt_tokens": overall["local_prompt_tokens"],
                 "total_local_generation_tokens": overall["local_generation_tokens"],

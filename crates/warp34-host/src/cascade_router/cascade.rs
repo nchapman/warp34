@@ -1,4 +1,4 @@
-//! Cascade router decision core: intake capability tier + mid-trajectory lexical observation.
+//! Cascade router decision core: intake capability lane + mid-trajectory lexical observation.
 //!
 //! Replaces the `P(pass)`/question-head decision (validated unfaithful for struggle
 //! observation) with two validated signals:
@@ -36,16 +36,17 @@ pub type IntakeAssessor = Arc<dyn Fn(Value) -> IntakeFuture + Send + Sync>;
 /// cloud lane: the local workhorse now covers that whole capability range, so the only boundary
 /// worth drawing is local vs genuinely-beyond-local (a real capability cliff, not a plateau).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
+pub enum Lane {
     Local,
     Cloud,
 }
 
-impl Tier {
+impl Lane {
     pub fn parse(label: &str) -> Option<Self> {
         match label.trim().to_ascii_uppercase().as_str() {
             "LOCAL" => Some(Self::Local),
-            // Legacy 3-tier labels map onto the single cloud lane.
+            // Output leniency: the model may emit an old STANDARD/FRONTIER label from prior
+            // knowledge; both map onto the single cloud lane.
             "CLOUD" | "STANDARD" | "FRONTIER" => Some(Self::Cloud),
             _ => None,
         }
@@ -81,7 +82,7 @@ rule matches. Answer with the single label LOCAL or CLOUD.";
 /// referential follow-up resolves without bloating the readout prompt.
 const PRIOR_CONTEXT_CHARS: usize = 2000;
 /// Cap on the new user request fed to the intake readout. The task statement leads, so the head
-/// is kept; a pasted file beyond this bound is left to the serving path, not the tier readout.
+/// is kept; a pasted file beyond this bound is left to the serving path, not the lane readout.
 const TASK_CONTEXT_CHARS: usize = 8000;
 /// Total char budget for the user escalation-rule block appended to the intake readout. Bounded
 /// like the task/prior context so an oversized operator policy cannot overflow the readout — which
@@ -174,41 +175,36 @@ fn tail_truncate(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-/// Parse the chosen tier from a `/v1/decisions` adapter response. Prefers the readout's `choice`
-/// label, then the highest-probability candidate, then a generation-model `noul`/`score` string.
-pub fn parse_intake_tier(resp: &Value) -> Option<Tier> {
-    parse_intake_assessment(resp).map(|(tier, _)| tier)
-}
-
-/// Parses the intake readout into the assessed tier and its confidence (the chosen
-/// tier's probability, or `1.0` for an explicit choice/noul/score label). `None` when
-/// the readout carries no usable tier.
-pub fn parse_intake_assessment(resp: &Value) -> Option<(Tier, f64)> {
+/// Parses the intake readout into the assessed lane and its confidence (the chosen
+/// lane's probability, or `1.0` for an explicit choice/noul/score label). `None` when
+/// the readout carries no usable lane. Prefers the readout's `choice` label, then the
+/// highest-probability candidate, then a generation-model `noul`/`score` string.
+pub fn parse_intake_assessment(resp: &Value) -> Option<(Lane, f64)> {
     let ans = resp.get("answers")?.get("tier")?;
     if let Some(choice) = ans.get("choice").and_then(Value::as_str) {
-        let tier = Tier::parse(choice)?;
+        let lane = Lane::parse(choice)?;
         // The readout answers choice questions with both `choice` and `probabilities`; prefer the
-        // chosen tier's actual probability over a hard-coded 1.0 so the telemetry is meaningful.
+        // chosen lane's actual probability over a hard-coded 1.0 so the telemetry is meaningful.
         let confidence = ans
             .get("probabilities")
             .and_then(Value::as_object)
-            .and_then(|p| p.get(tier.label()))
+            .and_then(|p| p.get(lane.label()))
             .and_then(Value::as_f64)
             .unwrap_or(1.0);
-        return Some((tier, confidence));
+        return Some((lane, confidence));
     }
     if let Some(probs) = ans.get("probabilities").and_then(Value::as_object) {
         let best = probs
             .iter()
             .filter_map(|(k, v)| v.as_f64().map(|p| (k.as_str(), p)))
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
-        return Tier::parse(best.0).map(|t| (t, best.1));
+        return Lane::parse(best.0).map(|t| (t, best.1));
     }
     if let Some(label) = ans.get("noul").and_then(Value::as_str) {
-        return Tier::parse(label).map(|t| (t, 1.0));
+        return Lane::parse(label).map(|t| (t, 1.0));
     }
     if let Some(label) = ans.get("score").and_then(Value::as_str) {
-        return Tier::parse(label).map(|t| (t, 1.0));
+        return Lane::parse(label).map(|t| (t, 1.0));
     }
     None
 }
@@ -406,8 +402,8 @@ fn thinking_and_text(block: &CascadeRoleBlock) -> String {
 
 /// Inputs to the pure cascade decision (signals computed by the async caller).
 pub struct CascadeInput<'a> {
-    /// Tier from the intake assessor; `Some` only on the intake turn.
-    pub intake_tier: Option<Tier>,
+    /// Lane from the intake assessor; `Some` only on the intake turn.
+    pub intake_tier: Option<Lane>,
     /// Lexical struggle score over exposed reasoning (`[0, 1]`).
     pub struggle_score: f64,
     /// Operating-point threshold above which a held-local session escalates.
@@ -432,7 +428,6 @@ fn local_decision(input: &CascadeInput<'_>, basis: RoutingBasis) -> RoutingDecis
 
 fn cloud_target(cand: &CloudCandidate) -> CloudRouteTarget {
     CloudRouteTarget {
-        slot: cand.slot,
         name: cand.name.clone(),
         wire: cand.wire.clone(),
         endpoint: cand.endpoint.clone(),
@@ -475,10 +470,10 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
         return cloud_decision(input, cand, RoutingBasis::SessionHeld);
     }
     // Intake: the assessor's lane sets the starting point.
-    if let Some(tier) = input.intake_tier {
-        match tier {
-            Tier::Local => return local_decision(input, RoutingBasis::CascadeIntakeLocal),
-            Tier::Cloud => {
+    if let Some(lane) = input.intake_tier {
+        match lane {
+            Lane::Local => return local_decision(input, RoutingBasis::CascadeIntakeLocal),
+            Lane::Cloud => {
                 if let Some(cand) = input.cloud_candidates.first() {
                     return cloud_decision(input, cand, RoutingBasis::CascadeIntakeCloud);
                 }
@@ -505,9 +500,9 @@ mod tests {
     use crate::cascade_router::policy::LEGS;
     use crate::cascade_router::registry::{ProviderEndpoint, WireDialect};
 
-    fn cand(slot: usize, wire: &str) -> CloudCandidate {
+    fn cand(tier_label: &'static str, wire: &str) -> CloudCandidate {
         CloudCandidate {
-            slot,
+            tier_label,
             name: wire.to_string(),
             wire: wire.to_string(),
             endpoint: ProviderEndpoint {
@@ -537,26 +532,27 @@ mod tests {
 
     #[test]
     fn lane_parse_and_intake_response() {
-        assert_eq!(Tier::parse("local"), Some(Tier::Local));
-        assert_eq!(Tier::parse(" CLOUD "), Some(Tier::Cloud));
-        // Legacy 3-tier labels collapse onto the single cloud lane.
-        assert_eq!(Tier::parse("STANDARD"), Some(Tier::Cloud));
-        assert_eq!(Tier::parse("FRONTIER"), Some(Tier::Cloud));
-        assert_eq!(Tier::parse("bogus"), None);
-        let resp = json!({"answers": {"tier": {"probabilities": {"LOCAL": 0.2, "CLOUD": 0.8}}}});
-        assert_eq!(parse_intake_tier(&resp), Some(Tier::Cloud));
-        let gen_resp = json!({"answers": {"tier": {"noul": "CLOUD"}}});
-        assert_eq!(parse_intake_tier(&gen_resp), Some(Tier::Cloud));
-        let choice = json!({"answers": {"tier": {"type": "choice", "choice": "LOCAL", "probabilities": {"LOCAL": 0.9, "CLOUD": 0.1}}}});
-        assert_eq!(parse_intake_tier(&choice), Some(Tier::Local));
-        assert_eq!(parse_intake_tier(&json!({})), None);
+        assert_eq!(Lane::parse("local"), Some(Lane::Local));
+        assert_eq!(Lane::parse(" CLOUD "), Some(Lane::Cloud));
+        // Output leniency: old STANDARD/FRONTIER labels still map onto the cloud lane.
+        assert_eq!(Lane::parse("STANDARD"), Some(Lane::Cloud));
+        assert_eq!(Lane::parse("FRONTIER"), Some(Lane::Cloud));
+        assert_eq!(Lane::parse("bogus"), None);
         // Assessment carries the chosen lane's confidence (its probability; 1.0 only when absent).
-        assert_eq!(parse_intake_assessment(&resp), Some((Tier::Cloud, 0.8)));
-        assert_eq!(parse_intake_assessment(&gen_resp), Some((Tier::Cloud, 1.0)));
-        assert_eq!(parse_intake_assessment(&choice), Some((Tier::Local, 0.9)));
+        let resp = json!({"answers": {"tier": {"probabilities": {"LOCAL": 0.2, "CLOUD": 0.8}}}});
+        assert_eq!(parse_intake_assessment(&resp), Some((Lane::Cloud, 0.8)));
+        let gen_resp = json!({"answers": {"tier": {"noul": "CLOUD"}}});
+        assert_eq!(parse_intake_assessment(&gen_resp), Some((Lane::Cloud, 1.0)));
+        let score_resp = json!({"answers": {"tier": {"score": "LOCAL"}}});
+        assert_eq!(
+            parse_intake_assessment(&score_resp),
+            Some((Lane::Local, 1.0))
+        );
+        let choice = json!({"answers": {"tier": {"type": "choice", "choice": "LOCAL", "probabilities": {"LOCAL": 0.9, "CLOUD": 0.1}}}});
+        assert_eq!(parse_intake_assessment(&choice), Some((Lane::Local, 0.9)));
         assert_eq!(parse_intake_assessment(&json!({})), None);
-        assert_eq!(Tier::Cloud.label(), "CLOUD");
-        assert_eq!(Tier::Local.label(), "LOCAL");
+        assert_eq!(Lane::Cloud.label(), "CLOUD");
+        assert_eq!(Lane::Local.label(), "LOCAL");
     }
 
     #[test]
@@ -591,9 +587,9 @@ mod tests {
 
     #[test]
     fn intake_local_stays_local() {
-        let cands = [cand(1, "std"), cand(2, "front")];
+        let cands = [cand("standard", "std"), cand("frontier", "front")];
         let mut input = base_input(&cands);
-        input.intake_tier = Some(Tier::Local);
+        input.intake_tier = Some(Lane::Local);
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Local));
         assert_eq!(d.basis, RoutingBasis::CascadeIntakeLocal);
@@ -601,12 +597,13 @@ mod tests {
 
     #[test]
     fn intake_cloud_spills_to_primary_cloud() {
-        // Single cloud lane: intake CLOUD targets the first-configured candidate regardless of slot.
-        // The first candidate here is frontier-slot (1); the removed tier matcher would have picked
-        // the standard-slot (2) candidate, so this discriminates first-configured from tier-matched.
-        let cands = [cand(1, "first"), cand(2, "second")];
+        // Single cloud lane: intake CLOUD targets the first-configured candidate regardless of
+        // its display label. The first candidate here is frontier-labeled; the removed tier
+        // matcher would have picked the standard-labeled one, so this discriminates
+        // first-configured from tier-matched.
+        let cands = [cand("frontier", "first"), cand("standard", "second")];
         let mut input = base_input(&cands);
-        input.intake_tier = Some(Tier::Cloud);
+        input.intake_tier = Some(Lane::Cloud);
         let d = decide_cascade(&input);
         match d.target {
             RouteTarget::Cloud(c) => assert_eq!(c.wire, "first"),
@@ -617,7 +614,7 @@ mod tests {
 
     #[test]
     fn observation_escalates_held_local_on_struggle() {
-        let cands = [cand(1, "std")];
+        let cands = [cand("standard", "std")];
         let mut input = base_input(&cands);
         input.held_target = Some(&HeldTarget::Local);
         input.struggle_score = 0.7; // above 0.53 threshold
@@ -628,7 +625,7 @@ mod tests {
 
     #[test]
     fn observation_below_threshold_stays_local() {
-        let cands = [cand(1, "std")];
+        let cands = [cand("standard", "std")];
         let mut input = base_input(&cands);
         input.held_target = Some(&HeldTarget::Local);
         input.struggle_score = 0.3;
@@ -639,7 +636,7 @@ mod tests {
 
     #[test]
     fn cloud_hold_is_sticky_no_downgrade() {
-        let cands = [cand(1, "std")];
+        let cands = [cand("standard", "std")];
         let held = HeldTarget::Cloud("std".to_string());
         let mut input = base_input(&cands);
         input.held_target = Some(&held);
@@ -655,12 +652,12 @@ mod tests {
     #[test]
     fn cloud_hold_yields_to_intake_on_new_human_turn() {
         // A trivial follow-up in a long-lived chat must downgrade to local, not ride the cloud hold.
-        let cands = [cand(1, "std")];
+        let cands = [cand("standard", "std")];
         let held = HeldTarget::Cloud("std".to_string());
         let mut input = base_input(&cands);
         input.event = TurnEvent::UserMessage;
         input.held_target = Some(&held);
-        input.intake_tier = Some(Tier::Local);
+        input.intake_tier = Some(Lane::Local);
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Local));
         assert_eq!(d.basis, RoutingBasis::CascadeIntakeLocal);
@@ -668,12 +665,12 @@ mod tests {
 
     #[test]
     fn hard_human_turn_reassesses_to_cloud() {
-        let cands = [cand(1, "std")];
+        let cands = [cand("standard", "std")];
         let held = HeldTarget::Cloud("std".to_string());
         let mut input = base_input(&cands);
         input.event = TurnEvent::UserMessage;
         input.held_target = Some(&held);
-        input.intake_tier = Some(Tier::Cloud);
+        input.intake_tier = Some(Lane::Cloud);
         let d = decide_cascade(&input);
         match d.target {
             RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),

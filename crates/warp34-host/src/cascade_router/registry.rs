@@ -1,13 +1,14 @@
 //! `models.dev` provider & model registry for zero-ceremony cascade cloud routing.
 //!
 //! Fetches and caches `https://models.dev/api.json` at `~/.cache/warp34/models.dev.json`
-//! (24h TTL, offline-safe) so users can write `--router-cloud-models provider/model` (e.g.
+//! (24h TTL, offline-safe) so users can write `--router-cloud provider/model` (e.g.
 //! `anthropic/claude-sonnet-4-6`, `openrouter/google/gemini-2.5-pro`, `https://host/v1#model`)
 //! and automatically resolve:
 //! - Provider base URL and wire dialect (`OpenAiChatCompat`, `AnthropicMessages`, `OpenAiResponses`)
 //! - API key from the provider's `models.dev` `env` list (with automatic fallback to `openrouter`
 //!   when `OPENROUTER_API_KEY` is set and the direct provider key is not)
-//! - Live 4-tuple pricing `[input, cache_read, cache_write, output]` (USD/Mtok) for cascade scoring
+//! - Live 4-tuple pricing `[input, cache_read, cache_write, output]` (USD/Mtok) for spend
+//!   accounting and the display tier label
 //! - Capabilities (`tool_call`, vision `image`, `limit.context`) and valid `reasoning_options` efforts
 
 use serde::Deserialize;
@@ -105,11 +106,9 @@ impl ModelCapabilities {
     }
 }
 
-/// Full resolution result for one `--router-cloud-models` entry.
+/// Full resolution result for one `--router-cloud` entry.
 #[derive(Debug, Clone)]
 pub struct ResolvedCloudSpec {
-    /// Optional explicit tier override (`fast`, `medium`, `strong`, `frontier`).
-    pub explicit_tier: Option<String>,
     /// Wire model ID sent in the upstream JSON `"model"` field.
     pub wire_model: String,
     /// Canonical `provider/model` display & catalog-lookup ID.
@@ -217,12 +216,7 @@ impl ModelsDevRegistry {
     /// Loads `models.dev` from `~/.cache/warp34/models.dev.json`, refreshing from
     /// `https://models.dev/api.json` if missing or older than 24h (unless `offline` is set).
     /// Never fails hard: falls back to stale cache or built-in defaults if offline.
-    pub fn load_cached_or_fetch() -> Self {
-        Self::load_cached_or_fetch_with_options(false)
-    }
-
-    /// Loads `models.dev` honoring an explicit `offline` flag (never performs network I/O when
-    /// `offline == true`).
+    /// Never performs network I/O when `offline == true`.
     pub fn load_cached_or_fetch_with_options(offline: bool) -> Self {
         let cache_path = cache_file_path();
         let cached_bytes = cache_path.as_ref().and_then(|p| std::fs::read(p).ok());
@@ -391,7 +385,7 @@ impl ModelsDevRegistry {
     ///   for the same `/openai/v1` base URL: same `/chat/completions` path, plus `/responses`).
     /// - `@ai-sdk/anthropic` models resolve to `AnthropicNative` at their declared base URL,
     ///   keeping the provider-level OpenAI-compat bridge as fallback so Chat ingress still
-    ///   routes (spillover is Chat-only).
+    ///   routes (spillover is protocol-matched).
     /// - `@ai-sdk/openai-compatible` and `@openrouter/ai-sdk-provider` honor the declared
     ///   base URL as ChatCompat / OpenRouter egress respectively.
     fn apply_model_provider_override(
@@ -422,9 +416,8 @@ impl ModelsDevRegistry {
         (endpoint, fallback)
     }
 
-    /// Resolves a single `--router-cloud-models` spec (e.g. `google/gemini-4-hydrogen`,
-    /// `openrouter/anthropic/claude-sonnet-4-6`, `standard=deepseek/deepseek-chat`,
-    /// `frontier=openai/gpt-5.4-pro`, or `https://gateway.example.com/v1#my-model`) using
+    /// Resolves a single `--router-cloud` spec (e.g. `google/gemini-4-argon`,
+    /// `openrouter/anthropic/claude-opus-4-6`, or `https://gateway.example.com/v1#my-model`) using
     /// `env_lookup` for API keys.
     pub fn resolve_spec<F>(
         &self,
@@ -435,19 +428,15 @@ impl ModelsDevRegistry {
         F: Fn(&str) -> Option<String>,
     {
         let trimmed = raw_spec.trim();
-        let (explicit_tier, rest) = if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            let tier = lhs.trim().to_ascii_lowercase();
-            if matches!(tier.as_str(), "standard" | "sonnet" | "frontier" | "opus") {
-                (Some(tier), rhs.trim())
-            } else {
-                (None, trimmed)
-            }
-        } else {
-            (None, trimmed)
-        };
-        if rest.is_empty() {
+        if trimmed.is_empty() {
             return Err(format!(
                 "cloud model spec `{raw_spec}` has an empty model id"
+            ));
+        }
+        if trimmed.contains('=') {
+            return Err(format!(
+                "cloud model spec `{raw_spec}` contains `=`; tier prefixes (standard=/frontier=) were \
+                 removed — pass the bare provider/model spec"
             ));
         }
 
@@ -463,8 +452,8 @@ impl ModelsDevRegistry {
         // Support inline custom OpenAI-compatible gateways: `https://host/v1#model-id`
         // (preserving exact URL path casing).
         let (provider_id, wire_model, prefix_prov, suffix_model) =
-            if rest.starts_with("http://") || rest.starts_with("https://") {
-                let (url, model) = rest.split_once('#').ok_or_else(|| {
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let (url, model) = trimmed.split_once('#').ok_or_else(|| {
                 format!(
                     "custom gateway `{raw_spec}` must specify a model as `https://host/v1#<model>`"
                 )
@@ -482,22 +471,22 @@ impl ModelsDevRegistry {
             } else {
                 // Parse optional explicit `provider:model` or `provider/model` (case-insensitive provider prefix).
                 let (prefix_prov, suffix_model): (Option<String>, &str) =
-                    if let Some((p, m)) = rest.split_once(':') {
+                    if let Some((p, m)) = trimmed.split_once(':') {
                         let p_lc = p.trim().to_ascii_lowercase();
                         if self.has_provider(&p_lc) {
                             (Some(p_lc), m.trim())
                         } else {
-                            (None, rest)
+                            (None, trimmed)
                         }
-                    } else if let Some((p, m)) = rest.split_once('/') {
+                    } else if let Some((p, m)) = trimmed.split_once('/') {
                         let p_lc = p.trim().to_ascii_lowercase();
                         if self.has_provider(&p_lc) {
                             (Some(p_lc), m.trim())
                         } else {
-                            (None, rest)
+                            (None, trimmed)
                         }
                     } else {
-                        (None, rest)
+                        (None, trimmed)
                     };
                 if prefix_prov.is_some() && suffix_model.is_empty() {
                     return Err(format!(
@@ -528,11 +517,11 @@ impl ModelsDevRegistry {
                         }
                     }
                 } else if openrouter_key.is_some() {
-                    ("openrouter".to_string(), rest.to_string())
-                } else if let Some(p) = self.find_provider_for_bare_model(rest, &env_lookup) {
-                    (p, rest.to_string())
+                    ("openrouter".to_string(), trimmed.to_string())
+                } else if let Some(p) = self.find_provider_for_bare_model(trimmed, &env_lookup) {
+                    (p, trimmed.to_string())
                 } else {
-                    ("openrouter".to_string(), rest.to_string())
+                    ("openrouter".to_string(), trimmed.to_string())
                 };
                 (prov, wire, prefix_prov, suffix_model)
             };
@@ -595,7 +584,6 @@ impl ModelsDevRegistry {
         );
 
         Ok(ResolvedCloudSpec {
-            explicit_tier,
             wire_model,
             canonical_id,
             endpoint,
@@ -605,8 +593,9 @@ impl ModelsDevRegistry {
         })
     }
 
-    /// Auto-detects default cloud models when `--router-cloud-models auto` is passed.
-    pub fn default_models_for_env<F>(&self, env_lookup: F) -> Vec<String>
+    /// Priority-ordered default cloud model candidates for `--router-cloud auto`; the caller picks
+    /// the candidate with the widest ingress coverage (tie-break: this frontier-first order).
+    pub fn default_model_candidates_for_env<F>(&self, env_lookup: F) -> Vec<String>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -619,23 +608,20 @@ impl ModelsDevRegistry {
         };
         let mut specs = Vec::new();
         if has_key("openrouter") {
-            specs.push("openrouter/anthropic/claude-sonnet-5.5".to_string());
             specs.push("openrouter/anthropic/claude-opus-5.5".to_string());
             return specs;
         }
         if has_key("anthropic") {
-            specs.push("anthropic/claude-sonnet-5-5".to_string());
             specs.push("anthropic/claude-opus-5-5".to_string());
         }
         if has_key("google") {
-            specs.push("standard=google/gemini-4-hydrogen".to_string());
-            specs.push("frontier=google/gemini-4-argon".to_string());
+            specs.push("google/gemini-4-argon".to_string());
         }
         if has_key("openai") {
-            specs.push("standard=openai/gpt-5.6-terra".to_string());
+            specs.push("openai/gpt-5.6-terra".to_string());
         }
         if has_key("deepseek") {
-            specs.push("standard=deepseek/deepseek-v4-pro".to_string());
+            specs.push("deepseek/deepseek-v4-pro".to_string());
         }
         specs
     }
@@ -688,9 +674,9 @@ impl ModelsDevRegistry {
     }
 }
 
-/// Infers the generalized remote cascade archetype (`"standard"` or `"frontier"`) from live
-/// `models.dev` USD/Mtok output pricing when no explicit `standard=`/`sonnet=` or
-/// `frontier=`/`opus=` prefix or model name token was supplied.
+/// Infers the cloud model's price/capability archetype (`"standard"` or `"frontier"`) from live
+/// `models.dev` USD/Mtok output pricing when no model-name token supplies it. This is pricing
+/// metadata only — routing uses a single cloud lane, not tiers.
 pub fn infer_tier_from_prices(prices: [f64; 4]) -> &'static str {
     if prices[3] > 15.0 {
         "frontier"
@@ -1090,7 +1076,7 @@ mod tests {
         assert_eq!(ds.endpoint.base_url, "https://api.deepseek.com/v1");
 
         // An OpenAI-compat override on an Anthropic-native provider is honored (not
-        // silently dropped), so the Chat-only startup guard accepts it.
+        // silently dropped), so Chat ingress still routes through it.
         let gw = reg.resolve_spec("custom-gw/chat-model", env).expect("gw");
         assert_eq!(gw.endpoint.dialect, WireDialect::OpenAiChatCompat);
         assert_eq!(gw.endpoint.base_url, "https://gw.example.com/v1");
@@ -1130,25 +1116,27 @@ mod tests {
         assert_eq!(unlisted.clamp_effort("max"), "high");
         assert_eq!(unlisted.clamp_effort("medium"), "medium");
 
-        // Reject empty model suffix on explicit provider prefixes or tier= prefixes.
+        // Reject empty model suffix on explicit provider prefixes.
         assert!(reg.resolve_spec("google/", |_| None).is_err());
         assert!(reg.resolve_spec("deepseek:", |_| None).is_err());
+        // Removed tier prefixes must fail fast, not silently resolve as a bogus model id.
         assert!(reg.resolve_spec("standard=", |_| None).is_err());
+        assert!(
+            reg.resolve_spec("frontier=openai/gpt-5.4-pro", |_| None)
+                .is_err()
+        );
 
         assert_eq!(
-            ModelsDevRegistry::builtin_fallback()
-                .default_models_for_env(|k| (k == "ANTHROPIC_API_KEY").then(|| "k".to_string())),
-            vec![
-                "anthropic/claude-sonnet-5-5".to_string(),
-                "anthropic/claude-opus-5-5".to_string(),
-            ]
+            ModelsDevRegistry::builtin_fallback().default_model_candidates_for_env(|k| (k
+                == "ANTHROPIC_API_KEY")
+                .then(|| "k".to_string())),
+            vec!["anthropic/claude-opus-5-5".to_string()]
         );
         assert_eq!(
-            reg.default_models_for_env(|k| (k == "OPENROUTER_API_KEY").then(|| "k".to_string())),
-            vec![
-                "openrouter/anthropic/claude-sonnet-5.5",
-                "openrouter/anthropic/claude-opus-5.5"
-            ]
+            reg.default_model_candidates_for_env(
+                |k| (k == "OPENROUTER_API_KEY").then(|| "k".to_string())
+            ),
+            vec!["openrouter/anthropic/claude-opus-5.5"]
         );
 
         // Inline custom gateway URL preserves case-sensitive path segments.

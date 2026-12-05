@@ -5,7 +5,7 @@
 //! flow end to end.
 
 use warp34_host::cascade_router::{
-    cascade::{CascadeInput, Tier, decide_cascade, extract_reasoning},
+    cascade::{CascadeInput, Lane, decide_cascade, extract_reasoning},
     input::{ApiProtocol, TurnEvent, serialize_request},
     policy::{CloudCandidate, HeldTarget, RouteTarget, RoutingBasis},
     registry::{ProviderEndpoint, WireDialect},
@@ -128,9 +128,9 @@ fn canonical_serializer_handles_anthropic_and_responses() {
     );
 }
 
-fn cloud_candidate(slot: usize, wire: &str) -> CloudCandidate {
+fn cloud_candidate(tier_label: &'static str, wire: &str) -> CloudCandidate {
     CloudCandidate {
-        slot,
+        tier_label,
         name: wire.to_string(),
         wire: wire.to_string(),
         endpoint: ProviderEndpoint {
@@ -155,9 +155,12 @@ fn cascade_intake_tier_routes_serialized_task() {
     });
     let turn = serialize_request(ApiProtocol::OpenAiChat, &req);
     assert!(matches!(turn.event, TurnEvent::TaskStart));
-    let cands = [cloud_candidate(2, "std"), cloud_candidate(1, "front")];
+    let cands = [
+        cloud_candidate("standard", "std"),
+        cloud_candidate("frontier", "front"),
+    ];
     let cloud = decide_cascade(&CascadeInput {
-        intake_tier: Some(Tier::Cloud),
+        intake_tier: Some(Lane::Cloud),
         struggle_score: 0.0,
         struggle_threshold: 0.53,
         event: turn.event,
@@ -172,7 +175,7 @@ fn cascade_intake_tier_routes_serialized_task() {
     assert_eq!(cloud.basis, RoutingBasis::CascadeIntakeCloud);
 
     let local = decide_cascade(&CascadeInput {
-        intake_tier: Some(Tier::Local),
+        intake_tier: Some(Lane::Local),
         struggle_score: 0.0,
         struggle_threshold: 0.53,
         event: turn.event,
@@ -197,7 +200,7 @@ fn cascade_observation_escalates_on_struggle_reasoning() {
     let turn = serialize_request(ApiProtocol::OpenAiChat, &req);
     let reasoning = extract_reasoning(&turn.blocks);
     assert!(reasoning.contains("hmm"));
-    let cands = [cloud_candidate(2, "std")];
+    let cands = [cloud_candidate("standard", "std")];
     let held = HeldTarget::Local;
     let d = decide_cascade(&CascadeInput {
         intake_tier: None,

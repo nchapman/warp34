@@ -707,7 +707,7 @@ impl UpstreamProxy {
         let message = "Cascade cloud spillover requires the ingress API to match the cloud \
              endpoint's protocol; this request would route to a cloud endpoint that does not \
              speak its ingress API. Configure a cloud model that serves this API, or run \
-             without --router-cloud-models for local-only serving.";
+             without --router-cloud for local-only serving.";
         let payload = match protocol {
             ApiProtocol::AnthropicMessages => serde_json::json!({
                 "type": "error",
@@ -732,9 +732,8 @@ impl UpstreamProxy {
     ///
     /// The key is scoped per upstream `wire_model`: OpenCode Go binds a session to the model (and
     /// connection) that first used it and rejects reuse across models with `400 "Responses
-    /// continuation requires its original connection and model"`. The cascade may spill different turns
-    /// of one conversation to different cloud tiers (`standard` vs `frontier`), so the same
-    /// conversation must present a distinct upstream session per cloud model.
+    /// continuation requires its original connection and model"`. The same conversation must
+    /// therefore present a distinct upstream session per cloud model.
     fn opencode_session_header(
         endpoint: &ProviderEndpoint,
         session_key: Option<&str>,
@@ -1557,7 +1556,7 @@ mod tests {
                 .as_deref(),
             Some("sess-42#muse-spark-1.3")
         );
-        // The same conversation spilling to a different cloud tier must not reuse the upstream
+        // The same conversation spilling to a different cloud model must not reuse the upstream
         // session id: OpenCode Go rejects cross-model session reuse with a 400.
         assert_ne!(
             UpstreamProxy::opencode_session_header(&go_ep, Some("sess-42"), "muse-spark-1.3"),

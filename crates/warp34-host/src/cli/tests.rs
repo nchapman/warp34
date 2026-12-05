@@ -1627,7 +1627,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
             "preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)".to_string(),
         ),
         router_banner: Some(
-            "experimental; model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+            "model=\"router\", struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
                 .to_string(),
         ),
         lora_adapters: Vec::new(),
@@ -1645,7 +1645,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
         "Vision       : preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)"
     ));
     assert!(banner.contains(
-        "Router       : experimental; model=\"router\", policy=cascade, struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+        "Router       : model=\"router\", struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
     ));
     assert!(banner.contains("tq4_all (3.88x, 132B/row TQ4 all attention layers) [auto: stepped down from tq4 to fit full context]"));
     assert!(banner.contains("262144 tokens (16384 pages"));
@@ -1790,7 +1790,7 @@ fn serve_cli_parses_reasoning_budget_and_effort_flags() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn serve_cli_parses_router_struggle_operating_point() {
+fn serve_cli_parses_router_struggle() {
     let parse = |extra: &[&str]| -> ServeCliConfig {
         let mut args: Vec<String> = vec!["serve".into(), "model".into()];
         args.extend(extra.iter().map(|s| (*s).to_string()));
@@ -1802,13 +1802,55 @@ fn serve_cli_parses_router_struggle_operating_point() {
         }
         cfg
     };
-    assert_eq!(parse(&[]).router_struggle_operating_point, None);
+    assert_eq!(parse(&[]).router_struggle, None);
     assert_eq!(
-        parse(&["--router-struggle-operating-point", "p90"])
-            .router_struggle_operating_point
+        parse(&["--router-struggle", "p90"])
+            .router_struggle
             .as_deref(),
         Some("p90")
     );
+}
+
+#[test]
+fn serve_cli_parses_router_cloud() {
+    let parse = |extra: &[&str]| -> ServeCliConfig {
+        let mut args: Vec<String> = vec!["serve".into(), "model".into()];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        let mut cfg = ServeCliConfig::default();
+        let mut i = 2;
+        while i < args.len() {
+            assert!(cfg.parse(&args, &mut i).unwrap(), "unparsed {}", args[i]);
+            i += 1;
+        }
+        cfg
+    };
+    // Omitted -> local-only (no router).
+    assert_eq!(parse(&[]).router_cloud, None);
+    assert_eq!(
+        parse(&["--router-cloud", "alibaba-token-plan/qwen4-max"])
+            .router_cloud
+            .as_deref(),
+        Some("alibaba-token-plan/qwen4-max")
+    );
+    assert_eq!(
+        parse(&["--router-cloud", "auto"]).router_cloud.as_deref(),
+        Some("auto")
+    );
+    // Empty, flag-shaped (missing value), and plural CSV specs are rejected.
+    for bad in ["  ", "--router-escalate", "openrouter/a/x,openrouter/b/y"] {
+        let args: Vec<String> = vec![
+            "serve".into(),
+            "model".into(),
+            "--router-cloud".into(),
+            bad.into(),
+        ];
+        let mut cfg = ServeCliConfig::default();
+        let mut i = 2;
+        assert!(
+            cfg.parse(&args, &mut i).is_err(),
+            "accepted bad spec {bad:?}"
+        );
+    }
 }
 
 #[test]

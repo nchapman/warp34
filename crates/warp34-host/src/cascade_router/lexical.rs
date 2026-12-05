@@ -1,4 +1,4 @@
-//! Lexical struggle scorer for the cascade router's observation tier.
+//! Lexical struggle scorer for the cascade router's observation signal.
 //!
 //! Loads a TF-IDF + logistic-regression artifact exported from quant-lab
 //! (`scripts/export_lexical_model.py`) and scores exposed reasoning text for struggle

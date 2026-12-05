@@ -214,14 +214,13 @@ qualification procedure, not a claim that the repository configures a supervisor
 or that the hard-stop rehearsal has already passed. In-memory Responses history
 is lost on restart; a partially delivered stream cannot be transparently retried.
 
-## Hybrid local/cloud routing (`--router`, experimental)
+## Hybrid local/cloud routing (`--router-cloud`)
 
-`serve --router` enables the in-process **cascade router** (no extra GPU model). It routes each
-request to the local workhorse or a configured cloud model and is the only router policy
-(`--router-policy cascade`; any other value is rejected — the `P(pass)` policies were removed).
-This feature is experimental: the routing signals are still being calibrated per workhorse (the
-struggle model is trained on Flash-Next traces and may under- or over-score other workhorses), so
-escalation thresholds may need tuning per model.
+`serve --router-cloud <model>` enables the in-process **cascade router** (no extra GPU model). It
+routes each request to the local workhorse or the configured cloud model. Omit `--router-cloud` for
+local-only serving (no cloud spend). This feature is experimental: the routing signals are still
+being calibrated per workhorse (the struggle model is trained on Flash-Next traces and may under- or
+over-score other workhorses), so escalation thresholds may need tuning per model.
 
 - **Trivial turns** — pure chat pleasantries ("thanks") skip the intake readout and stay local
   (basis `cascade_trivial_local`); answer-shaped acks ("yes"/"ok") on a cloud-held session and
@@ -234,18 +233,17 @@ escalation thresholds may need tuning per model.
   to cloud. User escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
   are natural-language one-liners appended to the readout that override the default for matching tasks.
 - **Observation** — a GPU-free lexical struggle scorer over exposed assistant reasoning escalates a
-  held-local session to cloud when it crosses the operating point (`--router-struggle-operating-point`, one of `p50|p70|p80|p90|p95`).
+  held-local session to cloud when it crosses the operating point (`--router-struggle`, one of `p50|p70|p80|p90|p95`).
 - **Sticky hold** — a cloud hold persists only across agent tool-loop (`ToolResult`) continuations
   (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
   chat returns to local.
 
-Cloud candidates are configured with `--router-cloud-models` (e.g. `alibaba-token-plan/qwen4-max`,
-or `openrouter/anthropic/claude-opus-4.6`); endpoints and pricing are resolved via
-[`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
-`https://host/v1#model` form. There is a **single cloud lane**, assumed frontier-capable: the
-first-configured model is the escalation target for both intake spill and struggle observation.
-Legacy `standard=`/`frontier=` prefixes are accepted but no longer split routing. Bare `--router`
-stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
+The cloud escalation target is configured with `--router-cloud` (e.g. `alibaba-token-plan/qwen4-max`,
+`openrouter/anthropic/claude-opus-4.6`, or `auto` to detect from env keys); endpoints and pricing are
+resolved via [`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
+`https://host/v1#model` form. There is a **single cloud lane**, assumed frontier-capable: that one
+model is the escalation target for both intake spill and struggle observation. Omit `--router-cloud`
+for local-only serving. Spillover is **protocol-matched**: an OpenAI Chat
 request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses`
 endpoint (native OpenAI / OpenRouter), and an Anthropic Messages request to an Anthropic-native
 endpoint. Each ingress protocol decides only against cloud candidates that natively speak it; a

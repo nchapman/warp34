@@ -23,22 +23,20 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, Tier, build_intake_request, decide_cascade, extract_reasoning,
+    CascadeInput, IntakeAssessor, Lane, build_intake_request, decide_cascade, extract_reasoning,
     is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
 };
 use input::{
     ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
-    serialize_request,
 };
 use lexical::StruggleModel;
 use policy::{
-    CloudCandidate, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
-    is_local_only_cloud_filter, remote_tier_label, resolve_cloud_candidates_from_registry,
+    CloudCandidate, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision, is_local_only,
+    resolve_cloud_candidate,
 };
 use proxy::UpstreamProxy;
 use registry::ModelsDevRegistry;
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -50,7 +48,9 @@ pub const DEFAULT_STRUGGLE_OPERATING_POINT: &str = "p80";
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {
-    pub cloud_model_filter: Vec<String>,
+    /// The single cloud escalation target (`provider/model`, `https://host/v1#model`, or `auto`).
+    /// `None` (or `none`/`local`) means local-only — no cloud spillover.
+    pub cloud_model: Option<String>,
     /// User-configured base reasoning effort honored for local turns.
     pub local_base_effort: String,
     pub offline: bool,
@@ -312,6 +312,28 @@ fn proto_index(protocol: ApiProtocol) -> usize {
     }
 }
 
+/// Ingress protocols with their operator-facing names, for startup routability checks.
+const INGRESS_PROTOCOLS: [(ApiProtocol, &str); 3] = [
+    (ApiProtocol::OpenAiChat, "Chat"),
+    (ApiProtocol::OpenAiResponses, "Responses"),
+    (ApiProtocol::AnthropicMessages, "Anthropic"),
+];
+
+/// Splits the ingress protocols into those that can spill to `c` and those that would stay
+/// local (the endpoint speaks neither natively nor through its compat bridge).
+fn routable_protocols(c: &CloudCandidate) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut speaks = Vec::new();
+    let mut stays_local = Vec::new();
+    for (proto, name) in INGRESS_PROTOCOLS {
+        if UpstreamProxy::is_routable(&c.endpoint, c.fallback_endpoint.as_ref(), proto) {
+            speaks.push(name);
+        } else {
+            stays_local.push(name);
+        }
+    }
+    (speaks, stays_local)
+}
+
 impl CascadeRouter {
     pub fn load(cfg: CascadeRouterConfig) -> Result<Self, String> {
         // Fail fast on an invalid local effort: it is forwarded verbatim into every local turn.
@@ -322,14 +344,77 @@ impl CascadeRouter {
         };
         crate::server::validate_reasoning_effort(&local_base_effort)
             .map_err(|e| format!("invalid router local_base_effort: {e}"))?;
-        let cloud_candidates = if is_local_only_cloud_filter(&cfg.cloud_model_filter) {
-            Vec::new()
-        } else {
-            let registry = ModelsDevRegistry::load_cached_or_fetch_with_options(cfg.offline);
-            resolve_cloud_candidates_from_registry(&registry, &cfg.cloud_model_filter, |var| {
-                std::env::var(var).ok()
-            })?
+        let env_lookup = |var: &str| std::env::var(var).ok();
+        let cloud_candidate = match cfg.cloud_model.as_deref() {
+            Some(spec) if !is_local_only(spec) => {
+                let registry = ModelsDevRegistry::load_cached_or_fetch_with_options(cfg.offline);
+                if spec.trim().eq_ignore_ascii_case("auto") {
+                    // Auto: among the priority-ordered default specs that resolve, pick the one
+                    // with the widest ingress coverage (tie-break: frontier-first order), so a
+                    // narrow Anthropic-only endpoint never silently disarms Chat spillover when a
+                    // Chat-capable candidate is available. A later spec's failure must not abort
+                    // startup when an earlier candidate is usable.
+                    let mut picked: Option<(usize, CloudCandidate)> = None;
+                    for raw in registry.default_model_candidates_for_env(env_lookup) {
+                        match resolve_cloud_candidate(&registry, &raw, env_lookup) {
+                            Ok(Some(c)) => {
+                                let coverage = routable_protocols(&c).0.len();
+                                if coverage == 0 {
+                                    eprintln!(
+                                        "[warp34-cascade] skipping auto-selected `{raw}`: endpoint ({}) speaks no supported ingress API",
+                                        c.endpoint.base_url
+                                    );
+                                    continue;
+                                }
+                                if picked.as_ref().is_none_or(|(cov, _)| coverage > *cov) {
+                                    picked = Some((coverage, c));
+                                }
+                                if coverage == INGRESS_PROTOCOLS.len() {
+                                    break; // full coverage — nothing better exists
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!("[warp34-cascade] skipping auto-selected `{raw}`: {e}");
+                            }
+                        }
+                    }
+                    let picked = picked.map(|(_, c)| c);
+                    if picked.is_none() {
+                        return Err(
+                            "--router-cloud auto found no usable cloud model: set a provider API key \
+                             (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY, OPENAI_API_KEY, \
+                             DEEPSEEK_API_KEY) or pass an explicit provider/model"
+                                .to_string(),
+                        );
+                    }
+                    picked
+                } else {
+                    resolve_cloud_candidate(&registry, spec, env_lookup)?
+                }
+            }
+            _ => None,
         };
+        // Spillover is protocol-matched: fail fast only when the cloud endpoint can serve NO
+        // ingress protocol; partial coverage is a loud warning, not an error.
+        if let Some(c) = &cloud_candidate {
+            let (speaks, stays_local) = routable_protocols(c);
+            if speaks.is_empty() {
+                return Err(format!(
+                    "cloud model `{}` resolves to an endpoint ({}) that speaks none of the supported ingress APIs (OpenAI Chat, OpenAI Responses, Anthropic Messages); configure an endpoint warp34 can forward to",
+                    c.name, c.endpoint.base_url
+                ));
+            }
+            if !stays_local.is_empty() {
+                eprintln!(
+                    "[warp34-cascade] WARNING: cloud model `{}` speaks {} only; {} ingress will stay local (escalation disabled for those APIs)",
+                    c.wire,
+                    speaks.join("/"),
+                    stays_local.join("/")
+                );
+            }
+        }
+        let cloud_candidates: Vec<CloudCandidate> = cloud_candidate.into_iter().collect();
         let proxy = if cloud_candidates.is_empty() {
             None
         } else {
@@ -387,7 +472,7 @@ impl CascadeRouter {
                     .collect();
                 points.sort_unstable();
                 return Err(format!(
-                    "invalid --router-struggle-operating-point `{}`: expected one of {}",
+                    "invalid --router-struggle `{}`: expected one of {}",
                     cfg.struggle_operating_point,
                     points.join(", ")
                 ));
@@ -427,11 +512,11 @@ impl CascadeRouter {
             .collect()
     }
 
-    /// Whether every cloud spillover candidate accepts image input. The router
-    /// model card only advertises vision when the local model *and* all cloud
-    /// targets support it — otherwise a spilled image request would be silently
+    /// Whether the cloud spillover candidate accepts image input. The router
+    /// model card only advertises vision when the local model *and* the cloud
+    /// target support it — otherwise a spilled image request would be silently
     /// rewritten to a text placeholder by the proxy. Vacuously true with no
-    /// cloud candidates (local-only cascade).
+    /// cloud candidate (local-only cascade).
     pub fn cloud_all_support_image(&self) -> bool {
         self.cloud_candidates
             .iter()
@@ -447,7 +532,7 @@ impl CascadeRouter {
             .iter()
             .map(|c| {
                 let prov = c.endpoint.provider_id.as_str();
-                let tier = remote_tier_label(c.slot);
+                let tier = c.tier_label;
                 let price = c
                     .price_override
                     .map(|p| format!(" ${:.2}/${:.2}", p[0], p[3]))
@@ -466,13 +551,12 @@ impl CascadeRouter {
         self.proxy.as_ref()
     }
 
-    /// Cascade routing: intake capability tier (in-process workhorse self-assessment on the
+    /// Cascade routing: intake capability lane (in-process workhorse self-assessment on the
     /// task-start turn) + lexical struggle observation over exposed reasoning.
     pub async fn route_serialized(
         &self,
         protocol: ApiProtocol,
         canonical: SerializedCascadeInput,
-        _warm_local_kv: bool,
         allow_cloud: bool,
         session_key: Option<&str>,
         t0: std::time::Instant,
@@ -525,7 +609,7 @@ impl CascadeRouter {
             && is_trivial_acknowledgment(&task_text)
             && (!cloud_held || !is_affirmation(&task_text));
         let (intake_tier, intake_confidence) = if trivial_local {
-            (Some(Tier::Local), None)
+            (Some(Lane::Local), None)
         } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
@@ -564,7 +648,7 @@ impl CascadeRouter {
         if trivial_local {
             decision.basis = RoutingBasis::CascadeTrivialLocal;
         }
-        decision.intake_tier = intake_tier.map(Tier::label);
+        decision.intake_tier = intake_tier.map(Lane::label);
         decision.intake_confidence = intake_confidence;
         decision.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.metrics.record(&decision);
@@ -586,23 +670,6 @@ impl CascadeRouter {
             };
             holds.insert(session_key.to_string(), target);
         }
-    }
-
-    /// Serialize a request and run the cascade decision.
-    pub async fn route(
-        &self,
-        protocol: ApiProtocol,
-        body: &Value,
-        warm_local_kv: bool,
-    ) -> Result<RoutingDecision, String> {
-        let t0 = std::time::Instant::now();
-        let body_clone = body.clone();
-        let canonical =
-            tokio::task::spawn_blocking(move || serialize_request(protocol, &body_clone))
-                .await
-                .map_err(|e| format!("cascade serialize join error: {e}"))?;
-        self.route_serialized(protocol, canonical, warm_local_kv, true, None, t0)
-            .await
     }
 }
 
@@ -672,7 +739,7 @@ mod tests {
     #[test]
     fn struggle_operating_point_validated_and_selects_threshold() {
         let base = || CascadeRouterConfig {
-            cloud_model_filter: vec![],
+            cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
             struggle_model_path: None,
@@ -696,10 +763,10 @@ mod tests {
     }
 
     #[test]
-    fn router_image_capability_requires_every_cloud_candidate() {
+    fn router_image_capability_follows_the_cloud_candidate() {
         use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
         let mut router = CascadeRouter::load(CascadeRouterConfig {
-            cloud_model_filter: vec![],
+            cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
             struggle_model_path: None,
@@ -710,7 +777,7 @@ mod tests {
         // Local-only cascade: no spill targets, so nothing constrains vision.
         assert!(router.cloud_all_support_image());
         let candidate = |supports_image: bool| CloudCandidate {
-            slot: 0,
+            tier_label: "standard",
             name: "cloud".to_string(),
             wire: "cloud".to_string(),
             endpoint: ProviderEndpoint {
@@ -729,15 +796,15 @@ mod tests {
         };
         router.cloud_candidates = vec![candidate(true)];
         assert!(router.cloud_all_support_image());
-        // One text-only spill target is enough to withhold image advertisement.
-        router.cloud_candidates.push(candidate(false));
+        // A text-only spill target is enough to withhold image advertisement.
+        router.cloud_candidates = vec![candidate(false)];
         assert!(!router.cloud_all_support_image());
     }
 
     #[tokio::test]
     async fn trivial_fast_path_respects_cloud_hold_and_attachments() {
         let router = CascadeRouter::load(CascadeRouterConfig {
-            cloud_model_filter: vec![],
+            cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
             struggle_model_path: None,
@@ -761,7 +828,6 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 ack(),
-                false,
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -781,7 +847,6 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 ack(),
-                false,
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -806,7 +871,6 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 thanks,
-                false,
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -827,7 +891,6 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 img,
-                false,
                 true,
                 Some("sess"),
                 std::time::Instant::now(),

@@ -39,7 +39,7 @@ pub struct ServeOptions {
     pub reasoning_effort_budget: bool,
     /// Request routing policy when serving multiple data-parallel (`--dp > 1`) replicas.
     pub dp_routing: crate::dp_router::DpRoutingPolicy,
-    /// Optional native cascade hybrid local/cloud router (`--router`).
+    /// Optional native cascade hybrid local/cloud router (`--router-cloud`).
     pub cascade_router: Option<std::sync::Arc<crate::cascade_router::CascadeRouter>>,
 }
 

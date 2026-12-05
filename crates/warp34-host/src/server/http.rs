@@ -1605,14 +1605,7 @@ impl OpenAiServerState {
             .as_deref()
             .or(affinity.record_after_select_key.as_deref());
         let decision = match router
-            .route_serialized(
-                protocol,
-                canonical,
-                warm_local_kv,
-                !force_local,
-                session_key,
-                t0,
-            )
+            .route_serialized(protocol, canonical, !force_local, session_key, t0)
             .await
         {
             Ok(d) => d,

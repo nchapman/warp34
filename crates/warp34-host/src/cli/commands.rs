@@ -1730,21 +1730,14 @@ pub(crate) fn run_serve(
     // loaded — intake self-assessment runs on the served workhorse's in-process decision readout
     // and observation is the GPU-free lexical struggle scorer.
     let mut router_banner: Option<String> = None;
-    if serve.router_model.is_some() || !serve.router_cloud_models.is_empty() {
-        if let Some(p) = serve.router_policy.as_deref()
-            && !p.trim().eq_ignore_ascii_case("cascade")
-        {
-            return Err(format!(
-                "invalid --router-policy `{p}`: the P(pass) policies were removed; only `cascade` is supported"
-            ));
-        }
+    if let Some(cloud_spec) = serve.router_cloud.as_deref() {
         let struggle_point = serve
-            .router_struggle_operating_point
+            .router_struggle
             .clone()
             .unwrap_or_else(|| crate::cascade_router::DEFAULT_STRUGGLE_OPERATING_POINT.to_string());
         let router = crate::cascade_router::CascadeRouter::load(
             crate::cascade_router::CascadeRouterConfig {
-                cloud_model_filter: serve.router_cloud_models.clone(),
+                cloud_model: Some(cloud_spec.to_string()),
                 local_base_effort: serve
                     .options
                     .reasoning_effort
@@ -1757,7 +1750,7 @@ pub(crate) fn run_serve(
             },
         )?;
         router_banner = Some(format!(
-            "experimental; model=\"{model}-router\", policy=cascade, struggle={struggle_point}, cloud={}",
+            "model=\"{model}-router\", struggle={struggle_point}, cloud={}",
             router.cloud_summary(),
         ));
         serve.options.cascade_router = Some(std::sync::Arc::new(router));

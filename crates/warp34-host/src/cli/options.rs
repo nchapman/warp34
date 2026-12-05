@@ -174,11 +174,9 @@ Serving Options (warp34 serve):
   --reasoning-budget-message <text>   Transition text injected before </think> on budget exhaustion ("" for none)
   --no-reasoning-effort-budget        Disable automatic OpenRouter % thinking caps (minimal=10%, low=20%,
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
-  --router                            Enable the native cascade router, experimental (local/cloud intake + lexical struggle observation)
-  --router-policy <policy>            Routing policy: cascade (the only policy; local/cloud intake + lexical observation)
-  --router-cloud-models <csv|auto|none> Cloud models as provider/model, openrouter/vendor/model, or https://host/v1#model (default: none = local-only; auto = detect from env keys). Single cloud lane, assumed frontier-capable; the first model is the escalation target. Legacy standard=/frontier= prefixes are accepted but do not split routing.
+  --router-cloud <model|auto>         Enable the local/cloud cascade router with this single cloud escalation target (provider/model, openrouter/vendor/model, https://host/v1#model, or auto = detect from env keys). Omit (or pass none/local) for local-only. The local workhorse handles most turns; only tasks that exceed it (or an escalation rule) spill to cloud.
   --router-escalate <rule>            Natural-language escalation rule appended to intake (repeatable), e.g. "send all cuda coding to cloud". Overrides the local-first default for matching tasks.
-  --router-struggle-operating-point <p50|p70|p80|p90|p95> Lexical observation escalation aggressiveness (default: p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
+  --router-struggle <p50|p70|p80|p90|p95> Lexical struggle escalation operating point (default p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
 
 Generation & Chat Options (warp34 chat / generate):
   -p, --prompt <text>                 Prompt text (omit in terminal with `warp34 chat` for interactive REPL)
@@ -299,11 +297,9 @@ pub(crate) struct ServeCliConfig {
     pub(crate) model_name: Option<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) api_key_env: Option<String>,
-    pub(crate) router_model: Option<String>,
-    pub(crate) router_policy: Option<String>,
-    pub(crate) router_cloud_models: Vec<String>,
+    pub(crate) router_cloud: Option<String>,
     pub(crate) router_escalate: Vec<String>,
-    pub(crate) router_struggle_operating_point: Option<String>,
+    pub(crate) router_struggle: Option<String>,
     pub(crate) used: bool,
     pub(crate) rejected: Option<String>,
 }
@@ -391,34 +387,27 @@ impl ServeCliConfig {
             self.options.reasoning_budget_message = Some(value);
             return Ok(true);
         }
-        if flag == "--router" {
-            self.used = true;
-            // Pure flag: never consume the following token, so a positional model placed after
-            // `--router` is served rather than silently swallowed in favor of the default checkpoint.
-            self.router_model = Some("cascade".to_string());
-            return Ok(true);
-        }
-        if flag == "--router-policy" {
+        if flag == "--router-cloud" {
             self.used = true;
             *i += 1;
             let value = args
                 .get(*i)
                 .cloned()
-                .ok_or_else(|| "missing --router-policy value".to_string())?;
-            self.router_policy = Some(value);
-            return Ok(true);
-        }
-        if flag == "--router-cloud-models" {
-            self.used = true;
-            *i += 1;
-            let raw = args
-                .get(*i)
-                .ok_or_else(|| "missing --router-cloud-models value".to_string())?;
-            self.router_cloud_models = raw
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+                .ok_or_else(|| "missing --router-cloud value".to_string())?;
+            let spec = value.trim().to_string();
+            if spec.is_empty() || spec.starts_with('-') {
+                return Err(
+                    "--router-cloud requires a model spec (provider/model, https://host/v1#model, or auto)"
+                        .to_string(),
+                );
+            }
+            if spec.contains(',') {
+                return Err(
+                    "--router-cloud takes a single cloud model; the plural --router-cloud-models CSV form was removed"
+                        .to_string(),
+                );
+            }
+            self.router_cloud = Some(spec);
             return Ok(true);
         }
         if flag == "--router-escalate" {
@@ -434,14 +423,14 @@ impl ServeCliConfig {
             }
             return Ok(true);
         }
-        if flag == "--router-struggle-operating-point" {
+        if flag == "--router-struggle" {
             self.used = true;
             *i += 1;
             let value = args
                 .get(*i)
                 .cloned()
-                .ok_or_else(|| "missing --router-struggle-operating-point value".to_string())?;
-            self.router_struggle_operating_point = Some(value);
+                .ok_or_else(|| "missing --router-struggle value".to_string())?;
+            self.router_struggle = Some(value);
             return Ok(true);
         }
         if !matches!(
