@@ -57,10 +57,12 @@ The 22 section numbers are stable inventory references. Readiness IDs group thei
   * Streaming Anthropic SSE event format (`message_start`, `content_block_start`, `content_block_delta`, `message_delta`, `message_stop`) with typed tool use IDs (`toolu_*`).
   * Dedicated token count endpoint: `POST /v1/messages/count_tokens`.
 * **Cascade Local/Cloud Router (`--router`, experimental):**
-  * In-process router with no extra GPU model: the loaded workhorse self-assesses a capability tier
-    (`LOCAL`/`STANDARD`/`FRONTIER`) at each task boundary via its in-process decision readout, and a
-    GPU-free lexical struggle scorer escalates a held-local session to cloud when it crosses the
-    operating point (`--router-struggle-operating-point p50|p70|p80|p90|p95`). Pure pleasantries stay local via a
+  * In-process router with no extra GPU model: the loaded workhorse self-assesses a routing lane
+    (`LOCAL`/`CLOUD`) at each task boundary via its in-process decision readout (local-biased; the
+    workhorse covers most coding work), and a GPU-free lexical struggle scorer escalates a held-local
+    session to cloud when it crosses the operating point (`--router-struggle-operating-point p50|p70|p80|p90|p95`).
+    Natural-language escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
+    override the default for matching tasks. Pure pleasantries stay local via a
     fast path (`cascade_trivial_local`), and a cloud hold is sticky only across agent tool-loop turns.
   * Protocol-matched spillover: Chat / Responses / Anthropic ingress each spill only to cloud endpoints
     that natively speak that API (`--router-cloud-models`, resolved via `models.dev`); a cross-protocol

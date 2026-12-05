@@ -555,7 +555,7 @@ mod tests {
             reasoning_effort: "medium".into(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 5.14159,
-            intake_tier: Some("STANDARD"),
+            intake_tier: Some("CLOUD"),
             intake_confidence: Some(0.8123456),
         };
         let row = cascade_route_record(
@@ -580,7 +580,7 @@ mod tests {
         assert!(row["cloud_model"].is_null());
         assert_eq!(row["basis"], "cascade_local");
         assert_eq!(row["struggle_score"], 0.5657);
-        assert_eq!(row["intake_tier"], "STANDARD");
+        assert_eq!(row["intake_tier"], "CLOUD");
         assert_eq!(row["intake_confidence"], 0.8123);
         assert_eq!(row["turn_event"], "tool_result");
         assert_eq!(row["turn_count"], 2);

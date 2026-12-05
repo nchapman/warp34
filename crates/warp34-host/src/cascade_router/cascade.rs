@@ -3,8 +3,10 @@
 //! Replaces the `P(pass)`/question-head decision (validated unfaithful for struggle
 //! observation) with two validated signals:
 //! - **Intake** (`TurnEvent::TaskStart`): the loaded workhorse self-assesses the task via its
-//!   own in-process decision readout (`/v1/decisions` semantics) into a capability tier
-//!   `LOCAL` / `STANDARD` / `FRONTIER`. No extra model, no HTTP.
+//!   own in-process decision readout (`/v1/decisions` semantics) into a routing lane
+//!   `LOCAL` / `CLOUD`. No extra model, no HTTP. User escalation rules (natural-language
+//!   one-liners) are appended to the readout so a specific use case ("send all CUDA coding to
+//!   cloud") just works.
 //! - **Observation** (continuing turns): the GPU-free [`lexical`](super::lexical) struggle
 //!   scorer over exposed reasoning escalates a held-local session to cloud when off-track.
 //!
@@ -21,7 +23,6 @@ use serde_json::{Value, json};
 use super::input::{CascadeRoleBlock, TurnEvent};
 use super::policy::{
     CloudCandidate, CloudRouteTarget, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
-    remote_tier_label,
 };
 
 /// In-process intake assessor: runs the loaded model's decision readout over a `/v1/decisions`
@@ -30,55 +31,51 @@ use super::policy::{
 pub type IntakeFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 pub type IntakeAssessor = Arc<dyn Fn(Value) -> IntakeFuture + Send + Sync>;
 
-/// Capability tier chosen at intake. `LOCAL` keeps the workhorse; `STANDARD`/`FRONTIER` spill
-/// to the matching cloud archetype.
+/// Routing lane chosen at intake. `LOCAL` keeps the workhorse; `CLOUD` spills to the configured
+/// frontier-capable cloud model. The former `STANDARD`/`FRONTIER` split collapsed into a single
+/// cloud lane: the local workhorse now covers that whole capability range, so the only boundary
+/// worth drawing is local vs genuinely-beyond-local (a real capability cliff, not a plateau).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
     Local,
-    Standard,
-    Frontier,
+    Cloud,
 }
 
 impl Tier {
     pub fn parse(label: &str) -> Option<Self> {
         match label.trim().to_ascii_uppercase().as_str() {
             "LOCAL" => Some(Self::Local),
-            "STANDARD" => Some(Self::Standard),
-            "FRONTIER" => Some(Self::Frontier),
+            // Legacy 3-tier labels map onto the single cloud lane.
+            "CLOUD" | "STANDARD" | "FRONTIER" => Some(Self::Cloud),
             _ => None,
         }
     }
 
-    fn cloud_label(self) -> Option<&'static str> {
-        match self {
-            Self::Local => None,
-            Self::Standard => Some("standard"),
-            Self::Frontier => Some("frontier"),
-        }
-    }
-
-    /// Uppercase tier label for routing logs/telemetry.
+    /// Uppercase lane label for routing logs/telemetry.
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "LOCAL",
-            Self::Standard => "STANDARD",
-            Self::Frontier => "FRONTIER",
+            Self::Cloud => "CLOUD",
         }
     }
 }
 
-/// The intake question: the workhorse picks the cheapest capable tier for the task. Mirrors the
-/// validated `TIERS` prompt (capability + specialization, conservative calibration).
-const TIERS_PROMPT: &str = "You are a routing assessor for a local-first coding agent. Choose the \
-cheapest capability tier that can reliably solve the user's task.\n\
-LOCAL: a small local model can handle it — routine edits, simple bugs, well-scoped questions, \
-standard library usage.\n\
-STANDARD: needs a stronger model — multi-file reasoning, subtle bugs, framework internals, \
-non-trivial design.\n\
-FRONTIER: needs a top frontier model — hard long-horizon problems, deep specialization, \
-research-grade difficulty.\n\
-Be conservative: when genuinely uncertain between two tiers, pick the higher one. Answer with \
-the single tier label.";
+/// The intake question: the workhorse decides whether it can handle the task (LOCAL) or it
+/// genuinely needs the frontier-capable cloud model (CLOUD). Local-biased by design — the local
+/// workhorse punches into what used to be "standard" territory, and the lexical struggle
+/// observation is the safety net that escalates a local session that goes off-track, so intake
+/// should only spill work that clearly exceeds the local model.
+const LOCAL_CLOUD_PROMPT: &str = "You are a routing assessor for a local-first coding agent. \
+Decide whether the LOCAL workhorse can handle the user's task well, or whether it genuinely needs \
+the CLOUD model.\n\
+LOCAL: the capable local workhorse model running on this machine. It handles the vast majority of \
+coding work well — routine to complex edits, multi-file changes, debugging, UI/layout work, \
+well-scoped features, common framework and library usage, and continuing an in-progress task.\n\
+CLOUD: a frontier-capable cloud model. Choose it only when the task genuinely exceeds the local \
+workhorse — the hardest long-horizon problems, deep specialization, research-grade difficulty — \
+or when a user escalation rule below applies.\n\
+Default to LOCAL. Only choose CLOUD when the task clearly exceeds the local model or an escalation \
+rule matches. Answer with the single label LOCAL or CLOUD.";
 
 /// Max chars of the prior assistant response carried into intake as context (tail-preserved) so a
 /// referential follow-up resolves without bloating the readout prompt.
@@ -86,14 +83,24 @@ const PRIOR_CONTEXT_CHARS: usize = 2000;
 /// Cap on the new user request fed to the intake readout. The task statement leads, so the head
 /// is kept; a pasted file beyond this bound is left to the serving path, not the tier readout.
 const TASK_CONTEXT_CHARS: usize = 8000;
+/// Total char budget for the user escalation-rule block appended to the intake readout. Bounded
+/// like the task/prior context so an oversized operator policy cannot overflow the readout — which
+/// would silently fall back to local and drop the very escalation the operator requested.
+const ESCALATE_RULES_CHARS: usize = 2000;
 
 /// Build the in-process `/v1/decisions` intake request for the NEW user request, optionally with
 /// the prior assistant response as context. Uses the adapter's `context` + `decisions` shape (a
-/// `choice` question over the three tiers). The question assesses the new request, not the prior
-/// turn, so a complex prior answer does not anchor a trivial follow-up toward cloud. Both inputs
-/// are serialized role-block parts; they are unwrapped to plain text (JSON markup would otherwise
-/// dominate the readout) and bounded so a pasted file keeps the readout prompt small.
-pub fn build_intake_request(task_text: &str, prior_assistant: Option<&str>) -> Value {
+/// `choice` question over the two lanes). The question assesses the new request, not the prior
+/// turn, so a complex prior answer does not anchor a trivial follow-up toward cloud; a referential
+/// follow-up ("continue", "do that") is resolved against the prior response to recover the actual
+/// task. User escalation rules are appended as override directives the assessor applies verbatim.
+/// Both inputs are serialized role-block parts; they are unwrapped to plain text (JSON markup
+/// would otherwise dominate the readout) and bounded so a pasted file keeps the readout small.
+pub fn build_intake_request(
+    task_text: &str,
+    prior_assistant: Option<&str>,
+    escalate_rules: &[String],
+) -> Value {
     let task = head_truncate(&plain_text(task_text), TASK_CONTEXT_CHARS);
     let context = match prior_assistant
         .map(|s| tail_truncate(&plain_text(s), PRIOR_CONTEXT_CHARS))
@@ -104,15 +111,41 @@ pub fn build_intake_request(task_text: &str, prior_assistant: Option<&str>) -> V
         ),
         None => task,
     };
+    let mut instructions = format!(
+        "{LOCAL_CLOUD_PROMPT}\nAssess the NEW user request; any prior assistant response is context \
+only, not the task to route. If the request is referential (\"continue\", \"yep\", \"do that\"), \
+resolve it against the prior response to determine the actual task, then assess that task. Which \
+lane handles it well: LOCAL or CLOUD?"
+    );
+    if !escalate_rules.is_empty() {
+        let mut block = String::from(
+            "\n\nUser escalation rules — these override the default; apply them exactly:\n",
+        );
+        for rule in escalate_rules {
+            let rule = rule.trim();
+            if !rule.is_empty() {
+                block.push_str("- ");
+                block.push_str(rule);
+                block.push('\n');
+            }
+        }
+        if block.chars().count() > ESCALATE_RULES_CHARS {
+            eprintln!(
+                "[warp34-cascade] escalation rules exceed {ESCALATE_RULES_CHARS} chars; truncating \
+                 (oversized rules may not apply)"
+            );
+            block = block.chars().take(ESCALATE_RULES_CHARS).collect();
+            block.push('…');
+        }
+        instructions.push_str(&block);
+    }
     json!({
         "context": context,
         "decisions": [{
             "id": "tier",
             "type": "choice",
-            "instructions": format!(
-                "{TIERS_PROMPT}\nAssess the NEW user request; any prior assistant response is context only, not the task to route. Which tier can handle the new request well? Choose the cheapest capable tier."
-            ),
-            "options": ["LOCAL", "STANDARD", "FRONTIER"]
+            "instructions": instructions,
+            "options": ["LOCAL", "CLOUD"]
         }]
     })
 }
@@ -425,20 +458,11 @@ fn cloud_decision(
     }
 }
 
-/// Pick the cloud candidate matching a tier label (falls back to the first candidate).
-fn candidate_for_tier<'a>(
-    candidates: &'a [CloudCandidate],
-    label: &str,
-) -> Option<&'a CloudCandidate> {
-    candidates
-        .iter()
-        .find(|c| remote_tier_label(c.slot) == label)
-        .or_else(|| candidates.first())
-}
-
-/// Pure cascade decision. Order: sticky cloud hold (tool-loop continuations only) -> intake tier
+/// Pure cascade decision. Order: sticky cloud hold (tool-loop continuations only) -> intake lane
 /// (task boundaries) -> observation escalation -> default local. A cloud hold is never downgraded
 /// mid-task, but a new human turn re-runs intake and may route a trivial follow-up back to local.
+/// There is a single cloud lane: both intake spill and struggle escalation target the primary
+/// (first-configured) cloud candidate, which is assumed frontier-capable.
 pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
     // Sticky cloud hold: stay on the held cloud model for the rest of a task (agent tool-loop
     // continuations). A new human turn (TaskStart/UserMessage) re-runs intake instead, so a trivial
@@ -450,12 +474,12 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
     {
         return cloud_decision(input, cand, RoutingBasis::SessionHeld);
     }
-    // Intake: the assessor's tier sets the starting lane.
+    // Intake: the assessor's lane sets the starting point.
     if let Some(tier) = input.intake_tier {
-        match tier.cloud_label() {
-            None => return local_decision(input, RoutingBasis::CascadeIntakeLocal),
-            Some(label) => {
-                if let Some(cand) = candidate_for_tier(input.cloud_candidates, label) {
+        match tier {
+            Tier::Local => return local_decision(input, RoutingBasis::CascadeIntakeLocal),
+            Tier::Cloud => {
+                if let Some(cand) = input.cloud_candidates.first() {
                     return cloud_decision(input, cand, RoutingBasis::CascadeIntakeCloud);
                 }
                 return local_decision(input, RoutingBasis::CascadeIntakeLocal);
@@ -464,8 +488,7 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
     }
     // Observation: a held-local (or continuing) session escalates when struggle crosses the bar.
     let struggling = input.struggle_score >= input.struggle_threshold;
-    if struggling && !input.cloud_candidates.is_empty() {
-        let cand = candidate_for_tier(input.cloud_candidates, "standard").unwrap();
+    if struggling && let Some(cand) = input.cloud_candidates.first() {
         return cloud_decision(input, cand, RoutingBasis::CascadeObservationSpill);
     }
     let basis = if matches!(input.held_target, Some(HeldTarget::Local)) {
@@ -513,29 +536,27 @@ mod tests {
     }
 
     #[test]
-    fn tier_parse_and_intake_response() {
+    fn lane_parse_and_intake_response() {
         assert_eq!(Tier::parse("local"), Some(Tier::Local));
-        assert_eq!(Tier::parse(" FRONTIER "), Some(Tier::Frontier));
+        assert_eq!(Tier::parse(" CLOUD "), Some(Tier::Cloud));
+        // Legacy 3-tier labels collapse onto the single cloud lane.
+        assert_eq!(Tier::parse("STANDARD"), Some(Tier::Cloud));
+        assert_eq!(Tier::parse("FRONTIER"), Some(Tier::Cloud));
         assert_eq!(Tier::parse("bogus"), None);
-        let resp = json!({"answers": {"tier": {"probabilities": {"LOCAL": 0.1, "STANDARD": 0.8, "FRONTIER": 0.1}}}});
-        assert_eq!(parse_intake_tier(&resp), Some(Tier::Standard));
-        let gen_resp = json!({"answers": {"tier": {"noul": "FRONTIER"}}});
-        assert_eq!(parse_intake_tier(&gen_resp), Some(Tier::Frontier));
-        let choice = json!({"answers": {"tier": {"type": "choice", "choice": "STANDARD", "probabilities": {"LOCAL": 0.07, "STANDARD": 0.9, "FRONTIER": 0.03}}}});
-        assert_eq!(parse_intake_tier(&choice), Some(Tier::Standard));
+        let resp = json!({"answers": {"tier": {"probabilities": {"LOCAL": 0.2, "CLOUD": 0.8}}}});
+        assert_eq!(parse_intake_tier(&resp), Some(Tier::Cloud));
+        let gen_resp = json!({"answers": {"tier": {"noul": "CLOUD"}}});
+        assert_eq!(parse_intake_tier(&gen_resp), Some(Tier::Cloud));
+        let choice = json!({"answers": {"tier": {"type": "choice", "choice": "LOCAL", "probabilities": {"LOCAL": 0.9, "CLOUD": 0.1}}}});
+        assert_eq!(parse_intake_tier(&choice), Some(Tier::Local));
         assert_eq!(parse_intake_tier(&json!({})), None);
-        // Assessment carries the chosen tier's confidence (its probability; 1.0 only when absent).
-        assert_eq!(parse_intake_assessment(&resp), Some((Tier::Standard, 0.8)));
-        assert_eq!(
-            parse_intake_assessment(&gen_resp),
-            Some((Tier::Frontier, 1.0))
-        );
-        assert_eq!(
-            parse_intake_assessment(&choice),
-            Some((Tier::Standard, 0.9))
-        );
+        // Assessment carries the chosen lane's confidence (its probability; 1.0 only when absent).
+        assert_eq!(parse_intake_assessment(&resp), Some((Tier::Cloud, 0.8)));
+        assert_eq!(parse_intake_assessment(&gen_resp), Some((Tier::Cloud, 1.0)));
+        assert_eq!(parse_intake_assessment(&choice), Some((Tier::Local, 0.9)));
         assert_eq!(parse_intake_assessment(&json!({})), None);
-        assert_eq!(Tier::Standard.label(), "STANDARD");
+        assert_eq!(Tier::Cloud.label(), "CLOUD");
+        assert_eq!(Tier::Local.label(), "LOCAL");
     }
 
     #[test]
@@ -579,15 +600,17 @@ mod tests {
     }
 
     #[test]
-    fn intake_standard_spills_to_matching_cloud() {
-        // REMOTE_SONNET_SLOT=2 == standard, REMOTE_OPUS_SLOT=1 == frontier.
-        let cands = [cand(2, "std"), cand(1, "front")];
+    fn intake_cloud_spills_to_primary_cloud() {
+        // Single cloud lane: intake CLOUD targets the first-configured candidate regardless of slot.
+        // The first candidate here is frontier-slot (1); the removed tier matcher would have picked
+        // the standard-slot (2) candidate, so this discriminates first-configured from tier-matched.
+        let cands = [cand(1, "first"), cand(2, "second")];
         let mut input = base_input(&cands);
-        input.intake_tier = Some(Tier::Standard);
+        input.intake_tier = Some(Tier::Cloud);
         let d = decide_cascade(&input);
         match d.target {
-            RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
-            RouteTarget::Local => panic!("standard intake should spill"),
+            RouteTarget::Cloud(c) => assert_eq!(c.wire, "first"),
+            RouteTarget::Local => panic!("cloud intake should spill"),
         }
         assert_eq!(d.basis, RoutingBasis::CascadeIntakeCloud);
     }
@@ -650,7 +673,7 @@ mod tests {
         let mut input = base_input(&cands);
         input.event = TurnEvent::UserMessage;
         input.held_target = Some(&held);
-        input.intake_tier = Some(Tier::Standard);
+        input.intake_tier = Some(Tier::Cloud);
         let d = decide_cascade(&input);
         match d.target {
             RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
@@ -661,20 +684,50 @@ mod tests {
 
     #[test]
     fn intake_request_carries_truncated_prior_assistant_context() {
-        let req = build_intake_request("what is 2+2?", Some("Here is a complex refactor ..."));
+        let req = build_intake_request("what is 2+2?", Some("Here is a complex refactor ..."), &[]);
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.contains("[New user request]\nwhat is 2+2?"));
         assert!(ctx.contains("[Prior assistant response — context only]"));
         assert!(ctx.contains("complex refactor"));
         // No prior assistant -> context is just the new request.
-        let bare = build_intake_request("fix the bug", None);
+        let bare = build_intake_request("fix the bug", None, &[]);
         assert_eq!(bare["context"].as_str().unwrap(), "fix the bug");
         // Oversized prior response is tail-truncated to the bound.
         let long = "x".repeat(PRIOR_CONTEXT_CHARS + 500);
-        let trunc = build_intake_request("next", Some(&long));
+        let trunc = build_intake_request("next", Some(&long), &[]);
         let ctx = trunc["context"].as_str().unwrap();
         assert!(ctx.contains('…'));
         assert!(ctx.len() < long.len());
+    }
+
+    #[test]
+    fn intake_request_is_binary_and_carries_escalation_rules() {
+        // Binary lane options; no rules -> no escalation block.
+        let bare = build_intake_request("fix the bug", None, &[]);
+        assert_eq!(bare["decisions"][0]["options"], json!(["LOCAL", "CLOUD"]));
+        let instr = bare["decisions"][0]["instructions"].as_str().unwrap();
+        assert!(!instr.contains("User escalation rules"));
+        // User one-liners are appended as override directives the assessor applies.
+        let rules = vec![
+            "send all cuda coding to the frontier model".to_string(),
+            "  ".to_string(), // blank rules are dropped
+            "keep all UI work local".to_string(),
+        ];
+        let req = build_intake_request("optimize this kernel", None, &rules);
+        let instr = req["decisions"][0]["instructions"].as_str().unwrap();
+        assert!(instr.contains("User escalation rules"));
+        assert!(instr.contains("- send all cuda coding to the frontier model"));
+        assert!(instr.contains("- keep all UI work local"));
+        assert!(!instr.contains("-   "));
+        // An oversized rule block is bounded so it cannot overflow the readout and silently drop
+        // the escalation (fallback-to-local).
+        let huge = vec!["x".repeat(ESCALATE_RULES_CHARS + 500)];
+        let req = build_intake_request("task", None, &huge);
+        let instr = req["decisions"][0]["instructions"].as_str().unwrap();
+        assert!(instr.contains('…'));
+        assert!(
+            instr.chars().count() < LOCAL_CLOUD_PROMPT.chars().count() + ESCALATE_RULES_CHARS + 512
+        );
     }
 
     #[test]
@@ -754,7 +807,7 @@ mod tests {
             {"type": "text", "text": "prior answer"}
         ])
         .to_string();
-        let req = build_intake_request(&task, Some(&prior));
+        let req = build_intake_request(&task, Some(&prior), &[]);
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.contains("[New user request]\nFix the deletion cascade bug."));
         assert!(ctx.contains("[Prior assistant response"));
@@ -764,7 +817,7 @@ mod tests {
         );
         // The task is head-truncated so a pasted file cannot overflow the readout.
         let huge = "x".repeat(TASK_CONTEXT_CHARS + 500);
-        let req = build_intake_request(&huge, None);
+        let req = build_intake_request(&huge, None, &[]);
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.ends_with('…'));
         assert!(ctx.chars().count() <= TASK_CONTEXT_CHARS + 2);

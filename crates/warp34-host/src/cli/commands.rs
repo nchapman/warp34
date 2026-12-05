@@ -1753,6 +1753,7 @@ pub(crate) fn run_serve(
                 offline,
                 struggle_model_path: None,
                 struggle_operating_point: struggle_point.clone(),
+                escalate_rules: serve.router_escalate.clone(),
             },
         )?;
         router_banner = Some(format!(

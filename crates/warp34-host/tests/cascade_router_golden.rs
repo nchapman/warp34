@@ -148,16 +148,16 @@ fn cloud_candidate(slot: usize, wire: &str) -> CloudCandidate {
 
 #[test]
 fn cascade_intake_tier_routes_serialized_task() {
-    // A serialized task-start request feeds the cascade: a STANDARD intake tier spills to the
-    // matching cloud candidate; LOCAL stays local.
+    // A serialized task-start request feeds the cascade: a CLOUD intake lane spills to the
+    // primary (first-configured) cloud candidate; LOCAL stays local.
     let req = serde_json::json!({
         "messages": [{"role": "user", "content": "Refactor the parser across three modules."}]
     });
     let turn = serialize_request(ApiProtocol::OpenAiChat, &req);
     assert!(matches!(turn.event, TurnEvent::TaskStart));
     let cands = [cloud_candidate(2, "std"), cloud_candidate(1, "front")];
-    let standard = decide_cascade(&CascadeInput {
-        intake_tier: Some(Tier::Standard),
+    let cloud = decide_cascade(&CascadeInput {
+        intake_tier: Some(Tier::Cloud),
         struggle_score: 0.0,
         struggle_threshold: 0.53,
         event: turn.event,
@@ -165,11 +165,11 @@ fn cascade_intake_tier_routes_serialized_task() {
         cloud_candidates: &cands,
         local_base_effort: "high".to_string(),
     });
-    match standard.target {
+    match cloud.target {
         RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
-        RouteTarget::Local => panic!("STANDARD intake should spill to cloud"),
+        RouteTarget::Local => panic!("CLOUD intake should spill to cloud"),
     }
-    assert_eq!(standard.basis, RoutingBasis::CascadeIntakeCloud);
+    assert_eq!(cloud.basis, RoutingBasis::CascadeIntakeCloud);
 
     let local = decide_cascade(&CascadeInput {
         intake_tier: Some(Tier::Local),

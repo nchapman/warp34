@@ -174,9 +174,10 @@ Serving Options (warp34 serve):
   --reasoning-budget-message <text>   Transition text injected before </think> on budget exhaustion ("" for none)
   --no-reasoning-effort-budget        Disable automatic OpenRouter % thinking caps (minimal=10%, low=20%,
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
-  --router                            Enable the native cascade router, experimental (intake tier + lexical struggle observation)
-  --router-policy <policy>            Routing policy: cascade (the only policy; intake capability tier + lexical observation)
-  --router-cloud-models <csv|auto|none> Cloud models as provider/model, openrouter/vendor/model, https://host/v1#model, or standard=/frontier= (aliases: sonnet=/opus=) prefix (default: none = local-only; auto = detect from env keys)
+  --router                            Enable the native cascade router, experimental (local/cloud intake + lexical struggle observation)
+  --router-policy <policy>            Routing policy: cascade (the only policy; local/cloud intake + lexical observation)
+  --router-cloud-models <csv|auto|none> Cloud models as provider/model, openrouter/vendor/model, or https://host/v1#model (default: none = local-only; auto = detect from env keys). Single cloud lane, assumed frontier-capable; the first model is the escalation target. Legacy standard=/frontier= prefixes are accepted but do not split routing.
+  --router-escalate <rule>            Natural-language escalation rule appended to intake (repeatable), e.g. "send all cuda coding to cloud". Overrides the local-first default for matching tasks.
   --router-struggle-operating-point <p50|p70|p80|p90|p95> Lexical observation escalation aggressiveness (default: p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
 
 Generation & Chat Options (warp34 chat / generate):
@@ -301,6 +302,7 @@ pub(crate) struct ServeCliConfig {
     pub(crate) router_model: Option<String>,
     pub(crate) router_policy: Option<String>,
     pub(crate) router_cloud_models: Vec<String>,
+    pub(crate) router_escalate: Vec<String>,
     pub(crate) router_struggle_operating_point: Option<String>,
     pub(crate) used: bool,
     pub(crate) rejected: Option<String>,
@@ -417,6 +419,19 @@ impl ServeCliConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            return Ok(true);
+        }
+        if flag == "--router-escalate" {
+            self.used = true;
+            *i += 1;
+            let value = args
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| "missing --router-escalate value".to_string())?;
+            let rule = value.trim().to_string();
+            if !rule.is_empty() {
+                self.router_escalate.push(rule);
+            }
             return Ok(true);
         }
         if flag == "--router-struggle-operating-point" {

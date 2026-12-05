@@ -1811,6 +1811,38 @@ fn serve_cli_parses_router_struggle_operating_point() {
     );
 }
 
+#[test]
+fn serve_cli_parses_router_escalate_rules() {
+    let parse = |extra: &[&str]| -> ServeCliConfig {
+        let mut args: Vec<String> = vec!["serve".into(), "model".into()];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        let mut cfg = ServeCliConfig::default();
+        let mut i = 2;
+        while i < args.len() {
+            assert!(cfg.parse(&args, &mut i).unwrap(), "unparsed {}", args[i]);
+            i += 1;
+        }
+        cfg
+    };
+    assert!(parse(&[]).router_escalate.is_empty());
+    // Repeatable flag accumulates rules in order; blank rules are dropped.
+    let cfg = parse(&[
+        "--router-escalate",
+        "send all cuda coding to cloud",
+        "--router-escalate",
+        "   ",
+        "--router-escalate",
+        "keep all UI work local",
+    ]);
+    assert_eq!(
+        cfg.router_escalate,
+        vec![
+            "send all cuda coding to cloud".to_string(),
+            "keep all UI work local".to_string()
+        ]
+    );
+}
+
 #[cfg(feature = "cuda")]
 fn write_minimal_safetensors(path: &std::path::Path, tensor_name: &str) {
     let header =

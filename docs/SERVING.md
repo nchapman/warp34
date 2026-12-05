@@ -227,19 +227,25 @@ escalation thresholds may need tuning per model.
   (basis `cascade_trivial_local`); answer-shaped acks ("yes"/"ok") on a cloud-held session and
   tool/image-bearing turns are excluded so an in-flight cloud task is not blindly downgraded.
 - **Intake** — on each task boundary (the opening request or a new human turn) the loaded model
-  self-assesses a capability tier (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision
-  readout, using the latest user request with the prior assistant response as truncated context.
+  self-assesses a routing lane (`LOCAL`/`CLOUD`) via its own in-process decision readout, using the
+  latest user request with the prior assistant response as truncated context (a referential
+  follow-up like "continue" resolves against that prior response). The readout is local-biased: the
+  workhorse handles the vast majority of coding work, and only tasks that genuinely exceed it spill
+  to cloud. User escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
+  are natural-language one-liners appended to the readout that override the default for matching tasks.
 - **Observation** — a GPU-free lexical struggle scorer over exposed assistant reasoning escalates a
   held-local session to cloud when it crosses the operating point (`--router-struggle-operating-point`, one of `p50|p70|p80|p90|p95`).
 - **Sticky hold** — a cloud hold persists only across agent tool-loop (`ToolResult`) continuations
   (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
   chat returns to local.
 
-Cloud candidates are configured with `--router-cloud-models` (e.g.
-`openrouter/anthropic/claude-sonnet-4.6,openrouter/anthropic/claude-opus-4.6`, or
-`alibaba-token-plan/qwen3.8-max`); endpoints, pricing, and the `standard`/`frontier` tier are resolved
-via [`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
-`https://host/v1#model` form. Bare `--router` stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
+Cloud candidates are configured with `--router-cloud-models` (e.g. `alibaba-token-plan/qwen4-max`,
+or `openrouter/anthropic/claude-opus-4.6`); endpoints and pricing are resolved via
+[`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
+`https://host/v1#model` form. There is a **single cloud lane**, assumed frontier-capable: the
+first-configured model is the escalation target for both intake spill and struggle observation.
+Legacy `standard=`/`frontier=` prefixes are accepted but no longer split routing. Bare `--router`
+stays local-only (no cloud spend). Spillover is **protocol-matched**: an OpenAI Chat
 request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses`
 endpoint (native OpenAI / OpenRouter), and an Anthropic Messages request to an Anthropic-native
 endpoint. Each ingress protocol decides only against cloud candidates that natively speak it; a

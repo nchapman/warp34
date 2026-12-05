@@ -1,11 +1,12 @@
 //! Cascade router types and cloud-candidate resolution via the `models.dev` registry.
 //!
 //! The old `P(pass)` / Stage-1/2 / PII decision logic has been removed; routing is now
-//! the cascade (intake capability tier + lexical struggle observation, see [`super::cascade`]). What
+//! the cascade (intake local/cloud lane + lexical struggle observation, see [`super::cascade`]). What
 //! remains here is the routing target/decision vocabulary and the resolution of swappable cloud
-//! candidates into the two generalized remote tiers (`standard` / `frontier`). Tier inference is
-//! driven by explicit tier prefixes, model-ID tokens, and live `models.dev` pricing — no
-//! runtime catalog or GPU model is involved.
+//! candidates. Routing uses a single cloud lane (the first-configured candidate, assumed
+//! frontier-capable); the `standard`/`frontier` slot inferred below is pricing/capability metadata
+//! only, not a routing tier. Slot inference is driven by explicit tier prefixes, model-ID tokens,
+//! and live `models.dev` pricing — no runtime catalog or GPU model is involved.
 
 use super::registry::{
     ModelCapabilities, ModelsDevRegistry, ProviderEndpoint, WireDialect, infer_tier_from_prices,

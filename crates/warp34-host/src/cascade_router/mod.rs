@@ -1,9 +1,9 @@
 //! Native cascade local/cloud router for `warp34 serve`.
 //!
 //! Two validated signals replace the retired `P(pass)`/question-head router:
-//! - **Intake**: the loaded workhorse self-assesses the task's capability tier
-//!   (`LOCAL`/`STANDARD`/`FRONTIER`) via its own in-process decision readout — no extra model,
-//!   no HTTP.
+//! - **Intake**: the loaded workhorse self-assesses the task's routing lane
+//!   (`LOCAL`/`CLOUD`) via its own in-process decision readout — no extra model,
+//!   no HTTP. User escalation rules (natural-language one-liners) override the default.
 //! - **Observation**: a GPU-free lexical struggle scorer ([`lexical`]) over exposed reasoning
 //!   escalates a held-local session to cloud when it goes off-track.
 //!
@@ -59,6 +59,9 @@ pub struct CascadeRouterConfig {
     pub struggle_model_path: Option<PathBuf>,
     /// Exported struggle operating point selecting the escalation threshold (e.g. `p80`).
     pub struggle_operating_point: String,
+    /// User-defined natural-language escalation rules appended to the intake readout (e.g.
+    /// "send all cuda coding to cloud"). Each is an override directive the assessor applies.
+    pub escalate_rules: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -295,6 +298,7 @@ pub struct CascadeRouter {
     metrics: Arc<RouterMetrics>,
     struggle_model: StruggleModel,
     struggle_threshold: f64,
+    escalate_rules: Vec<String>,
     /// Server-supplied in-process decision-readout closure (attached after the server state
     /// exists). `RwLock` because `route_*` takes `&self`.
     intake_assessor: RwLock<Option<IntakeAssessor>>,
@@ -399,6 +403,7 @@ impl CascadeRouter {
             metrics: Arc::new(RouterMetrics::default()),
             struggle_model,
             struggle_threshold,
+            escalate_rules: cfg.escalate_rules.clone(),
             intake_assessor: RwLock::new(None),
         })
     }
@@ -525,8 +530,12 @@ impl CascadeRouter {
             let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
             match assessor {
                 Some(assessor) => {
-                    match assessor(build_intake_request(&task_text, prior_assistant.as_deref()))
-                        .await
+                    match assessor(build_intake_request(
+                        &task_text,
+                        prior_assistant.as_deref(),
+                        &self.escalate_rules,
+                    ))
+                    .await
                     {
                         Ok(resp) => match parse_intake_assessment(&resp) {
                             Some((tier, confidence)) => (Some(tier), Some(confidence)),
@@ -668,6 +677,7 @@ mod tests {
             offline: true,
             struggle_model_path: None,
             struggle_operating_point: "p80".to_string(),
+            escalate_rules: vec![],
         };
         // Default p80 loads and selects its exported threshold.
         let r = CascadeRouter::load(base()).unwrap();
@@ -694,6 +704,7 @@ mod tests {
             offline: true,
             struggle_model_path: None,
             struggle_operating_point: "p80".to_string(),
+            escalate_rules: vec![],
         })
         .unwrap();
         // Local-only cascade: no spill targets, so nothing constrains vision.
@@ -731,6 +742,7 @@ mod tests {
             offline: true,
             struggle_model_path: None,
             struggle_operating_point: "p80".to_string(),
+            escalate_rules: vec![],
         })
         .unwrap();
         let ack = || SerializedCascadeInput {
