@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+#
+# warp34 DEVELOPMENT image — a rented GPU box that is ready to compile in ~2 min.
+#
+# Extends the Vast.ai base image on purpose: Vast hosts already cache those base
+# layers (only the custom layers below download), and the base's instance-tools
+# entrypoint wires up SSH/key injection. On top it pre-bakes the mise toolchain
+# (rust/node/pnpm/python) and a warm cargo dependency + kernel cache, so
+# `tools/dev-setup.sh` skips the toolchain install and `cargo build` recompiles
+# only the warp34 crates. Nothing here is required for non-Vast providers — any
+# CUDA 13.x devel box can run tools/dev-setup.sh directly.
+FROM vastai/base-image:cuda-13.4.2-cudnn-devel-ubuntu24.04-py312-2026-11-20
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    PATH=/root/.local/bin:/usr/local/cuda/bin:/root/.cargo/bin:$PATH \
+    CARGO_TARGET_DIR=/opt/cargo-target \
+    CARGO_INCREMENTAL=0 \
+    WARP34_ARCH=sm_86,sm_89 \
+    WARP34_NVCC_JOBS=8
+
+# Build deps the CUDA devel base lacks (cmake/nasm for the kernels; git/curl for setup).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential cmake nasm git curl ca-certificates pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# mise + the pinned toolchain from .mise.toml (rust 1.99, node 24, pnpm 12, python 3.12).
+COPY .mise.toml /opt/warp34/.mise.toml
+RUN curl -fsSL https://mise.run | sh \
+    && cd /opt/warp34 && mise install \
+    && mise exec -- python3 -m pip install -q huggingface_hub hf_transfer
+
+# Warm cargo cache, layer 1: pre-build third-party Rust/C++ deps (cached until
+# Cargo.lock changes). Dummy warp34 sources keep nvcc out of this layer.
+WORKDIR /opt/warp34
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo/ ./.cargo/
+COPY crates/warp34-kernels/Cargo.toml ./crates/warp34-kernels/Cargo.toml
+COPY crates/warp34-host/Cargo.toml ./crates/warp34-host/Cargo.toml
+RUN mkdir -p crates/warp34-kernels/src crates/warp34-host/src \
+    && echo "fn main() {}" > crates/warp34-kernels/build.rs \
+    && echo "" > crates/warp34-kernels/src/lib.rs \
+    && echo "" > crates/warp34-host/src/lib.rs \
+    && echo "fn main() {}" > crates/warp34-host/src/main.rs \
+    && cargo build --locked --release --features cuda --bin warp34 \
+    && rm -rf crates/warp34-kernels/build.rs crates/warp34-kernels/src crates/warp34-host/src \
+        /opt/cargo-target/release/.fingerprint/warp34-* \
+        /opt/cargo-target/release/deps/libwarp34_* \
+        /opt/cargo-target/release/deps/warp34* \
+        /opt/cargo-target/release/build/warp34-* \
+        /opt/cargo-target/release/warp34
+
+# Warm cargo cache, layer 2: pre-build the warp34-kernels sm_86+sm_89 fatbinary
+# (cached until crates/warp34-kernels changes). A fresh clone at the same commit
+# reuses it; changed kernels recompile only this crate.
+COPY crates/warp34-kernels/ ./crates/warp34-kernels/
+RUN touch crates/warp34-kernels/build.rs crates/warp34-kernels/src/lib.rs \
+    && cargo build --locked --release --features cuda -p warp34-kernels
+
+# The Vast instance-tools entrypoint is inherited (SSH/key injection). The repo is
+# cloned to /root/warp34 by tools/vast/up.sh; CARGO_TARGET_DIR points at the warm
+# cache above so the first build only compiles the warp34 host crate.
+WORKDIR /root

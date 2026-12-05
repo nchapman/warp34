@@ -108,6 +108,14 @@ run = "python3 tools/prep_test_models.py"
 description = "Verify and download all pinned test and qualification checkpoints (2B, 4B, 9B, 27B, 35B-A3B, Flash-Next)"
 run = "python3 tools/prep_test_models.py --all"
 
+[tasks."oracle-prep"]
+description = "Install pinned oracle donors (vLLM pip + SGLang Docker image) for parity/profile verification"
+run = "python3 tools/prep_donors.py"
+
+[tasks."dev-setup"]
+description = "Portable dev environment setup: toolchain + build + selective prep (--profile none|core|full|oracle|all)"
+run = "bash tools/dev-setup.sh"
+
 [tasks.test]
 description = "Full release test suite with CUDA (serialized for GPU safety)"
 depends = ["dashboard-build"]

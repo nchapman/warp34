@@ -56,6 +56,8 @@ mise install && mise run build
 
 *(Tip: set `WARP34_ARCH=sm_89` or `sm_86` before `mise run build` to compile only your GPU arch.)*
 
+**Developing on a fresh or rented GPU box?** `tools/dev-setup.sh` installs the toolchain, builds, and fetches only the checkpoints/donors your work needs (`--profile none|core|full|oracle|all`) — portable across Vast, Runpod, bare metal, and local. See [`docs/DEV_SETUP.md`](docs/DEV_SETUP.md).
+
 ### Verify
 
 `warp34 serve` downloads the checkpoint, auto-fits `tq4` KV context (up to `256K`), and enables `MTP-3` speculation automatically:

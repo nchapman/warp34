@@ -153,3 +153,28 @@ jobs:
             WARP34_NVCC_JOBS=8
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Development image (warp34-dev): Vast-ready base + pre-baked mise toolchain
+      # + warm cargo/kernel cache for fast rented-box spin-up. Built sequentially on
+      # the same runner to stay within the 32-vCPU account budget; main-only.
+      - id: meta-dev
+        if: github.ref == 'refs/heads/main'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}-dev
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,format=long
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/main' }}
+      - uses: docker/build-push-action@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          context: .
+          file: Dockerfile.dev
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta-dev.outputs.tags }}
+          labels: ${{ steps.meta-dev.outputs.labels }}
+          cache-from: type=gha,scope=dev
+          cache-to: type=gha,mode=max,scope=dev

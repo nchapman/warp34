@@ -177,6 +177,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    # Accelerate large checkpoint pulls with hf_transfer when it is available.
+    try:
+        import hf_transfer  # noqa: F401
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    except ImportError:
+        pass
+
     repo_root = Path(__file__).resolve().parent.parent
     missing_repo = [rel for rel in REPO_ORACLE_FIXTURES if not (repo_root / rel).exists()]
     if missing_repo:
