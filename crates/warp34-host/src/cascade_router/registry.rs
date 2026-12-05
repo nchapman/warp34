@@ -593,39 +593,6 @@ impl ModelsDevRegistry {
         })
     }
 
-    /// Priority-ordered default cloud model candidates for `--router-cloud auto`; the caller picks
-    /// the candidate with the widest ingress coverage (tie-break: this frontier-first order).
-    pub fn default_model_candidates_for_env<F>(&self, env_lookup: F) -> Vec<String>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let has_key = |prov: &str| -> bool {
-            self.resolve_provider_meta(prov)
-                .is_some_and(|(_, _, envs)| {
-                    envs.iter()
-                        .any(|e| env_lookup(e).is_some_and(|v| !v.is_empty()))
-                })
-        };
-        let mut specs = Vec::new();
-        if has_key("openrouter") {
-            specs.push("openrouter/anthropic/claude-opus-5.5".to_string());
-            return specs;
-        }
-        if has_key("anthropic") {
-            specs.push("anthropic/claude-opus-5-5".to_string());
-        }
-        if has_key("google") {
-            specs.push("google/gemini-4-argon".to_string());
-        }
-        if has_key("openai") {
-            specs.push("openai/gpt-5.6-terra".to_string());
-        }
-        if has_key("deepseek") {
-            specs.push("deepseek/deepseek-v4-pro".to_string());
-        }
-        specs
-    }
-
     fn find_provider_for_bare_model<F>(&self, model_id: &str, env_lookup: &F) -> Option<String>
     where
         F: Fn(&str) -> Option<String>,
@@ -1124,19 +1091,6 @@ mod tests {
         assert!(
             reg.resolve_spec("frontier=openai/gpt-5.4-pro", |_| None)
                 .is_err()
-        );
-
-        assert_eq!(
-            ModelsDevRegistry::builtin_fallback().default_model_candidates_for_env(|k| (k
-                == "ANTHROPIC_API_KEY")
-                .then(|| "k".to_string())),
-            vec!["anthropic/claude-opus-5-5".to_string()]
-        );
-        assert_eq!(
-            reg.default_model_candidates_for_env(
-                |k| (k == "OPENROUTER_API_KEY").then(|| "k".to_string())
-            ),
-            vec!["openrouter/anthropic/claude-opus-5.5"]
         );
 
         // Inline custom gateway URL preserves case-sensitive path segments.

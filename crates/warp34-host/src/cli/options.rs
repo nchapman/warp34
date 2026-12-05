@@ -174,7 +174,7 @@ Serving Options (warp34 serve):
   --reasoning-budget-message <text>   Transition text injected before </think> on budget exhaustion ("" for none)
   --no-reasoning-effort-budget        Disable automatic OpenRouter % thinking caps (minimal=10%, low=20%,
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
-  --router-cloud <model|auto>         Enable the local/cloud cascade router with this single cloud escalation target (provider/model, openrouter/vendor/model, https://host/v1#model, or auto = detect from env keys). Omit (or pass none/local) for local-only. The local workhorse handles most turns; only tasks that exceed it (or an escalation rule) spill to cloud.
+  --router-cloud <model>            Enable the local/cloud cascade router with this single cloud escalation target (provider/model, openrouter/vendor/model, or https://host/v1#model). Omit (or pass none/local) for local-only. The local workhorse handles most turns; only tasks that exceed it (or an escalation rule) spill to cloud.
   --router-escalate <rule>            Natural-language escalation rule appended to intake (repeatable), e.g. "send all cuda coding to cloud". Overrides the local-first default for matching tasks.
   --router-struggle <p50|p70|p80|p90|p95> Lexical struggle escalation operating point (default p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
 
@@ -397,13 +397,19 @@ impl ServeCliConfig {
             let spec = value.trim().to_string();
             if spec.is_empty() || spec.starts_with('-') {
                 return Err(
-                    "--router-cloud requires a model spec (provider/model, https://host/v1#model, or auto)"
+                    "--router-cloud requires a model spec (provider/model or https://host/v1#model)"
                         .to_string(),
                 );
             }
             if spec.contains(',') {
                 return Err(
                     "--router-cloud takes a single cloud model; the plural --router-cloud-models CSV form was removed"
+                        .to_string(),
+                );
+            }
+            if spec.eq_ignore_ascii_case("auto") {
+                return Err(
+                    "--router-cloud auto was removed; pass an explicit cloud model (provider/model)"
                         .to_string(),
                 );
             }

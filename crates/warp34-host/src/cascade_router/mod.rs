@@ -48,7 +48,7 @@ pub const DEFAULT_STRUGGLE_OPERATING_POINT: &str = "p80";
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {
-    /// The single cloud escalation target (`provider/model`, `https://host/v1#model`, or `auto`).
+    /// The single cloud escalation target (`provider/model` or `https://host/v1#model`).
     /// `None` (or `none`/`local`) means local-only — no cloud spillover.
     pub cloud_model: Option<String>,
     /// User-configured base reasoning effort honored for local turns.
@@ -348,50 +348,7 @@ impl CascadeRouter {
         let cloud_candidate = match cfg.cloud_model.as_deref() {
             Some(spec) if !is_local_only(spec) => {
                 let registry = ModelsDevRegistry::load_cached_or_fetch_with_options(cfg.offline);
-                if spec.trim().eq_ignore_ascii_case("auto") {
-                    // Auto: among the priority-ordered default specs that resolve, pick the one
-                    // with the widest ingress coverage (tie-break: frontier-first order), so a
-                    // narrow Anthropic-only endpoint never silently disarms Chat spillover when a
-                    // Chat-capable candidate is available. A later spec's failure must not abort
-                    // startup when an earlier candidate is usable.
-                    let mut picked: Option<(usize, CloudCandidate)> = None;
-                    for raw in registry.default_model_candidates_for_env(env_lookup) {
-                        match resolve_cloud_candidate(&registry, &raw, env_lookup) {
-                            Ok(Some(c)) => {
-                                let coverage = routable_protocols(&c).0.len();
-                                if coverage == 0 {
-                                    eprintln!(
-                                        "[warp34-cascade] skipping auto-selected `{raw}`: endpoint ({}) speaks no supported ingress API",
-                                        c.endpoint.base_url
-                                    );
-                                    continue;
-                                }
-                                if picked.as_ref().is_none_or(|(cov, _)| coverage > *cov) {
-                                    picked = Some((coverage, c));
-                                }
-                                if coverage == INGRESS_PROTOCOLS.len() {
-                                    break; // full coverage — nothing better exists
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                eprintln!("[warp34-cascade] skipping auto-selected `{raw}`: {e}");
-                            }
-                        }
-                    }
-                    let picked = picked.map(|(_, c)| c);
-                    if picked.is_none() {
-                        return Err(
-                            "--router-cloud auto found no usable cloud model: set a provider API key \
-                             (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY, OPENAI_API_KEY, \
-                             DEEPSEEK_API_KEY) or pass an explicit provider/model"
-                                .to_string(),
-                        );
-                    }
-                    picked
-                } else {
-                    resolve_cloud_candidate(&registry, spec, env_lookup)?
-                }
+                resolve_cloud_candidate(&registry, spec, env_lookup)?
             }
             _ => None,
         };

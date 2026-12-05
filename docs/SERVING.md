@@ -238,8 +238,8 @@ over-score other workhorses), so escalation thresholds may need tuning per model
   (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
   chat returns to local.
 
-The cloud escalation target is configured with `--router-cloud` (e.g. `alibaba-token-plan/qwen4-max`,
-`openrouter/anthropic/claude-opus-4.6`, or `auto` to detect from env keys); endpoints and pricing are
+The cloud escalation target is configured with `--router-cloud` (e.g. `alibaba-token-plan/qwen4-max`
+or `openrouter/anthropic/claude-opus-4.6`); endpoints and pricing are
 resolved via [`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
 `https://host/v1#model` form. There is a **single cloud lane**, assumed frontier-capable: that one
 model is the escalation target for both intake spill and struggle observation. Omit `--router-cloud`

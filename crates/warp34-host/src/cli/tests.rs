@@ -1832,12 +1832,13 @@ fn serve_cli_parses_router_cloud() {
             .as_deref(),
         Some("alibaba-token-plan/qwen4-max")
     );
-    assert_eq!(
-        parse(&["--router-cloud", "auto"]).router_cloud.as_deref(),
-        Some("auto")
-    );
-    // Empty, flag-shaped (missing value), and plural CSV specs are rejected.
-    for bad in ["  ", "--router-escalate", "openrouter/a/x,openrouter/b/y"] {
+    // Empty, flag-shaped (missing value), plural CSV, and the removed `auto` spec are rejected.
+    for bad in [
+        "  ",
+        "--router-escalate",
+        "openrouter/a/x,openrouter/b/y",
+        "auto",
+    ] {
         let args: Vec<String> = vec![
             "serve".into(),
             "model".into(),

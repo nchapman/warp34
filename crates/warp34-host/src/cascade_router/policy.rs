@@ -70,8 +70,8 @@ pub struct CloudCandidate {
 
 /// Resolves a single `--router-cloud` spec through the `models.dev` registry, auto-detecting the
 /// provider base URL, API key from environment variables, live USD/Mtok pricing, and model
-/// capabilities. Returns `None` for a local-only spec (empty/`none`/`local`). `auto` expansion and
-/// protocol-routability checks live in the caller (`CascadeRouter::load`).
+/// capabilities. Returns `None` for a local-only spec (empty/`none`/`local`). Protocol-routability
+/// checks live in the caller (`CascadeRouter::load`).
 pub fn resolve_cloud_candidate<F>(
     registry: &ModelsDevRegistry,
     spec: &str,
@@ -213,7 +213,6 @@ mod tests {
         assert!(is_local_only("none"));
         assert!(is_local_only("LOCAL"));
         assert!(is_local_only("  "));
-        assert!(!is_local_only("auto"));
         assert!(!is_local_only("openai/gpt-5"));
     }
 

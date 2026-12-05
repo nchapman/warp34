@@ -567,7 +567,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--offline", action="store_true", default=True, help="Pass --offline to warp34 serve")
     ap.add_argument("--online-hub", action="store_true", help="Allow HF Hub network checks in warp34 serve")
-    ap.add_argument("--router-cloud", default=None, help="Single cloud escalation target (provider/model, https://host/v1#model, or auto); enables the cascade router")
+    ap.add_argument("--router-cloud", default=None, help="Single cloud escalation target (provider/model or https://host/v1#model); enables the cascade router")
     ap.add_argument(
         "--router-struggle",
         default=None,
