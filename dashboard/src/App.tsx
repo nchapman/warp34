@@ -139,13 +139,12 @@ function CascadeRouterCard({
             <span className="router-kpi-label">Cloud escalation</span>
             <strong className="numeric">
               {number(
-                router.intake_cloud_requests +
-                  router.observation_spill_requests,
+                router.intake_cloud_requests + router.reassess_cloud_requests,
               )}
             </strong>
             <span className="router-kpi-sub">
               {number(router.intake_cloud_requests)} intake ·{" "}
-              {number(router.observation_spill_requests)} observation
+              {number(router.reassess_cloud_requests)} reassess
             </span>
           </div>
           <div className="router-kpi">

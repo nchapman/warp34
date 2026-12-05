@@ -1,11 +1,11 @@
 //! Native cascade local/cloud router for `warp34 serve`.
 //!
-//! Two validated signals replace the retired `P(pass)`/question-head router:
-//! - **Intake**: the loaded workhorse self-assesses the task's routing lane
-//!   (`LOCAL`/`CLOUD`) via its own in-process decision readout — no extra model,
-//!   no HTTP. User escalation rules (natural-language one-liners) override the default.
-//! - **Observation**: a GPU-free lexical struggle scorer ([`lexical`]) over exposed reasoning
-//!   escalates a held-local session to cloud when it goes off-track.
+//! One assessor (the loaded workhorse's in-process decision readout), two prompts:
+//! - **Intake**: the workhorse self-assesses the task's routing lane (`LOCAL`/`CLOUD`) — no extra
+//!   model, no HTTP. User escalation rules (natural-language one-liners) override the default.
+//! - **Re-assessment**: every N held-local tool-loop turns, the same assessor re-reads a recent
+//!   trajectory window and upgrades to cloud if the task has proven harder than initially thought
+//!   (upgrade-only). Replaces the retired domain-fragile lexical struggle scorer.
 //!
 //! Retained plumbing: zero-config OpenRouter / Anthropic / OpenAI / custom HTTP spillover proxy,
 //! `models.dev` cloud-candidate resolution, sticky session holds (no mid-turn downgrade),
@@ -13,7 +13,6 @@
 
 pub mod cascade;
 pub mod input;
-pub mod lexical;
 pub mod policy;
 pub mod proxy;
 pub mod registry;
@@ -23,13 +22,13 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, Lane, build_escalate_block, build_intake_request, decide_cascade,
-    extract_reasoning, is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
+    CascadeInput, IntakeAssessor, Lane, ReassessAssessor, build_escalate_block,
+    build_intake_request, decide_cascade, is_affirmation, is_trivial_acknowledgment,
+    parse_intake_assessment,
 };
 use input::{
     ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
 };
-use lexical::StruggleModel;
 use policy::{
     CloudCandidate, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision, is_local_only,
     resolve_cloud_candidate,
@@ -37,14 +36,14 @@ use policy::{
 use proxy::UpstreamProxy;
 use registry::ModelsDevRegistry;
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Default lexical struggle operating point (flag the top ~20% struggle at ~0.74 precision).
-pub const DEFAULT_STRUGGLE_OPERATING_POINT: &str = "p80";
+/// Default re-assessment interval: re-read difficulty every N held-local tool-loop turns.
+pub const DEFAULT_REASSESS_INTERVAL: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {
@@ -54,11 +53,8 @@ pub struct CascadeRouterConfig {
     /// User-configured base reasoning effort honored for local turns.
     pub local_base_effort: String,
     pub offline: bool,
-    /// Optional override for the lexical struggle model artifact; defaults to the embedded
-    /// `struggle_model.json` exported from quant-lab.
-    pub struggle_model_path: Option<PathBuf>,
-    /// Exported struggle operating point selecting the escalation threshold (e.g. `p80`).
-    pub struggle_operating_point: String,
+    /// Re-assess difficulty every N held-local tool-loop turns (0 disables re-assessment).
+    pub reassess_interval: usize,
     /// User-defined natural-language escalation rules appended to the intake readout (e.g.
     /// "send all cuda coding to cloud"). Each is an override directive the assessor applies.
     pub escalate_rules: Vec<String>,
@@ -91,7 +87,7 @@ pub struct RouterMetrics {
     pub local_requests: AtomicU64,
     pub cloud_requests: AtomicU64,
     pub intake_cloud_requests: AtomicU64,
-    pub observation_spill_requests: AtomicU64,
+    pub reassess_cloud_requests: AtomicU64,
     pub effort_none: AtomicU64,
     pub effort_low: AtomicU64,
     pub effort_medium: AtomicU64,
@@ -108,7 +104,7 @@ pub struct RouterMetricsSnapshot {
     pub local_requests: u64,
     pub cloud_requests: u64,
     pub intake_cloud_requests: u64,
-    pub observation_spill_requests: u64,
+    pub reassess_cloud_requests: u64,
     pub effort_none: u64,
     pub effort_low: u64,
     pub effort_medium: u64,
@@ -144,9 +140,8 @@ impl RouterMetrics {
             RoutingBasis::CascadeIntakeCloud => {
                 self.intake_cloud_requests.fetch_add(1, Ordering::Relaxed);
             }
-            RoutingBasis::CascadeObservationSpill => {
-                self.observation_spill_requests
-                    .fetch_add(1, Ordering::Relaxed);
+            RoutingBasis::CascadeReassessCloud => {
+                self.reassess_cloud_requests.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -240,7 +235,7 @@ impl RouterMetrics {
             local_requests: self.local_requests.load(Ordering::Relaxed),
             cloud_requests: self.cloud_requests.load(Ordering::Relaxed),
             intake_cloud_requests: self.intake_cloud_requests.load(Ordering::Relaxed),
-            observation_spill_requests: self.observation_spill_requests.load(Ordering::Relaxed),
+            reassess_cloud_requests: self.reassess_cloud_requests.load(Ordering::Relaxed),
             effort_none: self.effort_none.load(Ordering::Relaxed),
             effort_low: self.effort_low.load(Ordering::Relaxed),
             effort_medium: self.effort_medium.load(Ordering::Relaxed),
@@ -260,19 +255,28 @@ impl RouterMetrics {
 
 const MAX_SESSION_HOLDS: usize = 4096;
 
-#[derive(Debug, Default)]
-struct SessionHoldMap {
-    map: HashMap<String, HeldTarget>,
+#[derive(Debug)]
+struct SessionHoldMap<V> {
+    map: HashMap<String, V>,
     order: VecDeque<String>,
 }
 
-impl SessionHoldMap {
-    fn get(&self, key: &str) -> Option<&HeldTarget> {
+impl<V> Default for SessionHoldMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V> SessionHoldMap<V> {
+    fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
     }
 
-    fn insert(&mut self, key: String, target: HeldTarget) {
-        if self.map.insert(key.clone(), target).is_some() {
+    fn insert(&mut self, key: String, value: V) {
+        if self.map.insert(key.clone(), value).is_some() {
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
             }
@@ -293,15 +297,18 @@ pub struct CascadeRouter {
     cloud_candidates_by_proto: [Arc<[CloudCandidate]>; 3],
     empty_candidates: Arc<[CloudCandidate]>,
     local_base_effort: String,
-    session_holds: Mutex<SessionHoldMap>,
+    session_holds: Mutex<SessionHoldMap<HeldTarget>>,
+    /// Per-session count of held-local tool-loop turns since the last difficulty re-assessment.
+    reassess_counters: Mutex<SessionHoldMap<u32>>,
     proxy: Option<UpstreamProxy>,
     metrics: Arc<RouterMetrics>,
-    struggle_model: StruggleModel,
-    struggle_threshold: f64,
+    reassess_interval: usize,
     escalate_block: String,
     /// Server-supplied in-process decision-readout closure (attached after the server state
     /// exists). `RwLock` because `route_*` takes `&self`.
     intake_assessor: RwLock<Option<IntakeAssessor>>,
+    /// Server-supplied generation-based difficulty re-assessor (rides the warm conversation KV).
+    reassess_assessor: RwLock<Option<ReassessAssessor>>,
 }
 
 fn proto_index(protocol: ApiProtocol) -> usize {
@@ -409,44 +416,19 @@ impl CascadeRouter {
                 Arc::clone(&empty_candidates),
             ]
         };
-        let struggle_model = match &cfg.struggle_model_path {
-            Some(p) => StruggleModel::load(p)?,
-            None => StruggleModel::from_json(include_str!("struggle_model.json"))?,
-        };
-        // Fail fast on an unknown operating point so a typo doesn't silently fall back to a
-        // miscalibrated threshold. Custom models without exported thresholds keep the 0.53 default.
-        let struggle_threshold = match struggle_model
-            .thresholds
-            .get(cfg.struggle_operating_point.as_str())
-        {
-            Some(o) => o.threshold,
-            None if struggle_model.thresholds.is_empty() => 0.53,
-            None => {
-                let mut points: Vec<&str> = struggle_model
-                    .thresholds
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                points.sort_unstable();
-                return Err(format!(
-                    "invalid --router-struggle `{}`: expected one of {}",
-                    cfg.struggle_operating_point,
-                    points.join(", ")
-                ));
-            }
-        };
         Ok(Self {
             cloud_candidates,
             cloud_candidates_by_proto,
             empty_candidates,
             local_base_effort,
             session_holds: Mutex::new(SessionHoldMap::default()),
+            reassess_counters: Mutex::new(SessionHoldMap::default()),
             proxy,
             metrics: Arc::new(RouterMetrics::default()),
-            struggle_model,
-            struggle_threshold,
+            reassess_interval: cfg.reassess_interval,
             escalate_block: build_escalate_block(&cfg.escalate_rules),
             intake_assessor: RwLock::new(None),
+            reassess_assessor: RwLock::new(None),
         })
     }
 
@@ -454,6 +436,14 @@ impl CascadeRouter {
     /// calls this once its state exists; intake then runs internally with no HTTP or extra model.
     pub fn set_intake_assessor(&self, assessor: IntakeAssessor) {
         if let Ok(mut guard) = self.intake_assessor.write() {
+            *guard = Some(assessor);
+        }
+    }
+
+    /// Attach the generation-based difficulty re-assessor (rides the normal local generation engine
+    /// over the warm conversation prefix with a LOCAL/CLOUD output grammar).
+    pub fn set_reassess_assessor(&self, assessor: ReassessAssessor) {
+        if let Ok(mut guard) = self.reassess_assessor.write() {
             *guard = Some(assessor);
         }
     }
@@ -509,11 +499,12 @@ impl CascadeRouter {
     }
 
     /// Cascade routing: intake capability lane (in-process workhorse self-assessment on the
-    /// task-start turn) + lexical struggle observation over exposed reasoning.
+    /// task-start turn) + periodic difficulty re-assessment over a recent trajectory window.
     pub async fn route_serialized(
         &self,
         protocol: ApiProtocol,
         canonical: SerializedCascadeInput,
+        body: &Value,
         allow_cloud: bool,
         session_key: Option<&str>,
         t0: std::time::Instant,
@@ -532,9 +523,6 @@ impl CascadeRouter {
         } else {
             Arc::clone(&self.empty_candidates)
         };
-        // Observation signal (CPU, no GPU): lexical struggle over exposed assistant reasoning.
-        let reasoning = extract_reasoning(&canonical.blocks);
-        let struggle_score = self.struggle_model.score(&reasoning);
         // Intake assesses the NEW user request (latest user block), with the prior assistant
         // response as context so referential follow-ups ("refactor that") resolve correctly.
         let task_text = canonical
@@ -550,7 +538,7 @@ impl CascadeRouter {
             .map(|b| b.content.clone());
         let event = canonical.event;
         // Intake fires on each task boundary (opening request or a new human turn), not on agent
-        // tool-loop continuations. Fail open to observation/local if the assessor is unset or errors
+        // tool-loop continuations. Fail open to local if the assessor is unset or errors
         // so serving never breaks.
         // Trivial chat turns (pure acknowledgments) stay local without the intake readout: the
         // readout anchors on a complex prior answer and over-routes a simple "thanks" to cloud
@@ -593,10 +581,56 @@ impl CascadeRouter {
         } else {
             (None, None)
         };
+        // Periodic difficulty re-assessment (Chat ingress only — the review rides the OpenAI-chat
+        // body over its warm KV cache): while held-local, every `reassess_interval` tool-loop
+        // turns re-assess the conversation over its warm KV cache and upgrade to cloud if the
+        // trajectory shows repeated failure / no forward progress (upgrade-only, evidence-based —
+        // not task complexity). The count resets on each task boundary and after each re-assessment.
+        // The counter lock is released before the assessor await.
+        let mut reassess_tier = None;
+        if self.reassess_interval > 0
+            && matches!(protocol, ApiProtocol::OpenAiChat)
+            && !cloud_candidates.is_empty()
+            && let Some(key) = resolved_session_key.as_deref()
+        {
+            let due = if let Ok(mut counters) = self.reassess_counters.lock() {
+                match event {
+                    TurnEvent::TaskStart | TurnEvent::UserMessage => {
+                        counters.insert(key.to_string(), 0);
+                        false
+                    }
+                    TurnEvent::ToolResult if matches!(held_target, Some(HeldTarget::Local)) => {
+                        let n = counters.get(key).copied().unwrap_or(0) + 1;
+                        if n as usize >= self.reassess_interval {
+                            counters.insert(key.to_string(), 0);
+                            true
+                        } else {
+                            counters.insert(key.to_string(), n);
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if due {
+                let assessor = self.reassess_assessor.read().ok().and_then(|g| g.clone());
+                if let Some(assessor) = assessor {
+                    match assessor(body.clone(), resolved_session_key.clone()).await {
+                        Ok(resp) => {
+                            reassess_tier = parse_intake_assessment(&resp).map(|(lane, _)| lane);
+                        }
+                        Err(e) => {
+                            eprintln!("[warp34-cascade] re-assessment fallback to local: {e}");
+                        }
+                    }
+                }
+            }
+        }
         let mut decision = decide_cascade(&CascadeInput {
             intake_tier,
-            struggle_score,
-            struggle_threshold: self.struggle_threshold,
+            reassess_tier,
             event,
             held_target: held_target.as_ref(),
             cloud_candidates: &cloud_candidates,
@@ -642,10 +676,6 @@ pub fn apply_routing_headers(headers: &mut HeaderMap, decision: &RoutingDecision
             "x-warp34-route-basis",
             decision.basis.as_header_str().to_string(),
         ),
-        (
-            "x-warp34-route-struggle-score",
-            format!("{:.4}", decision.struggle_score),
-        ),
         ("x-warp34-route-effort", decision.reasoning_effort.clone()),
         (
             "x-warp34-route-latency-ms",
@@ -671,7 +701,6 @@ mod tests {
         let metrics = RouterMetrics::default();
         let make = |effort: &str| RoutingDecision {
             target: RouteTarget::Local,
-            struggle_score: 0.8,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,
@@ -693,30 +722,165 @@ mod tests {
         assert_eq!(snap.effort_high, 3);
     }
 
-    #[test]
-    fn struggle_operating_point_validated_and_selects_threshold() {
-        let base = || CascadeRouterConfig {
+    #[tokio::test]
+    async fn reassessment_upgrades_held_local_after_interval() {
+        use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
+        let mut router = CascadeRouter::load(CascadeRouterConfig {
             cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
-            struggle_model_path: None,
-            struggle_operating_point: "p80".to_string(),
+            reassess_interval: 3,
             escalate_rules: vec![],
+        })
+        .unwrap();
+        // Inject a Chat-protocol cloud candidate so the re-assessment can upgrade.
+        router.cloud_candidates_by_proto[0] = Arc::from(vec![CloudCandidate {
+            tier_label: "standard",
+            name: "cloud".to_string(),
+            wire: "cloud".to_string(),
+            endpoint: ProviderEndpoint {
+                provider_id: "test".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                dialect: WireDialect::OpenAiChatCompat,
+                api_key: None,
+                env_hint: "TEST".to_string(),
+            },
+            fallback_endpoint: None,
+            price_override: None,
+            capabilities: ModelCapabilities::default(),
+        }]);
+        // The re-assessor always reports the task has proven harder than thought (CLOUD).
+        router.set_reassess_assessor(Arc::new(|_body, _session| {
+            Box::pin(async {
+                Ok(
+                    serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD",
+                    "probabilities": {"LOCAL": 0.1, "CLOUD": 0.9}}}}),
+                )
+            }) as crate::cascade_router::cascade::IntakeFuture
+        }));
+        router
+            .session_holds
+            .lock()
+            .unwrap()
+            .insert("sess".to_string(), HeldTarget::Local);
+        let tool_turn = || SerializedCascadeInput {
+            blocks: vec![
+                input::CascadeRoleBlock {
+                    role: "user".to_string(),
+                    content: "fix the bug".to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "assistant".to_string(),
+                    content: "trying a fix".to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "tool".to_string(),
+                    content: "error: still broken".to_string(),
+                },
+            ],
+            last_role: "tool".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 5,
+            event: TurnEvent::ToolResult,
         };
-        // Default p80 loads and selects its exported threshold.
-        let r = CascadeRouter::load(base()).unwrap();
-        let p80 = r.struggle_model.thresholds.get("p80").unwrap().threshold;
-        assert!((r.struggle_threshold - p80).abs() < 1e-9);
-        // A higher operating point selects a strictly higher escalation threshold.
-        let mut cfg = base();
-        cfg.struggle_operating_point = "p95".to_string();
-        let r95 = CascadeRouter::load(cfg).unwrap();
-        assert!(r95.struggle_threshold > p80);
-        // An unknown point fails fast (listing valid points) rather than silently falling back.
-        let mut cfg = base();
-        cfg.struggle_operating_point = "p99".to_string();
-        let err = CascadeRouter::load(cfg).err().expect("p99 should fail");
-        assert!(err.contains("p99") && err.contains("p80"), "err: {err}");
+        // Turns 1-2: below the interval, hold local without a readout.
+        for _ in 0..2 {
+            let d = router
+                .route_serialized(
+                    ApiProtocol::OpenAiChat,
+                    tool_turn(),
+                    &serde_json::json!({}),
+                    true,
+                    Some("sess"),
+                    std::time::Instant::now(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(d.target, RouteTarget::Local));
+            assert_eq!(d.basis, RoutingBasis::SessionHeld);
+        }
+        // Turn 3: interval reached -> re-assess CLOUD -> upgrade (upgrade-only).
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                tool_turn(),
+                &serde_json::json!({}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(d.target, RouteTarget::Cloud(_)));
+        assert_eq!(d.basis, RoutingBasis::CascadeReassessCloud);
+    }
+
+    #[tokio::test]
+    async fn reassessment_skips_non_chat_ingress() {
+        use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
+        let mut router = CascadeRouter::load(CascadeRouterConfig {
+            cloud_model: None,
+            local_base_effort: "high".to_string(),
+            offline: true,
+            reassess_interval: 3,
+            escalate_rules: vec![],
+        })
+        .unwrap();
+        // A Responses-protocol cloud candidate exists, but the review rides the OpenAI-chat body,
+        // so re-assessment must not fire for non-Chat ingress (it would mis-shape the readout).
+        router.cloud_candidates_by_proto[1] = Arc::from(vec![CloudCandidate {
+            tier_label: "standard",
+            name: "cloud".to_string(),
+            wire: "cloud".to_string(),
+            endpoint: ProviderEndpoint {
+                provider_id: "test".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                dialect: WireDialect::OpenAiChatCompat,
+                api_key: None,
+                env_hint: "TEST".to_string(),
+            },
+            fallback_endpoint: None,
+            price_override: None,
+            capabilities: ModelCapabilities::default(),
+        }]);
+        router.set_reassess_assessor(Arc::new(|_body, _session| {
+            Box::pin(async {
+                Ok(serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD"}}}))
+            }) as crate::cascade_router::cascade::IntakeFuture
+        }));
+        router
+            .session_holds
+            .lock()
+            .unwrap()
+            .insert("sess".to_string(), HeldTarget::Local);
+        let tool_turn = || SerializedCascadeInput {
+            blocks: vec![input::CascadeRoleBlock {
+                role: "tool".to_string(),
+                content: "error: still broken".to_string(),
+            }],
+            last_role: "tool".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 5,
+            event: TurnEvent::ToolResult,
+        };
+        // Well past the interval: a Chat session would have upgraded, but Responses stays local.
+        for _ in 0..6 {
+            let d = router
+                .route_serialized(
+                    ApiProtocol::OpenAiResponses,
+                    tool_turn(),
+                    &serde_json::json!({}),
+                    true,
+                    Some("sess"),
+                    std::time::Instant::now(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(d.target, RouteTarget::Local));
+            assert_eq!(d.basis, RoutingBasis::SessionHeld);
+        }
     }
 
     #[test]
@@ -726,8 +890,7 @@ mod tests {
             cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
-            struggle_model_path: None,
-            struggle_operating_point: "p80".to_string(),
+            reassess_interval: DEFAULT_REASSESS_INTERVAL,
             escalate_rules: vec![],
         })
         .unwrap();
@@ -764,8 +927,7 @@ mod tests {
             cloud_model: None,
             local_base_effort: "high".to_string(),
             offline: true,
-            struggle_model_path: None,
-            struggle_operating_point: "p80".to_string(),
+            reassess_interval: DEFAULT_REASSESS_INTERVAL,
             escalate_rules: vec![],
         })
         .unwrap();
@@ -785,6 +947,7 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 ack(),
+                &serde_json::json!({}),
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -804,6 +967,7 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 ack(),
+                &serde_json::json!({}),
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -828,6 +992,7 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 thanks,
+                &serde_json::json!({}),
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
@@ -848,6 +1013,7 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 img,
+                &serde_json::json!({}),
                 true,
                 Some("sess"),
                 std::time::Instant::now(),

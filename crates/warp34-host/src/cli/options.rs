@@ -176,7 +176,7 @@ Serving Options (warp34 serve):
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
   --router-cloud <model>            Enable the local/cloud cascade router with this single cloud escalation target (provider/model, openrouter/vendor/model, or https://host/v1#model). Omit (or pass none/local) for local-only. The local workhorse handles most turns; only tasks that exceed it (or an escalation rule) spill to cloud.
   --router-escalate <rule>            Natural-language escalation rule appended to intake (repeatable), e.g. "send all cuda coding to cloud". Overrides the local-first default for matching tasks.
-  --router-struggle <p50|p70|p80|p90|p95> Lexical struggle escalation operating point (default p80 = flag top ~20% struggle; higher = fewer, more precise cloud spills)
+  --router-reassess <turns>         Re-assess difficulty every N held-local tool-loop turns and upgrade to cloud only on demonstrated struggle (default 10; 0 disables). The review rides the warm conversation KV cache (OpenAI Chat ingress only).
 
 Generation & Chat Options (warp34 chat / generate):
   -p, --prompt <text>                 Prompt text (omit in terminal with `warp34 chat` for interactive REPL)
@@ -299,7 +299,7 @@ pub(crate) struct ServeCliConfig {
     pub(crate) api_key_env: Option<String>,
     pub(crate) router_cloud: Option<String>,
     pub(crate) router_escalate: Vec<String>,
-    pub(crate) router_struggle: Option<String>,
+    pub(crate) router_reassess: Option<usize>,
     pub(crate) used: bool,
     pub(crate) rejected: Option<String>,
 }
@@ -429,14 +429,19 @@ impl ServeCliConfig {
             }
             return Ok(true);
         }
-        if flag == "--router-struggle" {
+        if flag == "--router-reassess" {
             self.used = true;
             *i += 1;
             let value = args
                 .get(*i)
                 .cloned()
-                .ok_or_else(|| "missing --router-struggle value".to_string())?;
-            self.router_struggle = Some(value);
+                .ok_or_else(|| "missing --router-reassess value".to_string())?;
+            let turns: usize = value.parse().map_err(|_| {
+                format!(
+                    "--router-reassess expects a non-negative integer turn count, got `{value}`"
+                )
+            })?;
+            self.router_reassess = Some(turns);
             return Ok(true);
         }
         if !matches!(
@@ -570,7 +575,9 @@ impl ServeCliConfig {
                 "--served-model-name must be nonempty and contain no control characters".into(),
             );
         }
-        if sub == "serve" && (!self.router_escalate.is_empty() || self.router_struggle.is_some()) {
+        if sub == "serve"
+            && (!self.router_escalate.is_empty() || self.router_reassess.is_some_and(|n| n > 0))
+        {
             let local_only = self.router_cloud.as_deref().is_none_or(|s| {
                 matches!(
                     s.trim().to_ascii_lowercase().as_str(),
@@ -579,7 +586,7 @@ impl ServeCliConfig {
             });
             if local_only {
                 return Err(
-                    "--router-escalate/--router-struggle require a cloud target; pass --router-cloud <provider/model>"
+                    "--router-escalate/--router-reassess require a cloud target; pass --router-cloud <provider/model>"
                         .into(),
                 );
             }

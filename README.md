@@ -192,7 +192,7 @@ Common flags (`--tp 2`, `--draft-model`, `--lora-modules`, `--api-key-env`, `--o
 
 ### Hybrid Local/Cloud Routing (`--router-cloud`)
 
-`warp34 serve` includes an optional in-process **cascade router** with no extra GPU model. On each new task the loaded workhorse self-assesses a routing lane (`LOCAL`/`CLOUD`) via its own in-process decision readout — local-biased, since the workhorse handles most coding work — and a GPU-free lexical struggle scorer (TF-IDF + logistic regression over exposed reasoning, cross-validated fail-AUC `0.769`) escalates a held-local session to cloud when it goes off-track. Easy turns stay on your local GPU; only tasks that genuinely exceed it spill to a single frontier-capable cloud model using live pricing and endpoints auto-detected via [`models.dev`](https://models.dev/):
+`warp34 serve` includes an optional in-process **cascade router** with no extra GPU model. On each new task the loaded workhorse self-assesses a routing lane (`LOCAL`/`CLOUD`) via its own in-process decision readout — local-biased, since the workhorse handles most coding work — and a periodic difficulty re-assessment (`--router-reassess <turns>`, default 10) rides the warm conversation KV cache to escalate a held-local session to cloud only on demonstrated, repeated struggle. Easy turns stay on your local GPU; only tasks that genuinely exceed it spill to a single frontier-capable cloud model using live pricing and endpoints auto-detected via [`models.dev`](https://models.dev/):
 
 ```sh
 OPENROUTER_API_KEY=... \

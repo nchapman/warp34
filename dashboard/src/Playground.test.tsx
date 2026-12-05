@@ -1039,7 +1039,7 @@ describe("Playground UI integration", () => {
                 local_requests: 0,
                 cloud_requests: 0,
                 intake_cloud_requests: 0,
-                observation_spill_requests: 0,
+                reassess_cloud_requests: 0,
                 effort_none: 0,
                 effort_low: 0,
                 effort_medium: 0,

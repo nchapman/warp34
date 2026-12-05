@@ -154,17 +154,17 @@ When `--router-cloud` is enabled, the cascade router emits Prometheus counters (
 - `warp34_cascade_router_requests_total`, `..._local_total`, `..._cloud_total`: total routed requests
   and the local/cloud split.
 - `..._intake_cloud_total`: requests sent to cloud by intake tier assessment.
-- `..._observation_spill_total`: requests escalated to cloud by lexical struggle observation.
+- `..._reassess_cloud_total`: requests escalated to cloud by periodic difficulty re-assessment.
 - `..._effort_total{effort="none|low|medium|high"}`: requests by cascade-selected reasoning effort.
 - `..._latency_ms_mean`: mean routing decision latency (ms).
 - `..._fallbacks_total`: fail-open fallbacks to local; `..._cloud_errors_total`: upstream cloud
   proxy errors.
 
 The JSON `cascade_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
-`intake_cloud_requests`, `observation_spill_requests`, `effort_none/low/medium/high`,
+`intake_cloud_requests`, `reassess_cloud_requests`, `effort_none/low/medium/high`,
 `mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
 spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort,
-latency, lexical `struggle_score`, the intake-assessed `intake_tier`/`intake_confidence`, upstream status), and a failed cloud
+latency, the intake-assessed `intake_tier`/`intake_confidence`, upstream status), and a failed cloud
 proxy attempt logs `cascade.upstream_error` (provider, wire model, upstream status, a 500-char error
 body preview — never request content) — see [Per-turn Docker logs](#per-turn-docker-logs).
 

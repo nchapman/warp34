@@ -26,7 +26,7 @@ pub(super) fn http_error(endpoint: &str, status: u16) {
 /// One content-free JSON line per cascade routing decision (local and cloud spillover alike).
 ///
 /// Local inference already emits `inference.turn_end`, but cloud-proxied turns otherwise leave
-/// no trace in the logs, and per-request `struggle_score` / `basis` / `turn_event` only
+/// no trace in the logs, and per-request `basis` / `turn_event` only
 /// survive in aggregate counters. This mirrors the `x-warp34-route*` response headers so a
 /// single `docker logs` stream shows why each routed request went local or cloud.
 #[allow(clippy::too_many_arguments)]
@@ -102,7 +102,6 @@ fn cascade_route_record(
         "target": target,
         "cloud_model": cloud_model,
         "basis": decision.basis.as_header_str(),
-        "struggle_score": round4(decision.struggle_score),
         "intake_tier": decision.intake_tier,
         "intake_confidence": decision.intake_confidence.map(round4),
         "reasoning_effort": decision.reasoning_effort,
@@ -551,7 +550,6 @@ mod tests {
         use crate::cascade_router::policy::{RouteTarget, RoutingBasis, RoutingDecision};
         let decision = RoutingDecision {
             target: RouteTarget::Local,
-            struggle_score: 0.5657123,
             reasoning_effort: "medium".into(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 5.14159,
@@ -579,7 +577,6 @@ mod tests {
         assert_eq!(row["target"], "local");
         assert!(row["cloud_model"].is_null());
         assert_eq!(row["basis"], "cascade_local");
-        assert_eq!(row["struggle_score"], 0.5657);
         assert_eq!(row["intake_tier"], "CLOUD");
         assert_eq!(row["intake_confidence"], 0.8123);
         assert_eq!(row["turn_event"], "tool_result");

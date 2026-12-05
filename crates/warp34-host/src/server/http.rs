@@ -515,6 +515,21 @@ impl OpenAiServerState {
             })
         });
         router.set_intake_assessor(assessor);
+        // Generation-based difficulty re-assessor: appends the review question to the warm
+        // conversation and reads a grammar-constrained LOCAL/CLOUD answer (radix KV reuse).
+        let weak_reassess = Arc::downgrade(self);
+        let reassess: crate::cascade_router::cascade::ReassessAssessor =
+            Arc::new(move |body, session_key| {
+                let weak = weak_reassess.clone();
+                Box::pin(async move {
+                    let s = weak
+                        .upgrade()
+                        .ok_or_else(|| "server state dropped".to_string())?;
+                    let label = run_reassess_generation(&s, &body, session_key.as_deref()).await?;
+                    Ok(json!({"answers": {"tier": {"type": "choice", "choice": label}}}))
+                })
+            });
+        router.set_reassess_assessor(reassess);
     }
 
     pub fn resolve_request_lora(
@@ -745,9 +760,9 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
              # HELP warp34_cascade_router_intake_cloud_total Requests sent to cloud by intake tier assessment\n\
              # TYPE warp34_cascade_router_intake_cloud_total counter\n\
              warp34_cascade_router_intake_cloud_total {}\n\
-             # HELP warp34_cascade_router_observation_spill_total Requests escalated to cloud by lexical struggle observation\n\
-             # TYPE warp34_cascade_router_observation_spill_total counter\n\
-             warp34_cascade_router_observation_spill_total {}\n\
+             # HELP warp34_cascade_router_reassess_cloud_total Requests escalated to cloud by periodic difficulty re-assessment\n\
+             # TYPE warp34_cascade_router_reassess_cloud_total counter\n\
+             warp34_cascade_router_reassess_cloud_total {}\n\
              # HELP warp34_cascade_router_latency_ms_mean Mean cascade routing latency in milliseconds\n\
              # TYPE warp34_cascade_router_latency_ms_mean gauge\n\
              warp34_cascade_router_latency_ms_mean {:.3}\n\
@@ -767,7 +782,7 @@ async fn metrics(State(s): State<Arc<OpenAiServerState>>) -> impl IntoResponse {
             rm.local_requests,
             rm.cloud_requests,
             rm.intake_cloud_requests,
-            rm.observation_spill_requests,
+            rm.reassess_cloud_requests,
             rm.mean_router_latency_ms,
             rm.effort_none,
             rm.effort_low,
@@ -1371,9 +1386,16 @@ fn prepare(
         } else {
             template_kwargs.remove("reasoning_effort");
         }
+        // Render the tool definitions whenever present, except when tools are disabled
+        // (tool_choice:none) with no output grammar. An active output grammar (the cascade
+        // re-assessment's LOCAL/CLOUD choice) keeps the `# Tools` section rendered so the prompt
+        // prefix matches the served turn (warm radix KV) while tool_choice:none lets the grammar win.
+        let tools_disabled = request["tool_choice"] == "none"
+            && request.get("structured_outputs").is_none()
+            && request.get("response_format").is_none();
         let active_tools = request
             .get("tools")
-            .filter(|v| !v.is_null() && request["tool_choice"] != "none");
+            .filter(|v| !v.is_null() && !tools_disabled);
         let msg_cnt = messages.len();
         let tool_cnt = active_tools.and_then(Value::as_array).map_or(0, Vec::len);
         let rendered =
@@ -1665,7 +1687,7 @@ impl OpenAiServerState {
             .as_deref()
             .or(affinity.record_after_select_key.as_deref());
         let decision = match router
-            .route_serialized(protocol, canonical, !force_local, session_key, t0)
+            .route_serialized(protocol, canonical, body, !force_local, session_key, t0)
             .await
         {
             Ok(d) => d,
@@ -2100,6 +2122,148 @@ async fn generate(
             "engine stream ended without completion",
         ))
     }
+}
+
+/// Difficulty re-assessment that rides the normal local generation engine over the warm conversation
+/// prefix (radix KV reuse). Appends the high-signal review question to the chat messages and forces
+/// the answer to LOCAL/CLOUD via a choice grammar, so only the question + answer prefill/decode —
+/// the conversation is already cached. Returns the generated label (uppercased, trimmed).
+async fn run_reassess_generation(
+    s: &Arc<OpenAiServerState>,
+    body: &Value,
+    session_key: Option<&str>,
+) -> Result<String, String> {
+    // Ride the warm conversation KV cache: the review reuses the client's exact messages and every
+    // field that renders into the prompt so the prefix matches the served conversation. The Qwen4
+    // template emits the reasoning effort in a leading system turn ("Reasoning effort is set to
+    // <effort>.") and renders the tool definitions into a `# Tools` system section, so overriding
+    // reasoning_effort / chat_template_kwargs or dropping tools would diverge the prefix and force
+    // a full re-prefill — preserve them (thinking and tools stay as served). `tool_choice:"none"`
+    // keeps the rendered tools section but lets the LOCAL/CLOUD choice grammar win (tools + output
+    // grammars otherwise cannot combine) and empties the tool parser. Only output-shaping params
+    // that conflict with the constrained answer or could inflate the decode budget are stripped,
+    // and max_tokens is capped so a client cannot force an unbounded generation on the serving GPU.
+    let mut req = body.clone();
+    let obj = req
+        .as_object_mut()
+        .ok_or_else(|| "reassess: request body is not an object".to_string())?;
+    let messages = obj
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "reassess: no chat messages to re-assess".to_string())?;
+    messages.push(json!({
+        "role": "user",
+        "content": crate::cascade_router::cascade::REASSESS_PROMPT,
+    }));
+    for k in [
+        "response_format",
+        "parallel_tool_calls",
+        "max_completion_tokens",
+        "min_tokens",
+        "ignore_eos",
+        "stop",
+        "stop_token_ids",
+        "logprobs",
+        "top_logprobs",
+    ] {
+        obj.remove(k);
+    }
+    obj.insert("model".to_string(), json!(s.model_name.clone()));
+    obj.insert("stream".to_string(), json!(false));
+    obj.insert("max_tokens".to_string(), json!(1024));
+    obj.insert("tool_choice".to_string(), json!("none"));
+    obj.insert(
+        "structured_outputs".to_string(),
+        json!({"choice": ["LOCAL", "CLOUD"]}),
+    );
+
+    let admission = s
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|e| format!("reassess admission: {e}"))?;
+    // Offload the full-conversation tokenization/render to the blocking pool under the
+    // preprocessing semaphore (same as the request path) so a due re-assessment never blocks a
+    // Tokio worker for a full-context prepare.
+    let prep_state = s.clone();
+    let mut prepared = cpu_with(
+        s,
+        move || prepare(&prep_state, req, true, PrepareMode::Generate),
+        prepare_openai_err,
+    )
+    .await
+    .map_err(|e| format!("reassess prepare: {}", e.1.0["error"]["message"]))?;
+    let prompt_len = prepared.prompt.len();
+    let id = "reassess".to_string();
+    let mut log = prepared.turn_log(id.clone(), "chat", s.max_healthy_model_len());
+    let (_dp_rank, target_worker, inflight_guard) = s
+        .select_worker_with_affinity(
+            prepared.lora_id,
+            &prepared.prompt,
+            &prepared.images,
+            session_key,
+            None,
+        )
+        .map_err(|e| format!("reassess worker select: {e:?}"))?;
+    prepared.params.max_tokens = clamp_max_tokens_for_worker(
+        prepared.params.max_tokens,
+        prompt_len,
+        target_worker.max_model_len(),
+        "messages",
+    )
+    .map_err(|e| {
+        format!(
+            "reassess max_tokens: {}",
+            prepare_openai_err(e).1.0["error"]["message"]
+        )
+    })?;
+    let mut generation = target_worker
+        .submit_with_images_lora_and_budget_mode(
+            prepared.prompt,
+            prepared.images,
+            prepared.params.clone(),
+            prepared.constraint,
+            prepared.lora_id,
+            prepared.soft_output_budget,
+        )
+        .map_err(|e| format!("reassess submit: {e:?}"))?;
+    generation.attach_inflight_guard(inflight_guard);
+    log.track_cache(
+        generation.cached_tokens.clone(),
+        generation.cache_lookup.clone(),
+    );
+    let mut output = std::pin::pin!(output_stream(
+        s.clone(),
+        generation,
+        prepared.params,
+        prepared.parser,
+        prepared.served_model,
+        true,
+        prompt_len,
+        id,
+        log,
+        admission,
+    ));
+    while let Some(item) = output.next().await {
+        match item {
+            Output::Complete(value) => {
+                let content = value["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if content.is_empty() {
+                    return Err(
+                        "reassess: empty verdict (truncated or unparseable audit)".to_string()
+                    );
+                }
+                return Ok(content);
+            }
+            Output::Error(e) => return Err(format!("reassess generation: {e:?}")),
+            Output::Delta(_) => {}
+        }
+    }
+    Err("reassess: engine stream ended without completion".to_string())
 }
 
 enum Output {
@@ -4073,7 +4237,6 @@ mod tests {
 
         let make_decision = |effort: &str| RoutingDecision {
             target: RouteTarget::Local,
-            struggle_score: 0.72,
             reasoning_effort: effort.to_string(),
             basis: RoutingBasis::CascadeLocal,
             latency_ms: 1.5,

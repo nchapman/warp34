@@ -218,9 +218,9 @@ is lost on restart; a partially delivered stream cannot be transparently retried
 
 `serve --router-cloud <model>` enables the in-process **cascade router** (no extra GPU model). It
 routes each request to the local workhorse or the configured cloud model. Omit `--router-cloud` for
-local-only serving (no cloud spend). This feature is experimental: the routing signals are still
-being calibrated per workhorse (the struggle model is trained on Flash-Next traces and may under- or
-over-score other workhorses), so escalation thresholds may need tuning per model.
+local-only serving (no cloud spend). This feature is experimental: the intake readout and the
+periodic difficulty re-assessment are still being calibrated per workhorse, so escalation behavior
+may need tuning per model.
 
 - **Trivial turns** — pure chat pleasantries ("thanks") skip the intake readout and stay local
   (basis `cascade_trivial_local`); answer-shaped acks ("yes"/"ok") on a cloud-held session and
@@ -232,8 +232,13 @@ over-score other workhorses), so escalation thresholds may need tuning per model
   workhorse handles the vast majority of coding work, and only tasks that genuinely exceed it spill
   to cloud. User escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
   are natural-language one-liners appended to the readout that override the default for matching tasks.
-- **Observation** — a GPU-free lexical struggle scorer over exposed assistant reasoning escalates a
-  held-local session to cloud when it crosses the operating point (`--router-struggle`, one of `p50|p70|p80|p90|p95`).
+- **Re-assessment** — every `--router-reassess <turns>` held-local turns (default 10, 0 disables) the
+  router re-assesses difficulty by running the conversation through the normal generation engine: the
+  whole trajectory rides the warm session KV cache (near-zero prefill), a high-signal evidence prompt
+  is appended, and a constrained `LOCAL`/`CLOUD` choice is read out. A `CLOUD` verdict upgrades the
+  held-local session to cloud (basis `cascade_reassess_cloud`); it is upgrade-only (no mid-task
+  downgrade). OpenAI Chat ingress only — Responses/Anthropic sessions skip it (the review rides the
+  chat body).
 - **Sticky hold** — a cloud hold persists only across agent tool-loop (`ToolResult`) continuations
   (no mid-task downgrade). A new human turn re-runs intake, so a trivial follow-up in a long-lived
   chat returns to local.
@@ -242,7 +247,7 @@ The cloud escalation target is configured with `--router-cloud` (e.g. `alibaba-t
 or `openrouter/anthropic/claude-opus-4.6`); endpoints and pricing are
 resolved via [`models.dev`](https://models.dev/); custom OpenAI-compatible endpoints use the
 `https://host/v1#model` form. There is a **single cloud lane**, assumed frontier-capable: that one
-model is the escalation target for both intake spill and struggle observation. Omit `--router-cloud`
+model is the escalation target for both intake spill and difficulty re-assessment. Omit `--router-cloud`
 for local-only serving. Spillover is **protocol-matched**: an OpenAI Chat
 request spills to a Chat-capable cloud endpoint, an OpenAI Responses request to a `/responses`
 endpoint (native OpenAI / OpenRouter), and an Anthropic Messages request to an Anthropic-native
@@ -251,9 +256,9 @@ cross-protocol pairing fails fast with an ingress-shaped `503` (never translated
 
 Point clients at the router alias: `"<model>-router"`, `"<model>/router"`, or the bare `router` / `auto`
 model names. Every routed response carries `x-warp34-route*` transparency headers (`x-warp34-route`,
-`x-warp34-route-basis`, `x-warp34-route-struggle-score`, `x-warp34-route-effort`,
+`x-warp34-route-basis`, `x-warp34-route-effort`,
 `x-warp34-route-latency-ms`); bases include
-`cascade_trivial_local`, `cascade_intake_local`, `cascade_intake_cloud`, `cascade_observation_spill`,
+`cascade_trivial_local`, `cascade_intake_local`, `cascade_intake_cloud`, `cascade_reassess_cloud`,
 `session_held`, and `cascade_local`. PII pinning was dropped with the old PII head — prompt content ships to
 configured cloud providers unguarded, so only configure providers you trust.
 

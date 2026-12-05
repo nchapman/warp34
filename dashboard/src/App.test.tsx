@@ -314,7 +314,7 @@ describe("dashboard states", () => {
                 local_requests: 30,
                 cloud_requests: 70,
                 intake_cloud_requests: 3,
-                observation_spill_requests: 12,
+                reassess_cloud_requests: 12,
                 effort_none: 10,
                 effort_low: 25,
                 effort_medium: 45,

@@ -1,14 +1,14 @@
-//! Cascade router decision core: intake capability lane + mid-trajectory lexical observation.
+//! Cascade router decision core: intake capability lane + periodic difficulty re-assessment.
 //!
-//! Replaces the `P(pass)`/question-head decision (validated unfaithful for struggle
-//! observation) with two validated signals:
-//! - **Intake** (`TurnEvent::TaskStart`): the loaded workhorse self-assesses the task via its
-//!   own in-process decision readout (`/v1/decisions` semantics) into a routing lane
-//!   `LOCAL` / `CLOUD`. No extra model, no HTTP. User escalation rules (natural-language
-//!   one-liners) are appended to the readout so a specific use case ("send all CUDA coding to
-//!   cloud") just works.
-//! - **Observation** (continuing turns): the GPU-free [`lexical`](super::lexical) struggle
-//!   scorer over exposed reasoning escalates a held-local session to cloud when off-track.
+//! One assessor (the loaded workhorse's in-process decision readout), two prompts:
+//! - **Intake** (`TurnEvent::TaskStart` / `UserMessage`): the workhorse self-assesses the task
+//!   via its own `/v1/decisions` readout into a routing lane `LOCAL` / `CLOUD`. No extra model,
+//!   no HTTP. User escalation rules (natural-language one-liners) are appended to the readout so
+//!   a specific use case ("send all CUDA coding to cloud") just works.
+//! - **Re-assessment** (every N held-local tool-loop turns): the same assessor re-reads a recent
+//!   trajectory window and asks whether the task has proven harder than initially thought;
+//!   `CLOUD` escalates (upgrade-only). This replaces the retired lexical struggle scorer, which
+//!   was domain-fragile (out-of-domain vocabulary read as struggle).
 //!
 //! Sticky session holds and no-downgrade-until-turn-complete are preserved by the caller
 //! (`CascadeRouter::commit_session_hold`). PII pinning was dropped with the PII head; cloud
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::input::{CascadeRoleBlock, TurnEvent};
+use super::input::TurnEvent;
 use super::policy::{
     CloudCandidate, CloudRouteTarget, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
 };
@@ -63,8 +63,8 @@ impl Lane {
 
 /// The intake question: the workhorse decides whether it can handle the task (LOCAL) or it
 /// genuinely needs the frontier-capable cloud model (CLOUD). Local-biased by design — the local
-/// workhorse punches into what used to be "standard" territory, and the lexical struggle
-/// observation is the safety net that escalates a local session that goes off-track, so intake
+/// workhorse punches into what used to be "standard" territory, and the periodic difficulty
+/// re-assessment is the safety net that escalates a local session that goes off-track, so intake
 /// should only spill work that clearly exceeds the local model.
 const LOCAL_CLOUD_PROMPT: &str = "You are a routing assessor for a local-first coding agent. \
 Decide whether the LOCAL workhorse can handle the user's task well, or whether it genuinely needs \
@@ -368,62 +368,39 @@ pub fn is_affirmation(content: &str) -> bool {
         .any(|w| AFFIRM.contains(&w))
 }
 
-/// Extracts the exposed reasoning from assistant blocks for the lexical struggle scorer. Block
-/// content is a serialized JSON parts array (`{"type":"thinking","thinking":...}` /
-/// `text` / `tool_use`); the scorer was trained on reasoning prose, so take the `thinking` (and
-/// visible `text`) fields and skip JSON markup and tool-call payloads, which would otherwise
-/// inject a constant markup floor and dilute the signal under L2 normalization. Falls back to
-/// the raw string when a block is not part-shaped (plain text).
-pub fn extract_reasoning(blocks: &[CascadeRoleBlock]) -> String {
-    let mut out = String::new();
-    for b in blocks {
-        if b.role != "assistant" {
-            continue;
-        }
-        let text = thinking_and_text(b);
-        if text.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&text);
-    }
-    out
-}
+/// The re-assessment question, appended as a user turn to the warm conversation and answered under
+/// a LOCAL/CLOUD output grammar. Evidence-based by design: it judges concrete struggle vs concrete
+/// progress in the trajectory, with explicit guards against the two failure modes — complexity or
+/// length alone is not struggle, and confident-but-circular work still counts as stuck. This is the
+/// single tunable safety net that replaced the domain-fragile lexical struggle scorer.
+pub const REASSESS_PROMPT: &str = "You are auditing a coding session that is running on the local \
+workhorse model, to decide whether it should be handed to a stronger cloud model. Judge strictly \
+by what the trajectory shows, not by how complex the task sounds.\n\
+Choose CLOUD only on concrete evidence the local model is stuck:\n\
+- repeating the same failed edit, command, or test without trying a new approach\n\
+- the same error recurring across turns without being resolved\n\
+- circling back to earlier ideas, or undoing and redoing work, with no forward progress\n\
+- repeated guessing, confusion, or self-contradiction in the reasoning\n\
+Choose LOCAL when the work is moving forward, even if the task is hard or slow:\n\
+- errors are being diagnosed and fixed\n\
+- edits and tests are landing and subgoals are completing\n\
+- the reasoning is advancing toward a solution\n\
+A long or difficult task is not itself a reason to escalate. Escalate only on demonstrated, \
+repeated struggle or stalled progress. Answer with the single label LOCAL or CLOUD.";
 
-/// `thinking` + `text` fields of a serialized assistant parts array; raw string if not part-shaped.
-fn thinking_and_text(block: &CascadeRoleBlock) -> String {
-    let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(&block.content) else {
-        return block.content.clone();
-    };
-    let mut out = String::new();
-    for p in &parts {
-        let field = match p.get("type").and_then(Value::as_str) {
-            Some("thinking") => "thinking",
-            Some("text") => "text",
-            _ => continue,
-        };
-        if let Some(t) = p.get(field).and_then(Value::as_str)
-            && !t.is_empty()
-        {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(t);
-        }
-    }
-    out
-}
+/// In-process difficulty re-assessor: rides the normal local generation engine over the warm
+/// conversation prefix (radix KV reuse) with the review question appended and a LOCAL/CLOUD output
+/// grammar. Takes the original request body and the session key (for worker affinity), returns the
+/// assessment JSON (`answers.tier.choice`). The server supplies this closure after the router loads.
+pub type ReassessAssessor = Arc<dyn Fn(Value, Option<String>) -> IntakeFuture + Send + Sync>;
 
 /// Inputs to the pure cascade decision (signals computed by the async caller).
 pub struct CascadeInput<'a> {
     /// Lane from the intake assessor; `Some` only on the intake turn.
     pub intake_tier: Option<Lane>,
-    /// Lexical struggle score over exposed reasoning (`[0, 1]`).
-    pub struggle_score: f64,
-    /// Operating-point threshold above which a held-local session escalates.
-    pub struggle_threshold: f64,
+    /// Lane from the periodic difficulty re-assessment; `Some` only on a held-local tool-loop
+    /// turn where the re-assessment fired. Upgrade-only: `Cloud` escalates, `Local` holds.
+    pub reassess_tier: Option<Lane>,
     pub event: TurnEvent,
     pub held_target: Option<&'a HeldTarget>,
     pub cloud_candidates: &'a [CloudCandidate],
@@ -433,7 +410,6 @@ pub struct CascadeInput<'a> {
 fn local_decision(input: &CascadeInput<'_>, basis: RoutingBasis) -> RoutingDecision {
     RoutingDecision {
         target: RouteTarget::Local,
-        struggle_score: input.struggle_score,
         reasoning_effort: input.local_base_effort.clone(),
         basis,
         latency_ms: 0.0,
@@ -453,14 +429,9 @@ fn cloud_target(cand: &CloudCandidate) -> CloudRouteTarget {
     }
 }
 
-fn cloud_decision(
-    input: &CascadeInput<'_>,
-    cand: &CloudCandidate,
-    basis: RoutingBasis,
-) -> RoutingDecision {
+fn cloud_decision(cand: &CloudCandidate, basis: RoutingBasis) -> RoutingDecision {
     RoutingDecision {
         target: RouteTarget::Cloud(Box::new(cloud_target(cand))),
-        struggle_score: input.struggle_score,
         reasoning_effort: "high".to_string(),
         basis,
         latency_ms: 0.0,
@@ -470,20 +441,20 @@ fn cloud_decision(
 }
 
 /// Pure cascade decision. Order: sticky cloud hold (tool-loop continuations only) -> intake lane
-/// (task boundaries) -> observation escalation -> default local. A cloud hold is never downgraded
-/// mid-task, but a new human turn re-runs intake and may route a trivial follow-up back to local.
-/// There is a single cloud lane: both intake spill and struggle escalation target the primary
-/// (first-configured) cloud candidate, which is assumed frontier-capable.
+/// (task boundaries) -> difficulty re-assessment upgrade -> default local. A cloud hold is never
+/// downgraded mid-task, but a new human turn re-runs intake and may route a trivial follow-up back
+/// to local. There is a single cloud lane: intake spill and re-assessment escalation both target
+/// the primary (first-configured) cloud candidate, which is assumed frontier-capable.
 pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
     // Sticky cloud hold: stay on the held cloud model for the rest of a task (agent tool-loop
     // continuations). A new human turn (TaskStart/UserMessage) re-runs intake instead, so a trivial
     // follow-up in a long-lived chat is not stranded on cloud. A held cloud that is gone/ineligible
-    // falls through to intake/observation rather than failing local.
+    // falls through to intake/re-assessment rather than failing local.
     if matches!(input.event, TurnEvent::ToolResult)
         && let Some(HeldTarget::Cloud(wire)) = input.held_target
         && let Some(cand) = input.cloud_candidates.iter().find(|c| &c.wire == wire)
     {
-        return cloud_decision(input, cand, RoutingBasis::SessionHeld);
+        return cloud_decision(cand, RoutingBasis::SessionHeld);
     }
     // Intake: the assessor's lane sets the starting point.
     if let Some(lane) = input.intake_tier {
@@ -491,16 +462,19 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
             Lane::Local => return local_decision(input, RoutingBasis::CascadeIntakeLocal),
             Lane::Cloud => {
                 if let Some(cand) = input.cloud_candidates.first() {
-                    return cloud_decision(input, cand, RoutingBasis::CascadeIntakeCloud);
+                    return cloud_decision(cand, RoutingBasis::CascadeIntakeCloud);
                 }
                 return local_decision(input, RoutingBasis::CascadeIntakeLocal);
             }
         }
     }
-    // Observation: a held-local (or continuing) session escalates when struggle crosses the bar.
-    let struggling = input.struggle_score >= input.struggle_threshold;
-    if struggling && let Some(cand) = input.cloud_candidates.first() {
-        return cloud_decision(input, cand, RoutingBasis::CascadeObservationSpill);
+    // Re-assessment: a held-local session upgrades when the periodic difficulty readout finds
+    // demonstrated, repeated struggle or stalled progress. Upgrade-only (the caller only fires it
+    // while held-local), so this never downgrades a cloud hold.
+    if matches!(input.reassess_tier, Some(Lane::Cloud))
+        && let Some(cand) = input.cloud_candidates.first()
+    {
+        return cloud_decision(cand, RoutingBasis::CascadeReassessCloud);
     }
     let basis = if matches!(input.held_target, Some(HeldTarget::Local)) {
         RoutingBasis::SessionHeld
@@ -537,8 +511,7 @@ mod tests {
     fn base_input<'a>(candidates: &'a [CloudCandidate]) -> CascadeInput<'a> {
         CascadeInput {
             intake_tier: None,
-            struggle_score: 0.1,
-            struggle_threshold: 0.53,
+            reassess_tier: None,
             event: TurnEvent::ToolResult,
             held_target: None,
             cloud_candidates: candidates,
@@ -633,24 +606,38 @@ mod tests {
     }
 
     #[test]
-    fn observation_escalates_held_local_on_struggle() {
+    fn reassess_cloud_escalates_held_local() {
         let cands = [cand("standard", "std")];
         let mut input = base_input(&cands);
         input.held_target = Some(&HeldTarget::Local);
-        input.struggle_score = 0.7; // above 0.53 threshold
+        input.reassess_tier = Some(Lane::Cloud); // trajectory shows repeated failure / no progress
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Cloud(_)));
-        assert_eq!(d.basis, RoutingBasis::CascadeObservationSpill);
+        assert_eq!(d.basis, RoutingBasis::CascadeReassessCloud);
     }
 
     #[test]
-    fn observation_below_threshold_stays_local() {
+    fn reassess_local_stays_local() {
         let cands = [cand("standard", "std")];
         let mut input = base_input(&cands);
         input.held_target = Some(&HeldTarget::Local);
-        input.struggle_score = 0.3;
+        input.reassess_tier = Some(Lane::Local); // still progressing fine
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Local));
+        assert_eq!(d.basis, RoutingBasis::SessionHeld);
+    }
+
+    #[test]
+    fn reassess_never_downgrades_a_cloud_hold() {
+        // Upgrade-only: the sticky cloud hold wins before the re-assessment branch, so a LOCAL
+        // re-assessment can never pull a cloud hold back local.
+        let cands = [cand("standard", "std")];
+        let held = HeldTarget::Cloud("std".to_string());
+        let mut input = base_input(&cands);
+        input.held_target = Some(&held);
+        input.reassess_tier = Some(Lane::Local);
+        let d = decide_cascade(&input);
+        assert!(matches!(d.target, RouteTarget::Cloud(_)));
         assert_eq!(d.basis, RoutingBasis::SessionHeld);
     }
 
@@ -660,7 +647,6 @@ mod tests {
         let held = HeldTarget::Cloud("std".to_string());
         let mut input = base_input(&cands);
         input.held_target = Some(&held);
-        input.struggle_score = 0.0; // no struggle, but hold persists
         let d = decide_cascade(&input);
         match d.target {
             RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
@@ -752,68 +738,24 @@ mod tests {
     }
 
     #[test]
-    fn no_cloud_candidates_observation_stays_local() {
+    fn no_cloud_candidates_reassess_stays_local() {
         let cands: [CloudCandidate; 0] = [];
         let mut input = base_input(&cands);
-        input.struggle_score = 0.99;
+        input.reassess_tier = Some(Lane::Cloud);
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Local));
     }
 
     #[test]
-    fn extract_reasoning_joins_assistant_blocks_only() {
-        let blocks = vec![
-            CascadeRoleBlock {
-                role: "user".into(),
-                content: "do the task".into(),
-            },
-            CascadeRoleBlock {
-                role: "assistant".into(),
-                content: "hmm let me think".into(),
-            },
-            CascadeRoleBlock {
-                role: "tool".into(),
-                content: "error".into(),
-            },
-            CascadeRoleBlock {
-                role: "assistant".into(),
-                content: "wait that failed".into(),
-            },
-        ];
-        assert_eq!(
-            extract_reasoning(&blocks),
-            "hmm let me think wait that failed"
-        );
-    }
-
-    /// Production blocks are serialized parts arrays, not plain text. The scorer must see the
-    /// reasoning prose, not the JSON markup or the tool-call payload (which for a coding agent
-    /// includes whole file contents): markup tokens appear in every block and would otherwise put a
-    /// constant floor under the score and dilute the signal under L2 normalization.
-    #[test]
-    fn extract_reasoning_unwraps_parts_and_skips_tool_payloads() {
-        let assistant = serde_json::json!([
-            {"type": "thinking", "thinking": "hmm the test still fails"},
-            {"type": "text", "text": "Let me look at the file."},
-            {"type": "tool_use", "id": "toolu_1", "name": "bash",
-             "input": {"cmd": "cat src/main.rs  # a very long file payload"}}
-        ])
-        .to_string();
-        let blocks = vec![
-            CascadeRoleBlock {
-                role: "user".into(),
-                content: serde_json::json!([{"type": "text", "text": "fix it"}]).to_string(),
-            },
-            CascadeRoleBlock {
-                role: "assistant".into(),
-                content: assistant,
-            },
-        ];
-        let out = extract_reasoning(&blocks);
-        assert_eq!(out, "hmm the test still fails Let me look at the file.");
-        for markup in ["\"type\"", "tool_use", "toolu_1", "main.rs"] {
-            assert!(!out.contains(markup), "leaked {markup}: {out}");
-        }
+    fn reassess_prompt_is_evidence_based_with_false_positive_guards() {
+        // Concrete struggle criteria (not a vague "harder than thought" delta).
+        assert!(REASSESS_PROMPT.contains("repeating the same failed"));
+        assert!(REASSESS_PROMPT.contains("same error recurring"));
+        assert!(REASSESS_PROMPT.contains("no forward progress"));
+        // Explicit guards against the two false-positive modes: complexity/length bias.
+        assert!(REASSESS_PROMPT.contains("not by how complex the task sounds"));
+        assert!(REASSESS_PROMPT.contains("not itself a reason to escalate"));
+        assert!(REASSESS_PROMPT.contains("LOCAL or CLOUD"));
     }
 
     #[test]

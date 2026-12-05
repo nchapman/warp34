@@ -5,7 +5,7 @@
 //! flow end to end.
 
 use warp34_host::cascade_router::{
-    cascade::{CascadeInput, Lane, decide_cascade, extract_reasoning},
+    cascade::{CascadeInput, Lane, decide_cascade},
     input::{ApiProtocol, TurnEvent, serialize_request},
     policy::{CloudCandidate, HeldTarget, RouteTarget, RoutingBasis},
     registry::{ProviderEndpoint, WireDialect},
@@ -161,8 +161,7 @@ fn cascade_intake_tier_routes_serialized_task() {
     ];
     let cloud = decide_cascade(&CascadeInput {
         intake_tier: Some(Lane::Cloud),
-        struggle_score: 0.0,
-        struggle_threshold: 0.53,
+        reassess_tier: None,
         event: turn.event,
         held_target: None,
         cloud_candidates: &cands,
@@ -176,8 +175,7 @@ fn cascade_intake_tier_routes_serialized_task() {
 
     let local = decide_cascade(&CascadeInput {
         intake_tier: Some(Lane::Local),
-        struggle_score: 0.0,
-        struggle_threshold: 0.53,
+        reassess_tier: None,
         event: turn.event,
         held_target: None,
         cloud_candidates: &cands,
@@ -188,29 +186,27 @@ fn cascade_intake_tier_routes_serialized_task() {
 }
 
 #[test]
-fn cascade_observation_escalates_on_struggle_reasoning() {
-    // A continuing turn with exposed struggle reasoning escalates a held-local session.
+fn cascade_reassess_upgrades_held_local() {
+    // A continuing turn whose difficulty re-assessment returns CLOUD upgrades a held-local session
+    // (upgrade-only); the conversation itself rides the warm KV in the live readout.
     let req = serde_json::json!({
         "messages": [
             {"role": "user", "content": "Fix the bug"},
-            {"role": "assistant", "content": "hmm wait, let me reconsider. actually that failed. ugh, let me re-check the assumption again and again"},
+            {"role": "assistant", "content": "trying the same fix again"},
             {"role": "tool", "content": "error: still failing"}
         ]
     });
     let turn = serialize_request(ApiProtocol::OpenAiChat, &req);
-    let reasoning = extract_reasoning(&turn.blocks);
-    assert!(reasoning.contains("hmm"));
     let cands = [cloud_candidate("standard", "std")];
     let held = HeldTarget::Local;
     let d = decide_cascade(&CascadeInput {
         intake_tier: None,
-        struggle_score: 0.9,
-        struggle_threshold: 0.53,
+        reassess_tier: Some(Lane::Cloud),
         event: turn.event,
         held_target: Some(&held),
         cloud_candidates: &cands,
         local_base_effort: "high".to_string(),
     });
     assert!(matches!(d.target, RouteTarget::Cloud(_)));
-    assert_eq!(d.basis, RoutingBasis::CascadeObservationSpill);
+    assert_eq!(d.basis, RoutingBasis::CascadeReassessCloud);
 }

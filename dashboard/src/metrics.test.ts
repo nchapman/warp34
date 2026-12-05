@@ -163,7 +163,7 @@ describe("shared metric derivations", () => {
         local_requests: 33,
         cloud_requests: 71,
         intake_cloud_requests: 2,
-        observation_spill_requests: 14,
+        reassess_cloud_requests: 14,
         effort_none: 8,
         effort_low: 22,
         effort_medium: 50,

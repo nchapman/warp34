@@ -311,8 +311,8 @@ def metrics_delta(before: dict[str, Any], after: dict[str, Any], wall_s: float) 
             "cloud_requests": int(ar_after.get("cloud_requests", 0)) - int(ar_before.get("cloud_requests", 0)),
             "intake_cloud_requests": int(ar_after.get("intake_cloud_requests", 0))
             - int(ar_before.get("intake_cloud_requests", 0)),
-            "observation_spill_requests": int(ar_after.get("observation_spill_requests", 0))
-            - int(ar_before.get("observation_spill_requests", 0)),
+            "reassess_cloud_requests": int(ar_after.get("reassess_cloud_requests", 0))
+            - int(ar_before.get("reassess_cloud_requests", 0)),
             "effort": {
                 "none": int(ar_after.get("effort_none", 0)) - int(ar_before.get("effort_none", 0)),
                 "low": int(ar_after.get("effort_low", 0)) - int(ar_before.get("effort_low", 0)),
@@ -352,18 +352,22 @@ def audit_server_log(log_path: pathlib.Path) -> dict[str, Any]:
             if not line:
                 continue
             if '"inference.turn_end"' in line:
-                audit["turns"] += 1
                 try:
                     ev = json.loads(line)
-                    pt = ev.get("prompt_tokens") or 0
-                    if pt > audit["max_prompt_tokens"]:
-                        audit["max_prompt_tokens"] = pt
-                    if audit["context_limit"] is None and ev.get("context_window"):
-                        audit["context_limit"] = ev["context_window"]
-                    if ev.get("thinking_budget_exhausted"):
-                        audit["thinking_budget_exhausted"] += 1
                 except Exception:
-                    pass
+                    audit["turns"] += 1
+                    continue
+                # The router's internal difficulty re-assessment probe is not a client turn.
+                if ev.get("request_id") == "reassess":
+                    continue
+                audit["turns"] += 1
+                pt = ev.get("prompt_tokens") or 0
+                if pt > audit["max_prompt_tokens"]:
+                    audit["max_prompt_tokens"] = pt
+                if audit["context_limit"] is None and ev.get("context_window"):
+                    audit["context_limit"] = ev["context_window"]
+                if ev.get("thinking_budget_exhausted"):
+                    audit["thinking_budget_exhausted"] += 1
                 continue
             if '"inference.http_error"' in line:
                 try:
@@ -569,9 +573,10 @@ def main() -> int:
     ap.add_argument("--online-hub", action="store_true", help="Allow HF Hub network checks in warp34 serve")
     ap.add_argument("--router-cloud", default=None, help="Single cloud escalation target (provider/model or https://host/v1#model); enables the cascade router")
     ap.add_argument(
-        "--router-struggle",
+        "--router-reassess",
+        type=int,
         default=None,
-        help="--router-struggle (p50|p70|p80|p90|p95) when --router-cloud is set",
+        help="--router-reassess <turns>: re-assess difficulty every N held-local turns when --router-cloud is set (default 10; 0 disables)",
     )
     ap.add_argument("--work-dir", required=False, default=None, help="Output directory")
     args = ap.parse_args()
@@ -636,8 +641,8 @@ def main() -> int:
         cmd.append("--offline")
     if args.router_cloud:
         cmd += ["--router-cloud", args.router_cloud]
-        if args.router_struggle:
-            cmd += ["--router-struggle", args.router_struggle]
+        if args.router_reassess is not None:
+            cmd += ["--router-reassess", str(args.router_reassess)]
 
     env = os.environ.copy()
     env["PATH"] = f"/opt/cuda/bin:{env.get('PATH', '')}"

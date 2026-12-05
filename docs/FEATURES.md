@@ -24,7 +24,7 @@ The 22 section numbers are stable inventory references. Readiness IDs group thei
   * **KV Cache Formats:** `--kv-format auto | tq4 | tq4_all | q8_0 | fp8 | fp16 | bf16` (default: `auto`, selecting `tq4` and auto-stepping down to `tq4_all` in `serve` when needed for full context; `fp8` requires `sm_89+`).
   * **Speculative Decoding & Context:** `--speculative auto | mtp | dflash2 | off` (default: `auto` in `serve`/`chat`/`generate`, `off` in `bench`/oracle), `--draft-model <id|path>`, `--mtp-k 1..3` (default 3), `-c` / `--ctx-size <auto|tokens>` or `--kv-pages <n>` (defaults to `auto` up to `256k` / `16,384` pages in `serve`, `16k` / `1,024` pages in `chat`, or `4k` / `256` pages in `generate`).
   * **Serving, Reasoning & LoRA Options:** `--api-key <val>` or `--api-key-env <NAME>`, `--served-model-name <alias>` (`--alias`, `-a`), `--no-webui`, `--lora <name=path_or_repo>` (`--lora-modules`, `--active-lora`), `--max-num-seqs <1..16>` (default 16), `--max-model-len <tokens>` (supports `k`/`M` suffixes), `--reasoning-effort <level>`, `--reasoning-budget <auto|off|n>`, `--reasoning-budget-message <text>`, `--no-reasoning-effort-budget`.
-  * **Cascade Router Options:** `--router-cloud <model>` (single cloud escalation target; including `https://host/v1#model` custom endpoints; omit for local-only), `--router-escalate <rule>` (repeatable natural-language escalation overrides), `--router-struggle <p50|p70|p80|p90|p95>` (discrete exported points).
+  * **Cascade Router Options:** `--router-cloud <model>` (single cloud escalation target; including `https://host/v1#model` custom endpoints; omit for local-only), `--router-escalate <rule>` (repeatable natural-language escalation overrides), `--router-reassess <turns>` (periodic difficulty re-assessment every N held-local turns; default 10, 0 disables).
   * **Model Hub & Offline Options:** `--revision <ref>`, `--draft-revision <ref>`, `--offline` (reads strictly from `HF_HUB_CACHE`).
   * **Multimodal Options:** `--image <path|url>`, `--allow-remote-images` (SSRF-protected HTTP/HTTPS retrieval).
 
@@ -59,8 +59,11 @@ The 22 section numbers are stable inventory references. Readiness IDs group thei
 * **Cascade Local/Cloud Router (`--router-cloud`):**
   * In-process router with no extra GPU model: the loaded workhorse self-assesses a routing lane
     (`LOCAL`/`CLOUD`) at each task boundary via its in-process decision readout (local-biased; the
-    workhorse covers most coding work), and a GPU-free lexical struggle scorer escalates a held-local
-    session to cloud when it crosses the operating point (`--router-struggle p50|p70|p80|p90|p95`).
+    workhorse covers most coding work). Every `--router-reassess <turns>` held-local turns (default
+    10, 0 disables) the router re-assesses difficulty by running the conversation through the normal
+    generation engine — the whole trajectory rides the warm session KV cache (near-zero prefill) —
+    plus a high-signal evidence prompt and a constrained `LOCAL`/`CLOUD` choice; a `CLOUD` verdict
+    upgrades the held-local session to cloud (upgrade-only, no mid-task downgrade).
     Natural-language escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
     override the default for matching tasks. Pure pleasantries stay local via a
     fast path (`cascade_trivial_local`), and a cloud hold is sticky only across agent tool-loop turns.

@@ -1627,7 +1627,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
             "preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)".to_string(),
         ),
         router_banner: Some(
-            "model=\"router\", struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+            "model=\"router\", reassess=10, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
                 .to_string(),
         ),
         lora_adapters: Vec::new(),
@@ -1645,7 +1645,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
         "Vision       : preprocessor_config.json (patch=16, merge=2, pixels=65536..16777216)"
     ));
     assert!(banner.contains(
-        "Router       : model=\"router\", struggle=p80, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
+        "Router       : model=\"router\", reassess=10, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
     ));
     assert!(banner.contains("tq4_all (3.88x, 132B/row TQ4 all attention layers) [auto: stepped down from tq4 to fit full context]"));
     assert!(banner.contains("262144 tokens (16384 pages"));
@@ -1790,7 +1790,7 @@ fn serve_cli_parses_reasoning_budget_and_effort_flags() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn serve_cli_parses_router_struggle() {
+fn serve_cli_parses_router_reassess() {
     let parse = |extra: &[&str]| -> ServeCliConfig {
         let mut args: Vec<String> = vec!["serve".into(), "model".into()];
         args.extend(extra.iter().map(|s| (*s).to_string()));
@@ -1802,13 +1802,22 @@ fn serve_cli_parses_router_struggle() {
         }
         cfg
     };
-    assert_eq!(parse(&[]).router_struggle, None);
+    assert_eq!(parse(&[]).router_reassess, None);
     assert_eq!(
-        parse(&["--router-struggle", "p90"])
-            .router_struggle
-            .as_deref(),
-        Some("p90")
+        parse(&["--router-reassess", "12"]).router_reassess,
+        Some(12)
     );
+    assert_eq!(parse(&["--router-reassess", "0"]).router_reassess, Some(0));
+    // A non-integer turn count fails fast.
+    let mut bad = ServeCliConfig::default();
+    let args = vec![
+        "serve".to_string(),
+        "model".to_string(),
+        "--router-reassess".to_string(),
+        "p90".to_string(),
+    ];
+    let mut i = 2;
+    assert!(bad.parse(&args, &mut i).is_err());
 }
 
 #[test]
@@ -1855,7 +1864,7 @@ fn serve_cli_parses_router_cloud() {
 }
 
 #[test]
-fn router_escalate_and_struggle_require_a_cloud_target() {
+fn router_escalate_and_reassess_require_a_cloud_target() {
     let cfg_for = |extra: &[&str]| -> ServeCliConfig {
         let mut args: Vec<String> = vec!["serve".into(), "model".into()];
         args.extend(extra.iter().map(|s| (*s).to_string()));
@@ -1867,14 +1876,14 @@ fn router_escalate_and_struggle_require_a_cloud_target() {
         }
         cfg
     };
-    // Escalation rules / struggle point are inert without a cloud target -> fail fast at validate.
+    // Escalation rules / re-assessment interval are inert without a cloud target -> fail fast at validate.
     assert!(
         cfg_for(&["--router-escalate", "send cuda to cloud"])
             .validate("serve")
             .is_err()
     );
     assert!(
-        cfg_for(&["--router-struggle", "p90"])
+        cfg_for(&["--router-reassess", "12"])
             .validate("serve")
             .is_err()
     );
@@ -1890,8 +1899,8 @@ fn router_escalate_and_struggle_require_a_cloud_target() {
             "openai/gpt-5",
             "--router-escalate",
             "send cuda to cloud",
-            "--router-struggle",
-            "p90"
+            "--router-reassess",
+            "12"
         ])
         .validate("serve")
         .is_ok()

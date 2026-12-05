@@ -1,7 +1,7 @@
 //! Cascade router types and cloud-candidate resolution via the `models.dev` registry.
 //!
 //! The old `P(pass)` / Stage-1/2 / PII decision logic has been removed; routing is now
-//! the cascade (intake local/cloud lane + lexical struggle observation, see [`super::cascade`]). What
+//! the cascade (intake local/cloud lane + periodic difficulty re-assessment, see [`super::cascade`]). What
 //! remains here is the routing target/decision vocabulary and the resolution of the single cloud
 //! candidate. Routing uses one cloud lane (the configured candidate, assumed frontier-capable);
 //! the `standard`/`frontier` label inferred below is display metadata only, not a routing tier.
@@ -124,9 +124,10 @@ pub enum RoutingBasis {
     CascadeIntakeLocal,
     /// Cascade intake: the workhorse self-assessed the task as needing the cloud lane.
     CascadeIntakeCloud,
-    /// Cascade observation: lexical struggle crossed the bar; escalated a local session.
-    CascadeObservationSpill,
-    /// Cascade default: local (no intake lane, no struggle escalation).
+    /// Cascade re-assessment: the periodic difficulty readout found the task harder than thought;
+    /// escalated a held-local session (upgrade-only).
+    CascadeReassessCloud,
+    /// Cascade default: local (no intake lane, no re-assessment escalation).
     CascadeLocal,
     /// Cascade trivial fast-path: a standalone chat acknowledgment skipped the intake readout.
     CascadeTrivialLocal,
@@ -138,7 +139,7 @@ impl RoutingBasis {
             Self::SessionHeld => "session_held",
             Self::CascadeIntakeLocal => "cascade_intake_local",
             Self::CascadeIntakeCloud => "cascade_intake_cloud",
-            Self::CascadeObservationSpill => "cascade_observation_spill",
+            Self::CascadeReassessCloud => "cascade_reassess_cloud",
             Self::CascadeLocal => "cascade_local",
             Self::CascadeTrivialLocal => "cascade_trivial_local",
         }
@@ -163,12 +164,10 @@ pub enum RouteTarget {
     Cloud(Box<CloudRouteTarget>),
 }
 
-/// The cascade's routing decision. `struggle_score` is the lexical observation signal
-/// (the two fields formerly named `p_pass`/`local_p_pass` both carried it; there is no `P(pass)`).
+/// The cascade's routing decision.
 #[derive(Debug, Clone)]
 pub struct RoutingDecision {
     pub target: RouteTarget,
-    pub struggle_score: f64,
     pub reasoning_effort: String,
     pub basis: RoutingBasis,
     pub latency_ms: f64,

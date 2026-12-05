@@ -1728,13 +1728,12 @@ pub(crate) fn run_serve(
         .collect();
     // Cascade router: enabled when cloud spillover candidates are configured. No extra GPU model is
     // loaded — intake self-assessment runs on the served workhorse's in-process decision readout
-    // and observation is the GPU-free lexical struggle scorer.
+    // and periodic difficulty re-assessment rides the warm conversation KV via the generation engine.
     let mut router_banner: Option<String> = None;
     if let Some(cloud_spec) = serve.router_cloud.as_deref() {
-        let struggle_point = serve
-            .router_struggle
-            .clone()
-            .unwrap_or_else(|| crate::cascade_router::DEFAULT_STRUGGLE_OPERATING_POINT.to_string());
+        let reassess_interval = serve
+            .router_reassess
+            .unwrap_or(crate::cascade_router::DEFAULT_REASSESS_INTERVAL);
         let router = crate::cascade_router::CascadeRouter::load(
             crate::cascade_router::CascadeRouterConfig {
                 cloud_model: Some(cloud_spec.to_string()),
@@ -1744,13 +1743,17 @@ pub(crate) fn run_serve(
                     .clone()
                     .unwrap_or_else(|| "high".to_string()),
                 offline,
-                struggle_model_path: None,
-                struggle_operating_point: struggle_point.clone(),
+                reassess_interval,
                 escalate_rules: serve.router_escalate.clone(),
             },
         )?;
+        let reassess_label = if reassess_interval == 0 {
+            "off".to_string()
+        } else {
+            reassess_interval.to_string()
+        };
         router_banner = Some(format!(
-            "model=\"{model}-router\", struggle={struggle_point}, cloud={}",
+            "model=\"{model}-router\", reassess={reassess_label}, cloud={}",
             router.cloud_summary(),
         ));
         serve.options.cascade_router = Some(std::sync::Arc::new(router));

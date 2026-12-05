@@ -30,7 +30,7 @@ export interface CascadeRouterMetrics {
   local_requests: number;
   cloud_requests: number;
   intake_cloud_requests: number;
-  observation_spill_requests: number;
+  reassess_cloud_requests: number;
   effort_none: number;
   effort_low: number;
   effort_medium: number;
@@ -133,7 +133,7 @@ function isCascadeRouterMetrics(value: unknown): boolean {
       "local_requests",
       "cloud_requests",
       "intake_cloud_requests",
-      "observation_spill_requests",
+      "reassess_cloud_requests",
       "effort_none",
       "effort_low",
       "effort_medium",
