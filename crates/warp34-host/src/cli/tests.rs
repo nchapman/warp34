@@ -1855,6 +1855,51 @@ fn serve_cli_parses_router_cloud() {
 }
 
 #[test]
+fn router_escalate_and_struggle_require_a_cloud_target() {
+    let cfg_for = |extra: &[&str]| -> ServeCliConfig {
+        let mut args: Vec<String> = vec!["serve".into(), "model".into()];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        let mut cfg = ServeCliConfig::default();
+        let mut i = 2;
+        while i < args.len() {
+            assert!(cfg.parse(&args, &mut i).unwrap(), "unparsed {}", args[i]);
+            i += 1;
+        }
+        cfg
+    };
+    // Escalation rules / struggle point are inert without a cloud target -> fail fast at validate.
+    assert!(
+        cfg_for(&["--router-escalate", "send cuda to cloud"])
+            .validate("serve")
+            .is_err()
+    );
+    assert!(
+        cfg_for(&["--router-struggle", "p90"])
+            .validate("serve")
+            .is_err()
+    );
+    assert!(
+        cfg_for(&["--router-cloud", "none", "--router-escalate", "x"])
+            .validate("serve")
+            .is_err()
+    );
+    // With a cloud target they are accepted; local-only without router flags is fine.
+    assert!(
+        cfg_for(&[
+            "--router-cloud",
+            "openai/gpt-5",
+            "--router-escalate",
+            "send cuda to cloud",
+            "--router-struggle",
+            "p90"
+        ])
+        .validate("serve")
+        .is_ok()
+    );
+    assert!(cfg_for(&[]).validate("serve").is_ok());
+}
+
+#[test]
 fn serve_cli_parses_router_escalate_rules() {
     let parse = |extra: &[&str]| -> ServeCliConfig {
         let mut args: Vec<String> = vec!["serve".into(), "model".into()];

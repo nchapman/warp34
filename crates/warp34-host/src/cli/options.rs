@@ -570,6 +570,20 @@ impl ServeCliConfig {
                 "--served-model-name must be nonempty and contain no control characters".into(),
             );
         }
+        if sub == "serve" && (!self.router_escalate.is_empty() || self.router_struggle.is_some()) {
+            let local_only = self.router_cloud.as_deref().is_none_or(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "" | "none" | "local"
+                )
+            });
+            if local_only {
+                return Err(
+                    "--router-escalate/--router-struggle require a cloud target; pass --router-cloud <provider/model>"
+                        .into(),
+                );
+            }
+        }
         self.options.validate()
     }
 

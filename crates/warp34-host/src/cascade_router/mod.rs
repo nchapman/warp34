@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, Lane, build_intake_request, decide_cascade, extract_reasoning,
-    is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
+    CascadeInput, IntakeAssessor, Lane, build_escalate_block, build_intake_request, decide_cascade,
+    extract_reasoning, is_affirmation, is_trivial_acknowledgment, parse_intake_assessment,
 };
 use input::{
     ApiProtocol, SerializedCascadeInput, TurnEvent, derive_prefix_session_key_from_serialized,
@@ -298,7 +298,7 @@ pub struct CascadeRouter {
     metrics: Arc<RouterMetrics>,
     struggle_model: StruggleModel,
     struggle_threshold: f64,
-    escalate_rules: Vec<String>,
+    escalate_block: String,
     /// Server-supplied in-process decision-readout closure (attached after the server state
     /// exists). `RwLock` because `route_*` takes `&self`.
     intake_assessor: RwLock<Option<IntakeAssessor>>,
@@ -445,7 +445,7 @@ impl CascadeRouter {
             metrics: Arc::new(RouterMetrics::default()),
             struggle_model,
             struggle_threshold,
-            escalate_rules: cfg.escalate_rules.clone(),
+            escalate_block: build_escalate_block(&cfg.escalate_rules),
             intake_assessor: RwLock::new(None),
         })
     }
@@ -574,7 +574,7 @@ impl CascadeRouter {
                     match assessor(build_intake_request(
                         &task_text,
                         prior_assistant.as_deref(),
-                        &self.escalate_rules,
+                        &self.escalate_block,
                     ))
                     .await
                     {

@@ -97,10 +97,47 @@ const ESCALATE_RULES_CHARS: usize = 2000;
 /// task. User escalation rules are appended as override directives the assessor applies verbatim.
 /// Both inputs are serialized role-block parts; they are unwrapped to plain text (JSON markup
 /// would otherwise dominate the readout) and bounded so a pasted file keeps the readout small.
+/// Assemble the operator's escalation rules into a bounded instruction block, once at startup.
+/// Whole rules are kept (never cut mid-rule) until the char budget is exhausted; any dropped rules
+/// are announced a single time at load so the operator knows immediately, not once per request.
+/// Returns an empty string when there are no rules.
+pub fn build_escalate_block(rules: &[String]) -> String {
+    let header = "\n\nUser escalation rules — these override the default; apply them exactly:\n";
+    let budget = ESCALATE_RULES_CHARS.saturating_sub(header.chars().count());
+    let mut block = String::new();
+    let mut used = 0usize;
+    let mut kept = 0usize;
+    for rule in rules {
+        let rule = rule.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        let line = format!("- {rule}\n");
+        let cost = line.chars().count();
+        if used + cost > budget {
+            break;
+        }
+        used += cost;
+        kept += 1;
+        block.push_str(&line);
+    }
+    if kept == 0 {
+        return String::new();
+    }
+    let total = rules.iter().filter(|r| !r.trim().is_empty()).count();
+    if kept < total {
+        eprintln!(
+            "[warp34-cascade] escalation rules exceed the {ESCALATE_RULES_CHARS}-char budget; kept \
+             {kept}/{total} whole rules (the rest will not apply)"
+        );
+    }
+    format!("{header}{block}")
+}
+
 pub fn build_intake_request(
     task_text: &str,
     prior_assistant: Option<&str>,
-    escalate_rules: &[String],
+    escalate_block: &str,
 ) -> Value {
     let task = head_truncate(&plain_text(task_text), TASK_CONTEXT_CHARS);
     let context = match prior_assistant
@@ -118,28 +155,7 @@ only, not the task to route. If the request is referential (\"continue\", \"yep\
 resolve it against the prior response to determine the actual task, then assess that task. Which \
 lane handles it well: LOCAL or CLOUD?"
     );
-    if !escalate_rules.is_empty() {
-        let mut block = String::from(
-            "\n\nUser escalation rules — these override the default; apply them exactly:\n",
-        );
-        for rule in escalate_rules {
-            let rule = rule.trim();
-            if !rule.is_empty() {
-                block.push_str("- ");
-                block.push_str(rule);
-                block.push('\n');
-            }
-        }
-        if block.chars().count() > ESCALATE_RULES_CHARS {
-            eprintln!(
-                "[warp34-cascade] escalation rules exceed {ESCALATE_RULES_CHARS} chars; truncating \
-                 (oversized rules may not apply)"
-            );
-            block = block.chars().take(ESCALATE_RULES_CHARS).collect();
-            block.push('…');
-        }
-        instructions.push_str(&block);
-    }
+    instructions.push_str(escalate_block);
     json!({
         "context": context,
         "decisions": [{
@@ -188,7 +204,7 @@ pub fn parse_intake_assessment(resp: &Value) -> Option<(Lane, f64)> {
         let confidence = ans
             .get("probabilities")
             .and_then(Value::as_object)
-            .and_then(|p| p.get(lane.label()))
+            .and_then(|p| p.get(choice).or_else(|| p.get(lane.label())))
             .and_then(Value::as_f64)
             .unwrap_or(1.0);
         return Some((lane, confidence));
@@ -550,6 +566,10 @@ mod tests {
         );
         let choice = json!({"answers": {"tier": {"type": "choice", "choice": "LOCAL", "probabilities": {"LOCAL": 0.9, "CLOUD": 0.1}}}});
         assert_eq!(parse_intake_assessment(&choice), Some((Lane::Local, 0.9)));
+        // A leniently-parsed legacy label still reports its actual probability (raw choice key),
+        // not a hard-coded 1.0.
+        let legacy = json!({"answers": {"tier": {"type": "choice", "choice": "FRONTIER", "probabilities": {"FRONTIER": 0.62, "LOCAL": 0.38}}}});
+        assert_eq!(parse_intake_assessment(&legacy), Some((Lane::Cloud, 0.62)));
         assert_eq!(parse_intake_assessment(&json!({})), None);
         assert_eq!(Lane::Cloud.label(), "CLOUD");
         assert_eq!(Lane::Local.label(), "LOCAL");
@@ -681,17 +701,17 @@ mod tests {
 
     #[test]
     fn intake_request_carries_truncated_prior_assistant_context() {
-        let req = build_intake_request("what is 2+2?", Some("Here is a complex refactor ..."), &[]);
+        let req = build_intake_request("what is 2+2?", Some("Here is a complex refactor ..."), "");
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.contains("[New user request]\nwhat is 2+2?"));
         assert!(ctx.contains("[Prior assistant response — context only]"));
         assert!(ctx.contains("complex refactor"));
         // No prior assistant -> context is just the new request.
-        let bare = build_intake_request("fix the bug", None, &[]);
+        let bare = build_intake_request("fix the bug", None, "");
         assert_eq!(bare["context"].as_str().unwrap(), "fix the bug");
         // Oversized prior response is tail-truncated to the bound.
         let long = "x".repeat(PRIOR_CONTEXT_CHARS + 500);
-        let trunc = build_intake_request("next", Some(&long), &[]);
+        let trunc = build_intake_request("next", Some(&long), "");
         let ctx = trunc["context"].as_str().unwrap();
         assert!(ctx.contains('…'));
         assert!(ctx.len() < long.len());
@@ -700,7 +720,7 @@ mod tests {
     #[test]
     fn intake_request_is_binary_and_carries_escalation_rules() {
         // Binary lane options; no rules -> no escalation block.
-        let bare = build_intake_request("fix the bug", None, &[]);
+        let bare = build_intake_request("fix the bug", None, "");
         assert_eq!(bare["decisions"][0]["options"], json!(["LOCAL", "CLOUD"]));
         let instr = bare["decisions"][0]["instructions"].as_str().unwrap();
         assert!(!instr.contains("User escalation rules"));
@@ -710,21 +730,25 @@ mod tests {
             "  ".to_string(), // blank rules are dropped
             "keep all UI work local".to_string(),
         ];
-        let req = build_intake_request("optimize this kernel", None, &rules);
+        let req = build_intake_request("optimize this kernel", None, &build_escalate_block(&rules));
         let instr = req["decisions"][0]["instructions"].as_str().unwrap();
         assert!(instr.contains("User escalation rules"));
         assert!(instr.contains("- send all cuda coding to the frontier model"));
         assert!(instr.contains("- keep all UI work local"));
         assert!(!instr.contains("-   "));
-        // An oversized rule block is bounded so it cannot overflow the readout and silently drop
-        // the escalation (fallback-to-local).
+        // Escalate rules are bounded once at load on whole-rule boundaries: a rule too large to
+        // fit is dropped (announced at load), never cut mid-rule into the readout.
         let huge = vec!["x".repeat(ESCALATE_RULES_CHARS + 500)];
-        let req = build_intake_request("task", None, &huge);
-        let instr = req["decisions"][0]["instructions"].as_str().unwrap();
-        assert!(instr.contains('…'));
-        assert!(
-            instr.chars().count() < LOCAL_CLOUD_PROMPT.chars().count() + ESCALATE_RULES_CHARS + 512
-        );
+        assert_eq!(build_escalate_block(&huge), "");
+        // A fitting rule followed by an oversized one keeps the whole first rule only.
+        let mixed = vec![
+            "keep UI local".to_string(),
+            "x".repeat(ESCALATE_RULES_CHARS),
+        ];
+        let block = build_escalate_block(&mixed);
+        assert!(block.contains("- keep UI local"));
+        assert!(!block.contains("xxxx"));
+        assert!(block.chars().count() <= ESCALATE_RULES_CHARS);
     }
 
     #[test]
@@ -804,7 +828,7 @@ mod tests {
             {"type": "text", "text": "prior answer"}
         ])
         .to_string();
-        let req = build_intake_request(&task, Some(&prior), &[]);
+        let req = build_intake_request(&task, Some(&prior), "");
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.contains("[New user request]\nFix the deletion cascade bug."));
         assert!(ctx.contains("[Prior assistant response"));
@@ -814,7 +838,7 @@ mod tests {
         );
         // The task is head-truncated so a pasted file cannot overflow the readout.
         let huge = "x".repeat(TASK_CONTEXT_CHARS + 500);
-        let req = build_intake_request(&huge, None, &[]);
+        let req = build_intake_request(&huge, None, "");
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.ends_with('…'));
         assert!(ctx.chars().count() <= TASK_CONTEXT_CHARS + 2);
