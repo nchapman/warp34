@@ -405,18 +405,17 @@ pub(crate) fn image_content_hash(rgb: &[u8], out_h: usize, out_w: usize) -> u64 
     h.wrapping_mul(0x100000001b3)
 }
 
-/// Warm host patch cache key: blake3-256 over the *raw* payload bytes + processing
-/// geometry, with vLLM-style length framing (8-byte LE length before every chunk, as in
-/// `multimodal/hasher.py`) so distinct inputs can never serialize to identical digest
-/// input. Keying the raw input (not decoded RGB) lets a hit skip decode entirely,
-/// mirroring vLLM's hash-before-processing flow; geometry plays the role of vLLM's
-/// processor kwargs in the hash.
+/// Warm host patch cache key: blake3-256 over the *raw* payload bytes + **every**
+/// preprocessing parameter that determines the cached value (geometry, temporal patch
+/// size, normalization), with vLLM-style length framing (8-byte LE length before every
+/// chunk, as in `multimodal/hasher.py`) so distinct inputs can never serialize to identical
+/// digest input. Keying the raw input (not decoded RGB) lets a hit skip decode entirely,
+/// mirroring vLLM's hash-before-processing flow; the config plays the role of vLLM's
+/// processor kwargs. Both ingress paths (chat + decision) share one process-wide cache,
+/// so omitting any output-determining parameter would allow cross-config contamination.
 pub fn payload_cache_key(
     payload: &ImagePayload,
-    patch_size: usize,
-    spatial_merge_size: usize,
-    min_pixels: usize,
-    max_pixels: usize,
+    cfg: &VisionPreprocessorConfig,
 ) -> ingress::PatchCacheKey {
     let mut hasher = blake3::Hasher::new();
     let mut frame = |chunk: &[u8]| {
@@ -434,9 +433,19 @@ pub fn payload_cache_key(
             frame(&width.to_le_bytes());
         }
     }
-    for v in [patch_size, spatial_merge_size, min_pixels, max_pixels] {
+    for v in [
+        cfg.patch_size,
+        cfg.temporal_patch_size,
+        cfg.spatial_merge_size,
+        cfg.min_pixels,
+        cfg.max_pixels,
+    ] {
         frame(&v.to_le_bytes());
     }
+    for v in cfg.image_mean.iter().chain(cfg.image_std.iter()) {
+        frame(&v.to_le_bytes());
+    }
+    frame(&cfg.rescale_factor.to_le_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -719,7 +728,7 @@ fn decode_standard_raster(
     }
     let dyn_img = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("failed to decode {fmt:?} image: {e}"))?;
-    let rgb = clip_16bit_channels(dyn_img).into_rgb8();
+    let rgb = reduce_16bit_channels(dyn_img).into_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     if w == 0 || h == 0 {
         return Err("decoded image has zero width or height".to_string());
@@ -727,12 +736,16 @@ fn decode_standard_raster(
     Ok((rgb.into_raw(), h, w))
 }
 
-/// Pillow (and therefore vLLM, which uses `Image.open(...).convert("RGB")`) *clips*
-/// 16-bit channels to 8-bit (`I;16` value 257 -> 255), while the `image` crate rescales
-/// (`(v + 128) / 257`). Match the donor semantics so 16-bit PNGs produce identical patches.
-fn clip_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
+/// 16-bit PNG channel reduction matched to Pillow (and therefore vLLM): grayscale
+/// (`I;16`) `convert("RGB")` **clips** via CLIP8 (257 -> 255), while color/alpha
+/// (`RGB;16B` / `RGBA;16B` rawmodes) keeps the **high byte** (`v >> 8`). The `image`
+/// crate rescales everything (`(v + 128) / 257`), which matches neither, so reduce
+/// explicitly. (Pillow rejects 16-bit gray+alpha PNGs outright; `>> 8` is the sane
+/// reduction there.)
+fn reduce_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
     use image::DynamicImage::*;
     let clip = |v: u16| v.min(255) as u8;
+    let hi = |v: u16| (v >> 8) as u8;
     match img {
         ImageLuma16(b) => ImageLuma8(image::ImageBuffer::from_fn(
             b.width(),
@@ -744,7 +757,7 @@ fn clip_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
             b.height(),
             |x, y| {
                 let p = b.get_pixel(x, y);
-                image::LumaA([clip(p[0]), clip(p[1])])
+                image::LumaA([hi(p[0]), hi(p[1])])
             },
         )),
         ImageRgb16(b) => ImageRgb8(image::ImageBuffer::from_fn(
@@ -752,7 +765,7 @@ fn clip_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
             b.height(),
             |x, y| {
                 let p = b.get_pixel(x, y);
-                image::Rgb([clip(p[0]), clip(p[1]), clip(p[2])])
+                image::Rgb([hi(p[0]), hi(p[1]), hi(p[2])])
             },
         )),
         ImageRgba16(b) => ImageRgba8(image::ImageBuffer::from_fn(
@@ -760,7 +773,7 @@ fn clip_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
             b.height(),
             |x, y| {
                 let p = b.get_pixel(x, y);
-                image::Rgba([clip(p[0]), clip(p[1]), clip(p[2]), clip(p[3])])
+                image::Rgba([hi(p[0]), hi(p[1]), hi(p[2]), hi(p[3])])
             },
         )),
         other => other,
@@ -2590,17 +2603,10 @@ mod tests {
     }
 
     #[test]
-    fn payload_cache_key_is_framed_and_geometry_sensitive() {
+    fn payload_cache_key_is_framed_and_config_sensitive() {
         let cfg = VisionPreprocessorConfig::default();
-        let key = |payload: &ImagePayload, min_p: usize| {
-            payload_cache_key(
-                payload,
-                cfg.patch_size,
-                cfg.spatial_merge_size,
-                min_p,
-                cfg.max_pixels,
-            )
-        };
+        let key =
+            |payload: &ImagePayload, c: &VisionPreprocessorConfig| payload_cache_key(payload, c);
         let a = ImagePayload::Encoded {
             bytes: b"ab".to_vec(),
             mime_hint: Some("c".into()),
@@ -2610,10 +2616,26 @@ mod tests {
             mime_hint: Some("".into()),
         };
         // Length framing: ("ab","c") and ("abc","") must not collide.
-        assert_ne!(key(&a, cfg.min_pixels), key(&b, cfg.min_pixels));
-        // Same input + geometry is stable; geometry changes the key.
-        assert_eq!(key(&a, cfg.min_pixels), key(&a, cfg.min_pixels));
-        assert_ne!(key(&a, cfg.min_pixels), key(&a, cfg.min_pixels + 1));
+        assert_ne!(key(&a, &cfg), key(&b, &cfg));
+        // Same input + config is stable.
+        assert_eq!(key(&a, &cfg), key(&a, &cfg));
+        // Every output-determining parameter changes the key (chat and decision paths
+        // share one process-wide cache).
+        let mut c = cfg.clone();
+        c.min_pixels += 1;
+        assert_ne!(key(&a, &cfg), key(&a, &c));
+        let mut c = cfg.clone();
+        c.temporal_patch_size += 1;
+        assert_ne!(key(&a, &cfg), key(&a, &c));
+        let mut c = cfg.clone();
+        c.image_mean[0] += 0.01;
+        assert_ne!(key(&a, &cfg), key(&a, &c));
+        let mut c = cfg.clone();
+        c.image_std[2] += 0.01;
+        assert_ne!(key(&a, &cfg), key(&a, &c));
+        let mut c = cfg.clone();
+        c.rescale_factor *= 2.0;
+        assert_ne!(key(&a, &cfg), key(&a, &c));
     }
 
     #[test]

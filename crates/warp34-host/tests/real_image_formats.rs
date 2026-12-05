@@ -42,6 +42,13 @@ const CORPUS: &[Golden] = &[
         rgb_sha256: "61b3dd34a18b9f0325ceebf132c55052d7614568e716e757096f3b4f63ef3a4a",
     },
     Golden {
+        name: "rgb16.png",
+        bytes: include_bytes!("../../../tools/oracle/fixtures/vision_formats/rgb16.png"),
+        dims: (240, 320),
+        // High-byte reduction of v*257 recovers the source 8-bit pixels (same RGB as alpha.png).
+        rgb_sha256: "6c74a60f085d6bb030ba65828a669302cfeab451d365e84481444a78193b4435",
+    },
+    Golden {
         name: "progressive.jpg",
         bytes: include_bytes!("../../../tools/oracle/fixtures/vision_formats/progressive.jpg"),
         dims: (240, 320),

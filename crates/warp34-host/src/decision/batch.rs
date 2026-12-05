@@ -82,6 +82,19 @@ pub fn parse_decision_images(
     let mut expected_tokens = 0usize;
     let mut miss_bytes = Vec::with_capacity(arr.len());
     let mut fetched_bytes = 0usize;
+    // Cache-key config mirroring `preprocess_rgb_image`'s hardcoded normalization, so
+    // decision-path entries can never collide with chat-path entries in the shared cache.
+    let key_cfg = crate::vision::VisionPreprocessorConfig {
+        source_name: "decision",
+        image_mean: [0.5, 0.5, 0.5],
+        image_std: [0.5, 0.5, 0.5],
+        rescale_factor: 1.0 / 255.0,
+        min_pixels,
+        max_pixels,
+        patch_size: vcfg.patch_size,
+        temporal_patch_size: vcfg.temporal_patch_size,
+        spatial_merge_size: vcfg.spatial_merge_size,
+    };
     for (idx, item) in arr.iter().enumerate() {
         let url: String = if let Some(s) = item.as_str() {
             s.to_owned()
@@ -147,13 +160,7 @@ pub fn parse_decision_images(
         }
         // vLLM-style hash-before-processing: a warm hit skips decode + preprocess and
         // needs no pool share (cache cap accounts for its bytes).
-        let key = crate::vision::payload_cache_key(
-            &payload,
-            vcfg.patch_size,
-            vcfg.spatial_merge_size,
-            min_pixels,
-            max_pixels,
-        );
+        let key = crate::vision::payload_cache_key(&payload, &key_cfg);
         if let Some(cached) = crate::vision::ingress::patch_cache().get(key) {
             fetched.push(DecisionIngressImage::Hit(cached));
             continue;

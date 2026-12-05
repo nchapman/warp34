@@ -793,13 +793,7 @@ pub fn parse_openai_messages_with_vision_config(
             // vLLM-style hash-before-processing: a warm hit on the raw payload skips
             // decode + preprocess entirely and needs no pool share (cache cap accounts
             // for its bytes).
-            let key = crate::vision::payload_cache_key(
-                &payload,
-                vision_preprocessor.patch_size,
-                vision_preprocessor.spatial_merge_size,
-                vision_preprocessor.min_pixels,
-                vision_preprocessor.max_pixels,
-            );
+            let key = crate::vision::payload_cache_key(&payload, vision_preprocessor);
             if let Some(cached) = crate::vision::ingress::patch_cache().get(key) {
                 fetched.push(IngressImage::Hit(cached));
                 continue;
