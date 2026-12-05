@@ -398,6 +398,48 @@ fn fnv1a_hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
+/// Content digest shared by the radix/embed caches and the warm host patch cache.
+pub(crate) fn image_content_hash(rgb: &[u8], out_h: usize, out_w: usize) -> u64 {
+    let mut h = fnv1a_hash_bytes(rgb);
+    h ^= ((out_h as u64) << 32) | (out_w as u64);
+    h.wrapping_mul(0x100000001b3)
+}
+
+/// Warm host patch cache key: blake3-256 over the *raw* payload bytes + processing
+/// geometry, with vLLM-style length framing (8-byte LE length before every chunk, as in
+/// `multimodal/hasher.py`) so distinct inputs can never serialize to identical digest
+/// input. Keying the raw input (not decoded RGB) lets a hit skip decode entirely,
+/// mirroring vLLM's hash-before-processing flow; geometry plays the role of vLLM's
+/// processor kwargs in the hash.
+pub fn payload_cache_key(
+    payload: &ImagePayload,
+    patch_size: usize,
+    spatial_merge_size: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> ingress::PatchCacheKey {
+    let mut hasher = blake3::Hasher::new();
+    let mut frame = |chunk: &[u8]| {
+        hasher.update(&(chunk.len() as u64).to_le_bytes());
+        hasher.update(chunk);
+    };
+    match payload {
+        ImagePayload::Encoded { bytes, mime_hint } => {
+            frame(bytes);
+            frame(mime_hint.as_deref().unwrap_or("").as_bytes());
+        }
+        ImagePayload::FixtureRgb { rgb, height, width } => {
+            frame(rgb);
+            frame(&height.to_le_bytes());
+            frame(&width.to_le_bytes());
+        }
+    }
+    for v in [patch_size, spatial_merge_size, min_pixels, max_pixels] {
+        frame(&v.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Resizes an `[H, W, 3]` RGB `u8` image via `smart_resize` + bicubic interpolation,
 /// normalizes with `cfg.image_mean` / `cfg.image_std` / `cfg.rescale_factor`, duplicates across
 /// `cfg.temporal_patch_size`, and extracts `[N_patches, patch_dim]` in merge-grouped order.
@@ -473,9 +515,7 @@ fn preprocess_rgb_image_inner(
     let factor = patch_size * spatial_merge_size;
     let (out_h, out_w) = smart_resize(height, width, factor, min_pixels, max_pixels);
 
-    let mut content_hash = fnv1a_hash_bytes(rgb);
-    content_hash ^= ((out_h as u64) << 32) | (out_w as u64);
-    content_hash = content_hash.wrapping_mul(0x100000001b3);
+    let content_hash = image_content_hash(rgb, out_h, out_w);
 
     // Bicubic resize + normalize `(val / 255.0 - 0.5) / 0.5 = val / 127.5 - 1.0`
     let mut norm_chw = vec![0.0f32; 3 * out_h * out_w];
@@ -679,7 +719,7 @@ fn decode_standard_raster(
     }
     let dyn_img = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("failed to decode {fmt:?} image: {e}"))?;
-    let rgb = dyn_img.into_rgb8();
+    let rgb = clip_16bit_channels(dyn_img).into_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     if w == 0 || h == 0 {
         return Err("decoded image has zero width or height".to_string());
@@ -687,8 +727,61 @@ fn decode_standard_raster(
     Ok((rgb.into_raw(), h, w))
 }
 
+/// Pillow (and therefore vLLM, which uses `Image.open(...).convert("RGB")`) *clips*
+/// 16-bit channels to 8-bit (`I;16` value 257 -> 255), while the `image` crate rescales
+/// (`(v + 128) / 257`). Match the donor semantics so 16-bit PNGs produce identical patches.
+fn clip_16bit_channels(img: image::DynamicImage) -> image::DynamicImage {
+    use image::DynamicImage::*;
+    let clip = |v: u16| v.min(255) as u8;
+    match img {
+        ImageLuma16(b) => ImageLuma8(image::ImageBuffer::from_fn(
+            b.width(),
+            b.height(),
+            |x, y| image::Luma([clip(b.get_pixel(x, y)[0])]),
+        )),
+        ImageLumaA16(b) => ImageLumaA8(image::ImageBuffer::from_fn(
+            b.width(),
+            b.height(),
+            |x, y| {
+                let p = b.get_pixel(x, y);
+                image::LumaA([clip(p[0]), clip(p[1])])
+            },
+        )),
+        ImageRgb16(b) => ImageRgb8(image::ImageBuffer::from_fn(
+            b.width(),
+            b.height(),
+            |x, y| {
+                let p = b.get_pixel(x, y);
+                image::Rgb([clip(p[0]), clip(p[1]), clip(p[2])])
+            },
+        )),
+        ImageRgba16(b) => ImageRgba8(image::ImageBuffer::from_fn(
+            b.width(),
+            b.height(),
+            |x, y| {
+                let p = b.get_pixel(x, y);
+                image::Rgba([clip(p[0]), clip(p[1]), clip(p[2]), clip(p[3])])
+            },
+        )),
+        other => other,
+    }
+}
+
 // libjpeg-turbo's accurate integer IDCT and fancy chroma upsampling match Pillow.
 // The v3 API exposes limits missing from the high-level turbojpeg wrapper.
+
+/// EXIF display orientation from the JPEG APP1 header (headers-only parse). vLLM applies
+/// `ImageOps.exif_transpose` to every image (`multimodal/image.py`); we mirror that for
+/// JPEG, the format that carries orientation in practice. PNG eXIf chunks are not handled
+/// (the `image` crate does not expose them); they are vanishingly rare in agent traffic.
+fn jpeg_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    use image::ImageDecoder;
+    image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes))
+        .ok()
+        .and_then(|mut d| d.orientation().ok())
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
 fn decode_jpeg_rgb(raw: &[u8]) -> std::result::Result<(Vec<u8>, usize, usize), String> {
     use turbojpeg_sys::*;
     struct Decoder(tjhandle);
@@ -747,7 +840,19 @@ fn decode_jpeg_rgb(raw: &[u8]) -> std::result::Result<(Vec<u8>, usize, usize), S
         {
             return Err(error());
         }
-        Ok((rgb, h, w))
+        // Apply EXIF display orientation to match vLLM's exif_transpose (Pillow golden).
+        let orient = jpeg_exif_orientation(raw);
+        if orient == image::metadata::Orientation::NoTransforms {
+            return Ok((rgb, h, w));
+        }
+        let mut img = image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(w as u32, h as u32, rgb)
+                .ok_or("JPEG decode produced no image")?,
+        );
+        img.apply_orientation(orient);
+        let rgb8 = img.into_rgb8();
+        let (w, h) = (rgb8.width() as usize, rgb8.height() as usize);
+        Ok((rgb8.into_raw(), h, w))
     }
 }
 
@@ -1033,12 +1138,21 @@ fn sniff_encoded_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
         return (bytes.len() >= 24).then(|| (be32(&bytes[20..24]), be32(&bytes[16..20])));
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return image::ImageReader::new(std::io::Cursor::new(bytes))
+        let (h, w) = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
             .ok()?
             .into_dimensions()
             .ok()
-            .map(|(w, h)| (h as usize, w as usize));
+            .map(|(w, h)| (h as usize, w as usize))?;
+        // EXIF orientations 5-8 swap the display axes; the reservation/token math must
+        // see the same geometry the decoder will produce after exif_transpose.
+        return Some(match jpeg_exif_orientation(bytes) {
+            image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH => (w, h),
+            _ => (h, w),
+        });
     }
     if bytes.starts_with(b"P6") {
         // Same comment-aware tokenizer as the decoder.
@@ -2473,6 +2587,33 @@ mod tests {
                 "({h}, {w})"
             );
         }
+    }
+
+    #[test]
+    fn payload_cache_key_is_framed_and_geometry_sensitive() {
+        let cfg = VisionPreprocessorConfig::default();
+        let key = |payload: &ImagePayload, min_p: usize| {
+            payload_cache_key(
+                payload,
+                cfg.patch_size,
+                cfg.spatial_merge_size,
+                min_p,
+                cfg.max_pixels,
+            )
+        };
+        let a = ImagePayload::Encoded {
+            bytes: b"ab".to_vec(),
+            mime_hint: Some("c".into()),
+        };
+        let b = ImagePayload::Encoded {
+            bytes: b"abc".to_vec(),
+            mime_hint: Some("".into()),
+        };
+        // Length framing: ("ab","c") and ("abc","") must not collide.
+        assert_ne!(key(&a, cfg.min_pixels), key(&b, cfg.min_pixels));
+        // Same input + geometry is stable; geometry changes the key.
+        assert_eq!(key(&a, cfg.min_pixels), key(&a, cfg.min_pixels));
+        assert_ne!(key(&a, cfg.min_pixels), key(&a, cfg.min_pixels + 1));
     }
 
     #[test]

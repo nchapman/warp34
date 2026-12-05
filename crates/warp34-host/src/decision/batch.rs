@@ -47,6 +47,17 @@ pub(super) fn validate_decision_media_fields(
     Ok(Some(arr.as_slice()))
 }
 
+/// Phase-1 ingress outcome per image (mirrors the chat path): warm hit or miss with its
+/// raw payload, expected patch cost, and cache key.
+enum DecisionIngressImage {
+    Hit(crate::vision::PreprocessedImage),
+    Miss {
+        payload: crate::vision::ImagePayload,
+        exp_bytes: usize,
+        key: crate::vision::ingress::PatchCacheKey,
+    },
+}
+
 pub fn parse_decision_images(
     body: &Value,
     profile: &DecisionModelProfile,
@@ -67,9 +78,9 @@ pub fn parse_decision_images(
     let deadline = std::time::Instant::now() + crate::remote_images::REMOTE_IMAGE_TIMEOUT;
     // Phase 1: resolve URLs, fetch compressed payloads, sniff header dimensions. Check the
     // whole request against the serving context and reserve host patch bytes before decoding.
-    let mut fetched = Vec::with_capacity(arr.len());
+    let mut fetched: Vec<DecisionIngressImage> = Vec::with_capacity(arr.len());
     let mut expected_tokens = 0usize;
-    let mut expected_bytes = Vec::with_capacity(arr.len());
+    let mut miss_bytes = Vec::with_capacity(arr.len());
     let mut fetched_bytes = 0usize;
     for (idx, item) in arr.iter().enumerate() {
         let url: String = if let Some(s) = item.as_str() {
@@ -134,6 +145,19 @@ pub fn parse_decision_images(
                 "images[{idx}]: images expand to {expected_tokens} vision tokens, exceeding the {limit}-token serving context; reduce image count, resolution, or history length"
             )));
         }
+        // vLLM-style hash-before-processing: a warm hit skips decode + preprocess and
+        // needs no pool share (cache cap accounts for its bytes).
+        let key = crate::vision::payload_cache_key(
+            &payload,
+            vcfg.patch_size,
+            vcfg.spatial_merge_size,
+            min_pixels,
+            max_pixels,
+        );
+        if let Some(cached) = crate::vision::ingress::patch_cache().get(key) {
+            fetched.push(DecisionIngressImage::Hit(cached));
+            continue;
+        }
         let exp_bytes = crate::vision::expected_patch_bytes(
             h,
             w,
@@ -143,17 +167,32 @@ pub fn parse_decision_images(
             min_pixels,
             max_pixels,
         );
-        expected_bytes.push(exp_bytes);
-        fetched.push((payload, exp_bytes));
+        miss_bytes.push(exp_bytes);
+        fetched.push(DecisionIngressImage::Miss {
+            payload,
+            exp_bytes,
+            key,
+        });
     }
     let mut guards = crate::vision::ingress::patch_pool()
-        .reserve_many(&expected_bytes, crate::vision::ingress::RESERVE_TIMEOUT)
-        .map_err(DecisionError::bad_request)?;
-    // Phase 2: decode + preprocess under the reservation.
+        .reserve_many(&miss_bytes, crate::vision::ingress::RESERVE_TIMEOUT)
+        .map_err(DecisionError::bad_request)?
+        .into_iter();
+    // Phase 2: decode + preprocess the misses under the reservation.
     let mut out = Vec::with_capacity(fetched.len());
-    for (idx, ((payload, recorded_bytes), guard)) in
-        fetched.into_iter().zip(guards.drain(..)).enumerate()
-    {
+    for (idx, entry) in fetched.into_iter().enumerate() {
+        let (payload, recorded_bytes, key) = match entry {
+            DecisionIngressImage::Hit(cached) => {
+                out.push(cached);
+                continue;
+            }
+            DecisionIngressImage::Miss {
+                payload,
+                exp_bytes,
+                key,
+            } => (payload, exp_bytes, key),
+        };
+        let guard = guards.next().expect("one pool share per cache miss");
         let (rgb, h, w) = crate::vision::decode_image_payload(payload)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
         let mut prep = crate::vision::preprocess_rgb_image(
@@ -168,6 +207,9 @@ pub fn parse_decision_images(
         );
         // Guard against header-sniff vs decode geometry drift (reservation sized in phase 1).
         debug_assert_eq!(crate::vision::vision_patch_bytes(&prep), recorded_bytes);
+        let mut warm = prep.clone();
+        warm.ingress_reservation = None;
+        crate::vision::ingress::patch_cache().insert(key, warm);
         prep.ingress_reservation = Some(guard);
         out.push(prep);
     }

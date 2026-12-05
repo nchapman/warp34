@@ -697,6 +697,17 @@ pub fn parse_openai_messages_with_image_policy(
     )
 }
 
+/// Phase-1 ingress outcome per image: a warm cache hit (no decode, no pool share) or a
+/// miss carrying its raw payload, expected patch cost, and cache key for phase 2.
+enum IngressImage {
+    Hit(crate::vision::PreprocessedImage),
+    Miss {
+        payload: crate::vision::ImagePayload,
+        exp_bytes: usize,
+        key: crate::vision::ingress::PatchCacheKey,
+    },
+}
+
 pub fn parse_openai_messages_with_vision_config(
     messages: &serde_json::Value,
     allow_remote_images: bool,
@@ -723,9 +734,9 @@ pub fn parse_openai_messages_with_vision_config(
     // Phase 1: fetch compressed payloads and sniff header dimensions (no decode allocation).
     // The whole request's vision-token cost is checked against the serving context and its
     // patch bytes reserved from the host pool *before* any image is decoded or preprocessed.
-    let mut fetched = Vec::with_capacity(image_count);
+    let mut fetched: Vec<IngressImage> = Vec::with_capacity(image_count);
     let mut expected_tokens = 0usize;
-    let mut expected_bytes = Vec::with_capacity(image_count);
+    let mut miss_bytes = Vec::with_capacity(image_count);
     let mut fetched_bytes = 0usize;
     for item in arr {
         let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) else {
@@ -779,6 +790,20 @@ pub fn parse_openai_messages_with_vision_config(
                     "images expand to {expected_tokens} vision tokens, exceeding the {limit}-token serving context; reduce image count, resolution, or history length"
                 ));
             }
+            // vLLM-style hash-before-processing: a warm hit on the raw payload skips
+            // decode + preprocess entirely and needs no pool share (cache cap accounts
+            // for its bytes).
+            let key = crate::vision::payload_cache_key(
+                &payload,
+                vision_preprocessor.patch_size,
+                vision_preprocessor.spatial_merge_size,
+                vision_preprocessor.min_pixels,
+                vision_preprocessor.max_pixels,
+            );
+            if let Some(cached) = crate::vision::ingress::patch_cache().get(key) {
+                fetched.push(IngressImage::Hit(cached));
+                continue;
+            }
             let exp_bytes = crate::vision::expected_patch_bytes(
                 h,
                 w,
@@ -788,16 +813,35 @@ pub fn parse_openai_messages_with_vision_config(
                 vision_preprocessor.min_pixels,
                 vision_preprocessor.max_pixels,
             );
-            expected_bytes.push(exp_bytes);
-            fetched.push((payload, exp_bytes));
+            miss_bytes.push(exp_bytes);
+            fetched.push(IngressImage::Miss {
+                payload,
+                exp_bytes,
+                key,
+            });
         }
     }
+    // Reserve the whole fresh-preprocess cost up front (all-or-nothing); warm hits are
+    // already accounted by the cache cap.
     let mut guards = crate::vision::ingress::patch_pool()
-        .reserve_many(&expected_bytes, crate::vision::ingress::RESERVE_TIMEOUT)?;
-    // Phase 2: decode + preprocess under the reservation; attach each image's pool share so
-    // bytes return to the pool as the GPU worker encodes and drops the patches.
+        .reserve_many(&miss_bytes, crate::vision::ingress::RESERVE_TIMEOUT)?
+        .into_iter();
+    // Phase 2: decode + preprocess the misses under the reservation; attach each image's
+    // pool share so bytes return to the pool as the GPU worker encodes and drops patches.
     let mut images = Vec::with_capacity(fetched.len());
-    for ((payload, recorded_bytes), guard) in fetched.into_iter().zip(guards.drain(..)) {
+    for entry in fetched {
+        let (payload, recorded_bytes, key) = match entry {
+            IngressImage::Hit(cached) => {
+                images.push(cached);
+                continue;
+            }
+            IngressImage::Miss {
+                payload,
+                exp_bytes,
+                key,
+            } => (payload, exp_bytes, key),
+        };
+        let guard = guards.next().expect("one pool share per cache miss");
         let (rgb, h, w) = crate::vision::decode_image_payload(payload)
             .map_err(|e| format!("invalid image_url: {e}"))?;
         let mut prep =
@@ -805,6 +849,9 @@ pub fn parse_openai_messages_with_vision_config(
         // Guard against header-sniff vs decode geometry drift: the reservation was sized
         // from the sniffed dimensions recorded in phase 1.
         debug_assert_eq!(crate::vision::vision_patch_bytes(&prep), recorded_bytes);
+        let mut warm = prep.clone();
+        warm.ingress_reservation = None;
+        crate::vision::ingress::patch_cache().insert(key, warm);
         prep.ingress_reservation = Some(guard);
         images.push(prep);
     }
@@ -1386,5 +1433,59 @@ mod tests {
         let (_, images) =
             parse_openai_messages_with_vision_config(&messages, false, &cfg, Some(320)).unwrap();
         assert_eq!(images.len(), 5);
+    }
+
+    #[test]
+    fn warm_screenshot_history_reuses_preprocessed_patches() {
+        // An agent re-sends its screenshot history every turn; the second parse must hit
+        // the warm host patch cache (O(1) Arc clones) instead of re-preprocessing.
+        // Distinct solid-color PPMs: rgb:// fixtures can collide because their generator
+        // keeps only the top byte of an FNV-derived sequence, so similar seeds repeat pixels.
+        fn b64(data: &[u8]) -> String {
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in data.chunks(3) {
+                let b = [
+                    c[0],
+                    c.get(1).copied().unwrap_or(0),
+                    c.get(2).copied().unwrap_or(0),
+                ];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                out.push(A[(n >> 18) as usize & 63] as char);
+                out.push(A[(n >> 12) as usize & 63] as char);
+                out.push(if c.len() > 1 {
+                    A[(n >> 6) as usize & 63] as char
+                } else {
+                    '='
+                });
+                out.push(if c.len() > 2 {
+                    A[n as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        let content: Vec<serde_json::Value> = (0..3)
+            .map(|i| {
+                let mut ppm = b"P6\n8 8\n255\n".to_vec();
+                ppm.extend(
+                    std::iter::repeat_n([10 + i * 40, 200 - i * 30, 50 + i * 60], 64).flatten(),
+                );
+                serde_json::json!({"type": "image_url", "image_url": {"url": format!("data:image/x-portable-pixmap;base64,{}", b64(&ppm))}})
+            })
+            .collect();
+        let messages = serde_json::json!([{"role": "user", "content": content}]);
+        let (_, first) = parse_openai_messages_multimodal(&messages).unwrap();
+        let (_, second) = parse_openai_messages_multimodal(&messages).unwrap();
+        let hashes: std::collections::HashSet<u64> =
+            first.iter().map(|img| img.content_hash).collect();
+        assert_eq!(hashes.len(), 3, "test images must be distinct");
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert!(std::sync::Arc::ptr_eq(&a.patches_f32, &b.patches_f32));
+            assert_eq!(a.content_hash, b.content_hash);
+        }
+        // Warm hits carry no pool reservation (cache cap accounts for their bytes).
+        assert!(second.iter().all(|img| img.ingress_reservation.is_none()));
     }
 }
