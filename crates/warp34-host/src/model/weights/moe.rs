@@ -54,6 +54,7 @@ pub struct MoeLayerWeights {
     pub shared_down_proj: Option<LinearProj>,
     pub shared_expert_gate: Option<LinearProj>,
     pub local_shared_interm: usize,
+    pub routed_down_lora: Option<crate::lora::DeviceMoeLoraStack>,
 }
 
 #[cfg(feature = "cuda")]
@@ -801,7 +802,21 @@ impl FfnBlockWeights {
                         )
                     }
                     MoeExpertStorage::Tiered { .. } => Ok(()),
+                }?;
+                if !matches!(moe.experts, MoeExpertStorage::Tiered { .. })
+                    && let Some(routed_lora) = &moe.routed_down_lora
+                {
+                    routed_lora.forward(
+                        ex,
+                        moe_interm_buf,
+                        mlp_out_buf,
+                        moe_topk_ids_buf,
+                        moe_topk_weights_buf,
+                        num_tokens,
+                        moe.top_k,
+                    )?;
                 }
+                Ok(())
             }
         }
     }
@@ -2037,6 +2052,7 @@ pub(crate) fn load_moe_layer_weights(
         shared_down_proj,
         shared_expert_gate,
         local_shared_interm,
+        routed_down_lora: None,
     })
 }
 

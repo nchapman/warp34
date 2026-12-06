@@ -1946,6 +1946,7 @@ mod serving_capacity_tests {
                     size_n: 1,
                     size_k: h_dim,
                 }),
+                routed_down_lora: None,
             }))
         };
 

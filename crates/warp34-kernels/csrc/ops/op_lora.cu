@@ -1211,3 +1211,188 @@ extern "C" int warp34_lora_shrink_expand_f16(
         split_k, size_n, rank_pad, num_adapters, default_lora_id, adapter_mask, vec4_aligned,
         false);
 }
+
+namespace {
+
+// Per-expert routed MoE LoRA shrink:
+//   z[(t * top_k + slot) * rank_pad + r] =
+//       topk_weights[t * top_k + slot] *
+//       sum_{k=0..k_in-1} x[(t * top_k + slot) * k_in + k] *
+//                         lora_a[((aid * num_experts + e) * rank_pad + r) * k_in + k]
+// Grid: (top_k, chunk_m), Block: 128 (4 warps).
+__global__ __launch_bounds__(128, 4) void lora_moe_down_shrink_f16_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ lora_a,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ token_lora_ids,
+    float* __restrict__ z_out,
+    int chunk_m,
+    int top_k,
+    int num_experts,
+    int k_in,
+    int rank_pad,
+    int num_adapters,
+    int default_lora_id,
+    uint64_t adapter_mask) {
+    const int slot = (int)blockIdx.x;
+    const int tok = (int)blockIdx.y;
+    if (slot >= top_k || tok >= chunk_m) return;
+
+    const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
+    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+
+    const int pair = tok * top_k + slot;
+    const int expert = topk_ids[pair];
+    if (expert < 0 || expert >= num_experts) return;
+
+    const float weight = topk_weights[pair];
+    const int warp_id = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const __half* x_row = x + (size_t)pair * (size_t)k_in;
+    const __half* a_exp =
+        lora_a + (((size_t)aid * (size_t)num_experts + (size_t)expert) * (size_t)rank_pad) *
+                     (size_t)k_in;
+    float* z_row = z_out + (size_t)pair * (size_t)rank_pad;
+
+    const bool vec4 = ((k_in & 3) == 0) &&
+                      (((uintptr_t)x_row & 7u) == 0) &&
+                      (((uintptr_t)a_exp & 7u) == 0);
+    for (int r = warp_id; r < rank_pad; r += 4) {
+        const __half* a_row = a_exp + (size_t)r * (size_t)k_in;
+        float acc = 0.0f;
+        if (vec4) {
+            const uint2* xv = reinterpret_cast<const uint2*>(x_row);
+            const uint2* av = reinterpret_cast<const uint2*>(a_row);
+            const int k4 = k_in >> 2;
+            for (int i = lane; i < k4; i += 32) {
+                float x0, x1, x2, x3, a0, a1, a2, a3;
+                unpack_u2_f32(xv[i], x0, x1, x2, x3);
+                unpack_u2_f32(av[i], a0, a1, a2, a3);
+                acc = fmaf(x0, a0, acc);
+                acc = fmaf(x1, a1, acc);
+                acc = fmaf(x2, a2, acc);
+                acc = fmaf(x3, a3, acc);
+            }
+        } else {
+            for (int k = lane; k < k_in; k += 32) {
+                acc = fmaf(__half2float(x_row[k]), __half2float(a_row[k]), acc);
+            }
+        }
+        acc = reduce_group_sum<32>(acc, 0xffffffffu);
+        if (lane == 0) {
+            z_row[r] = acc * weight;
+        }
+    }
+}
+
+// Per-expert routed MoE LoRA expand-and-add:
+//   y[t, col] += sum_{slot=0..top_k-1} sum_{r=0..rank_pad-1}
+//                z[(t * top_k + slot) * rank_pad + r] *
+//                lora_b_t[((aid * num_experts + e) * rank_pad + r) * n_out + col]
+// Grid: (ceil(n_out / 128), chunk_m), Block: 128.
+__global__ __launch_bounds__(128, 4) void lora_moe_down_expand_add_f16_kernel(
+    const float* __restrict__ z_in,
+    const __half* __restrict__ lora_b_t,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ token_lora_ids,
+    __half* __restrict__ y_inout,
+    int chunk_m,
+    int top_k,
+    int num_experts,
+    int n_out,
+    int rank_pad,
+    int num_adapters,
+    int default_lora_id,
+    uint64_t adapter_mask) {
+    const int col = (int)blockIdx.x * 128 + (int)threadIdx.x;
+    const int tok = (int)blockIdx.y;
+    if (col >= n_out || tok >= chunk_m) return;
+
+    const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
+    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+
+    const size_t adapter_exp_base = (size_t)aid * (size_t)num_experts;
+    float acc = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        const int pair = tok * top_k + slot;
+        const int expert = topk_ids[pair];
+        if (expert < 0 || expert >= num_experts) continue;
+        const float* z_row = z_in + (size_t)pair * (size_t)rank_pad;
+        const __half* b_exp =
+            lora_b_t + ((adapter_exp_base + (size_t)expert) * (size_t)rank_pad) * (size_t)n_out;
+        for (int r = 0; r < rank_pad; ++r) {
+            acc = fmaf(z_row[r], __half2float(b_exp[(size_t)r * (size_t)n_out + (size_t)col]), acc);
+        }
+    }
+    const size_t y_idx = (size_t)tok * (size_t)n_out + (size_t)col;
+    y_inout[y_idx] = __float2half_rn(__half2float(y_inout[y_idx]) + acc);
+}
+
+}  // namespace
+
+extern "C" int warp34_lora_moe_down_f16(
+    const warp34_exec* ex,
+    const void* x_f16,
+    const void* lora_a_stacked,
+    const void* lora_b_t_stacked,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const int32_t* token_lora_ids,
+    void* y_inout_f16,
+    int num_tokens,
+    int top_k,
+    int num_experts,
+    int k_in,
+    int n_out,
+    int rank_pad,
+    int num_adapters,
+    int default_lora_id,
+    uint64_t adapter_mask) {
+    if (ex == nullptr || x_f16 == nullptr || lora_a_stacked == nullptr ||
+        lora_b_t_stacked == nullptr || topk_ids == nullptr || topk_weights == nullptr ||
+        y_inout_f16 == nullptr || num_tokens < 0 || top_k <= 0 || num_experts <= 0 || k_in <= 0 ||
+        n_out <= 0 || rank_pad <= 0 || rank_pad > kLoraMaxRankPad || num_adapters <= 0 ||
+        num_adapters > 64) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0 || adapter_mask == 0ULL) return 0;
+    if (token_lora_ids == nullptr) {
+        if (default_lora_id < 0 || default_lora_id >= num_adapters ||
+            (((adapter_mask >> default_lora_id) & 1ULL) == 0ULL)) {
+            return 0;
+        }
+    }
+    const size_t bytes_per_tok = (size_t)top_k * (size_t)rank_pad * sizeof(float);
+    if (ex->scratch_ptr == 0 || ex->scratch_size < bytes_per_tok) {
+        return (int)cudaErrorMemoryAllocation;
+    }
+    const size_t fit_m = ex->scratch_size / bytes_per_tok;
+    int max_chunk_m = (int)((fit_m > (size_t)num_tokens) ? (size_t)num_tokens : fit_m);
+    if (max_chunk_m > 65535) max_chunk_m = 65535;
+    cudaStream_t stream = (cudaStream_t)ex->stream;
+    auto* z_ws = reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr);
+    const auto* x_ptr = reinterpret_cast<const __half*>(x_f16);
+    const auto* a_ptr = reinterpret_cast<const __half*>(lora_a_stacked);
+    const auto* b_t_ptr = reinterpret_cast<const __half*>(lora_b_t_stacked);
+    auto* y_ptr = reinterpret_cast<__half*>(y_inout_f16);
+
+    for (int tok_off = 0; tok_off < num_tokens; tok_off += max_chunk_m) {
+        const int cm =
+            (num_tokens - tok_off < max_chunk_m) ? (num_tokens - tok_off) : max_chunk_m;
+        const __half* x_c = x_ptr + (size_t)tok_off * (size_t)top_k * (size_t)k_in;
+        const int32_t* ids_c = topk_ids + (size_t)tok_off * (size_t)top_k;
+        const float* tw_c = topk_weights + (size_t)tok_off * (size_t)top_k;
+        const int32_t* lid_c =
+            (token_lora_ids != nullptr) ? (token_lora_ids + tok_off) : nullptr;
+        __half* y_c = y_ptr + (size_t)tok_off * (size_t)n_out;
+
+        lora_moe_down_shrink_f16_kernel<<<dim3(top_k, cm), 128, 0, stream>>>(
+            x_c, a_ptr, ids_c, tw_c, lid_c, z_ws, cm, top_k, num_experts, k_in, rank_pad,
+            num_adapters, default_lora_id, adapter_mask);
+        lora_moe_down_expand_add_f16_kernel<<<dim3((n_out + 127) / 128, cm), 128, 0, stream>>>(
+            z_ws, b_t_ptr, ids_c, lid_c, y_c, cm, top_k, num_experts, n_out, rank_pad, num_adapters,
+            default_lora_id, adapter_mask);
+    }
+    return (int)cudaGetLastError();
+}

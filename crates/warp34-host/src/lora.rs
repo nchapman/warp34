@@ -426,6 +426,29 @@ impl PeftConfig {
         Ok(())
     }
 
+    /// Resolves the configured PEFT rank for a module, honoring `rank_pattern` overrides
+    /// (`model.layers.{l}.{suffix}`, `layers.{l}.{suffix}`, `{suffix}`, or leaf name) and
+    /// falling back to `self.r`.
+    pub fn rank_for_module(&self, layer_id: Option<usize>, module_suffix: &str) -> usize {
+        let leaf = module_suffix
+            .rsplit_once('.')
+            .map_or(module_suffix, |(_, l)| l);
+        let pat_r = if let Some(l) = layer_id {
+            let model_key = format!("model.layers.{l}.{module_suffix}");
+            let full_key = format!("layers.{l}.{module_suffix}");
+            self.rank_pattern
+                .get(&model_key)
+                .or_else(|| self.rank_pattern.get(&full_key))
+                .or_else(|| self.rank_pattern.get(module_suffix))
+                .or_else(|| self.rank_pattern.get(leaf))
+        } else {
+            self.rank_pattern
+                .get(module_suffix)
+                .or_else(|| self.rank_pattern.get(leaf))
+        };
+        pat_r.copied().unwrap_or(self.r).max(1)
+    }
+
     /// Computes the PEFT scaling factor `alpha / r` (or `alpha / sqrt(r)` for `use_rslora`),
     /// honoring `rank_pattern` and `alpha_pattern` overrides (`model.layers.{l}.{suffix}`,
     /// `layers.{l}.{suffix}`, `{suffix}`, or leaf module name e.g. `q_proj`).
@@ -512,6 +535,8 @@ pub enum TargetLoraModule {
     SharedUpProj,
     SharedGateUpProj,
     SharedDownProj,
+    // MoE Routed Experts FFN (`mlp.experts` 2D block or `mlp.experts.down_proj` 3D PEFT)
+    MoeExpertsDownProj,
     // Output Head
     LmHead,
 }
@@ -539,9 +564,56 @@ impl TargetLoraModule {
             "mlp.shared_expert.up_proj" => Some(Self::SharedUpProj),
             "mlp.shared_expert.gate_up_proj" => Some(Self::SharedGateUpProj),
             "mlp.shared_expert.down_proj" => Some(Self::SharedDownProj),
+            "mlp.experts" | "mlp.experts.down_proj" => Some(Self::MoeExpertsDownProj),
             "lm_head" => Some(Self::LmHead),
             _ => None,
         }
+    }
+}
+
+/// Host-side loaded `(lora_A, lora_B)` weight pair for one routed-expert MoE module,
+/// normalized to expert-major layout with `lora_B` transposed and pre-multiplied by the
+/// per-expert PEFT scaling factor.
+#[derive(Clone, Debug)]
+pub struct MoeLoraExpertWeight {
+    pub num_experts: usize,
+    pub r: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+    /// Row-major `[num_experts, r, in_features]` in `FP32`.
+    pub a_f32: Vec<f32>,
+    /// Row-major `[num_experts, r, out_features]` in `FP32` (transposed `B`, pre-scaled).
+    pub b_t_f32: Vec<f32>,
+}
+
+impl MoeLoraExpertWeight {
+    /// Slices `in_features` columns `[col_start..col_end)` of `lora_A` for TP row-parallel
+    /// routed `down_proj` sharding (preserving full `out_features` in `lora_B`).
+    pub fn slice_cols(&self, col_start: usize, col_end: usize) -> io::Result<Self> {
+        if col_start >= col_end || col_end > self.in_features {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MoE LoRA col slice [{col_start}..{col_end}) out of bounds for in_features={}",
+                    self.in_features
+                ),
+            ));
+        }
+        let new_in = col_end - col_start;
+        let total_rows = self.num_experts * self.r;
+        let mut a_f32 = Vec::with_capacity(total_rows * new_in);
+        for row in 0..total_rows {
+            let base = row * self.in_features;
+            a_f32.extend_from_slice(&self.a_f32[base + col_start..base + col_end]);
+        }
+        Ok(Self {
+            num_experts: self.num_experts,
+            r: self.r,
+            in_features: new_in,
+            out_features: self.out_features,
+            a_f32,
+            b_t_f32: self.b_t_f32.clone(),
+        })
     }
 }
 
@@ -567,6 +639,8 @@ pub struct LoraAdapterHost {
     pub config: PeftConfig,
     /// Per-layer `(layer_id, TargetLoraModule)` weights.
     pub layer_weights: BTreeMap<(usize, TargetLoraModule), LoraSliceWeight>,
+    /// Per-layer `(layer_id, TargetLoraModule)` routed-expert MoE LoRA weights.
+    pub moe_expert_weights: BTreeMap<(usize, TargetLoraModule), MoeLoraExpertWeight>,
     /// Optional `lm_head` LoRA weight.
     pub lm_head_weight: Option<LoraSliceWeight>,
     /// Optional per-adapter damped-Euler `midloop` `(start_layer, end_layer, passes)` specs
@@ -628,6 +702,7 @@ impl LoraAdapterHost {
         }
 
         let mut layer_weights = BTreeMap::new();
+        let mut moe_expert_weights = BTreeMap::new();
         let mut lm_head_weight = None;
 
         for ((layer_opt, suffix), (a_key_opt, b_key_opt)) in pairs {
@@ -649,6 +724,96 @@ impl LoraAdapterHost {
                     format!("LoRA adapter '{name}': unsupported target module '{suffix}'"),
                 )
             })?;
+
+            if target == TargetLoraModule::MoeExpertsDownProj {
+                let layer_id = layer_opt.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "LoRA adapter '{name}': module '{suffix}' is missing a layer index"
+                        ),
+                    )
+                })?;
+                let (a_shape, a_vals) = read_nd_tensor_f32(&archive, &a_key)?;
+                let (b_shape, b_vals) = read_nd_tensor_f32(&archive, &b_key)?;
+                let (num_experts, r_exp, in_features, out_features, b_t_f32) = if a_shape.len() == 2
+                    && b_shape.len() == 2
+                {
+                    // 2D block-per-expert export (vLLM fused-experts / Heretic convention):
+                    //   A: [E * r, in], B: [out, E * r], expert-major.
+                    let (total_r_a, in_f) = (a_shape[0], a_shape[1]);
+                    let (out_f, total_r_b) = (b_shape[0], b_shape[1]);
+                    let r_exp = config.rank_for_module(layer_opt, &suffix);
+                    if total_r_a != total_r_b
+                        || total_r_a == 0
+                        || r_exp == 0
+                        || r_exp > MAX_LORA_RANK_PAD
+                        || !total_r_a.is_multiple_of(r_exp)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "LoRA adapter '{name}': invalid 2D MoE expert shapes on '{suffix}': lora_A {a_shape:?} vs lora_B {b_shape:?} for per-expert r={r_exp}"
+                            ),
+                        ));
+                    }
+                    let num_experts = total_r_a / r_exp;
+                    let scale = config.scaling_for_module(layer_opt, &suffix, r_exp);
+                    // Transpose B [out, E * r] -> [E, r, out] and apply per-expert scale.
+                    let mut b_t = vec![0.0f32; total_r_b * out_f];
+                    for row in 0..out_f {
+                        let src_row = &b_vals[row * total_r_b..(row + 1) * total_r_b];
+                        for (er, &v) in src_row.iter().enumerate() {
+                            b_t[er * out_f + row] = v * scale;
+                        }
+                    }
+                    (num_experts, r_exp, in_f, out_f, b_t)
+                } else if a_shape.len() == 3 && b_shape.len() == 3 {
+                    // True 3D PEFT export: A: [E, r, in], B: [E, out, r].
+                    let (e_a, r_a, in_f) = (a_shape[0], a_shape[1], a_shape[2]);
+                    let (e_b, out_f, r_b) = (b_shape[0], b_shape[1], b_shape[2]);
+                    if e_a != e_b || e_a == 0 || r_a != r_b || r_a == 0 || r_a > MAX_LORA_RANK_PAD {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "LoRA adapter '{name}': invalid 3D MoE expert shapes on '{suffix}': lora_A {a_shape:?} vs lora_B {b_shape:?}"
+                            ),
+                        ));
+                    }
+                    let scale = config.scaling_for_module(layer_opt, &suffix, r_a);
+                    // Transpose B [E, out, r] -> [E, r, out] and apply per-expert scale.
+                    let mut b_t = vec![0.0f32; e_a * r_a * out_f];
+                    for e in 0..e_a {
+                        let src_e = &b_vals[e * out_f * r_a..(e + 1) * out_f * r_a];
+                        let dst_e = &mut b_t[e * r_a * out_f..(e + 1) * r_a * out_f];
+                        for row in 0..out_f {
+                            for k in 0..r_a {
+                                dst_e[k * out_f + row] = src_e[row * r_a + k] * scale;
+                            }
+                        }
+                    }
+                    (e_a, r_a, in_f, out_f, b_t)
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "LoRA adapter '{name}': expected 2D or 3D MoE expert tensors on '{suffix}', got lora_A {a_shape:?} and lora_B {b_shape:?}"
+                        ),
+                    ));
+                };
+                moe_expert_weights.insert(
+                    (layer_id, target),
+                    MoeLoraExpertWeight {
+                        num_experts,
+                        r: r_exp,
+                        in_features,
+                        out_features,
+                        a_f32: a_vals,
+                        b_t_f32,
+                    },
+                );
+                continue;
+            }
 
             let (a_shape, a_f32) = read_2d_tensor_f32(&archive, &a_key)?;
             let (b_shape, mut b_f32) = read_2d_tensor_f32(&archive, &b_key)?;
@@ -721,6 +886,7 @@ impl LoraAdapterHost {
             dir: dir.to_path_buf(),
             config,
             layer_weights,
+            moe_expert_weights,
             lm_head_weight,
             midloop,
             noncausal_full_attention,
@@ -733,6 +899,14 @@ impl LoraAdapterHost {
         module: TargetLoraModule,
     ) -> Option<&LoraSliceWeight> {
         self.layer_weights.get(&(layer_id, module))
+    }
+
+    pub fn get_layer_moe_module(
+        &self,
+        layer_id: usize,
+        module: TargetLoraModule,
+    ) -> Option<&MoeLoraExpertWeight> {
+        self.moe_expert_weights.get(&(layer_id, module))
     }
 }
 
@@ -787,7 +961,8 @@ pub fn estimate_lora_reserve_from_specs(
             if matches!(name, "readout.weight" | "readout.bias" | "weight" | "bias") {
                 continue;
             }
-            if info.shape.len() == 2 {
+            let is_moe_experts = name.contains("mlp.experts");
+            if info.shape.len() == 2 && !is_moe_experts {
                 let r_dim = info.shape[0].min(info.shape[1]);
                 max_rank_pad = max_rank_pad.max(r_dim.max(1).div_ceil(4) * 4);
             }
@@ -805,8 +980,10 @@ pub fn estimate_lora_reserve_from_specs(
                     )
                 })?;
             let raw_f16_bytes = (elems.saturating_mul(2) + 255) & !255;
-            let is_col_parallel =
-                name.contains("o_proj") || name.contains("out_proj") || name.contains("down_proj");
+            let is_col_parallel = name.contains("o_proj")
+                || name.contains("out_proj")
+                || name.contains("down_proj")
+                || is_moe_experts;
             let sharded = (name.contains("lora_A") && is_col_parallel)
                 || (name.contains("lora_B") && !is_col_parallel);
             let rank_bytes = if sharded {
@@ -873,21 +1050,11 @@ pub fn estimate_lora_reserve_from_specs(
     })
 }
 
-fn read_2d_tensor_f32(
+fn read_nd_tensor_f32(
     archive: &SafetensorsArchive,
     name: &str,
-) -> io::Result<([usize; 2], Vec<f32>)> {
+) -> io::Result<(Vec<usize>, Vec<f32>)> {
     let info = archive.tensor_info(name)?;
-    if info.shape.len() != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "expected 2D LoRA tensor for '{name}', got shape {:?}",
-                info.shape
-            ),
-        ));
-    }
-    let shape = [info.shape[0], info.shape[1]];
     let vals = match info.dtype.as_str() {
         "F32" => archive.read_f32(name)?,
         "F16" => {
@@ -916,7 +1083,21 @@ fn read_2d_tensor_f32(
             ));
         }
     };
-    Ok((shape, vals))
+    Ok((info.shape.clone(), vals))
+}
+
+fn read_2d_tensor_f32(
+    archive: &SafetensorsArchive,
+    name: &str,
+) -> io::Result<([usize; 2], Vec<f32>)> {
+    let (shape, vals) = read_nd_tensor_f32(archive, name)?;
+    if shape.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 2D LoRA tensor for '{name}', got shape {shape:?}"),
+        ));
+    }
+    Ok(([shape[0], shape[1]], vals))
 }
 
 /// Parses a PEFT safetensors key such as:
@@ -1272,6 +1453,219 @@ impl DeviceLoraStack {
             "warp34_lora_shrink_expand_f16",
         )
     }
+}
+
+#[cfg(feature = "cuda")]
+/// Device-resident stacked LoRA adapters for routed MoE `down_proj` on one layer.
+pub struct DeviceMoeLoraStack {
+    pub lora_a_ptr: u64,
+    pub lora_b_t_ptr: u64,
+    pub num_experts: usize,
+    pub size_k: usize,
+    pub size_n: usize,
+    pub rank_pad: usize,
+    pub num_adapters: usize,
+    pub adapter_mask: u64,
+    pub state: std::sync::Arc<RankLoraState>,
+}
+
+#[cfg(feature = "cuda")]
+impl DeviceMoeLoraStack {
+    #[inline]
+    pub fn forward(
+        &self,
+        ex: &Warp34Exec,
+        x_ptr: u64,
+        y_inout_ptr: u64,
+        topk_ids_ptr: u64,
+        topk_weights_ptr: u64,
+        num_tokens: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        if num_tokens == 0 || self.adapter_mask == 0 {
+            return Ok(());
+        }
+        let d_ids_ptr = self.state.token_lora_ids_ptr.load(Ordering::Relaxed);
+        let def_id = self.state.default_lora_id.load(Ordering::Relaxed);
+        if d_ids_ptr == 0
+            && (def_id < 0
+                || (def_id as usize) >= self.num_adapters
+                || ((self.adapter_mask >> def_id) & 1) == 0)
+        {
+            return Ok(());
+        }
+        let num_tokens_i32 =
+            i32::try_from(num_tokens).map_err(|_| loader_err_msg("MoE LoRA num_tokens > i32"))?;
+        let top_k_i32 = i32::try_from(top_k).map_err(|_| loader_err_msg("MoE LoRA top_k > i32"))?;
+        let num_experts_i32 = i32::try_from(self.num_experts)
+            .map_err(|_| loader_err_msg("MoE LoRA num_experts > i32"))?;
+        let size_k_i32 =
+            i32::try_from(self.size_k).map_err(|_| loader_err_msg("MoE LoRA size_k > i32"))?;
+        let size_n_i32 =
+            i32::try_from(self.size_n).map_err(|_| loader_err_msg("MoE LoRA size_n > i32"))?;
+        let rank_pad_i32 =
+            i32::try_from(self.rank_pad).map_err(|_| loader_err_msg("MoE LoRA rank_pad > i32"))?;
+        let num_adapters_i32 = i32::try_from(self.num_adapters)
+            .map_err(|_| loader_err_msg("MoE LoRA num_adapters > i32"))?;
+        check_rc(
+            // SAFETY: `x_ptr` holds `[num_tokens * top_k, size_k]` FP16, `y_inout_ptr` holds
+            // `[num_tokens, size_n]` FP16, `lora_a_ptr` holds `[num_adapters, num_experts, rank_pad, size_k]`
+            // FP16, and `lora_b_t_ptr` holds `[num_adapters, num_experts, rank_pad, size_n]` FP16.
+            unsafe {
+                ffi::warp34_lora_moe_down_f16(
+                    ex,
+                    x_ptr as *const c_void,
+                    self.lora_a_ptr as *const c_void,
+                    self.lora_b_t_ptr as *const c_void,
+                    topk_ids_ptr as *const i32,
+                    topk_weights_ptr as *const f32,
+                    d_ids_ptr as *const i32,
+                    y_inout_ptr as *mut c_void,
+                    num_tokens_i32,
+                    top_k_i32,
+                    num_experts_i32,
+                    size_k_i32,
+                    size_n_i32,
+                    rank_pad_i32,
+                    num_adapters_i32,
+                    def_id,
+                    self.adapter_mask,
+                )
+            },
+            "warp34_lora_moe_down_f16",
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+/// Host-packed routed-expert MoE LoRA weights across all loaded adapters for one layer.
+struct PackedMoeLoraHost {
+    num_adapters: usize,
+    num_experts: usize,
+    rank_pad: usize,
+    size_k: usize,
+    size_n: usize,
+    adapter_mask: u64,
+    /// `[num_adapters, num_experts, rank_pad, size_k]` in `FP32` (before optional Hadamard rotation).
+    a_f32: Vec<f32>,
+    /// `[num_adapters, num_experts, rank_pad, size_n]` in `FP32` (transposed `B`, pre-scaled).
+    b_t_f32: Vec<f32>,
+}
+
+#[cfg(feature = "cuda")]
+impl PackedMoeLoraHost {
+    fn arena_bytes(&self) -> usize {
+        let a_bytes =
+            (self.num_adapters * self.num_experts * self.rank_pad * self.size_k * 2 + 255) & !255;
+        let b_bytes =
+            (self.num_adapters * self.num_experts * self.rank_pad * self.size_n * 2 + 255) & !255;
+        a_bytes.saturating_add(b_bytes)
+    }
+
+    fn upload(
+        &self,
+        arena: &mut DeviceArena,
+        stream: &CudaStream,
+        state: &std::sync::Arc<RankLoraState>,
+        hadamard_block_size: usize,
+    ) -> Result<DeviceMoeLoraStack> {
+        let mut a_work = self.a_f32.clone();
+        if hadamard_block_size > 0 {
+            hadamard_rows_f32(&mut a_work, self.size_k, hadamard_block_size);
+        }
+        let a_f16: Vec<u16> = a_work.into_iter().map(f32_to_f16).collect();
+        let b_f16: Vec<u16> = self.b_t_f32.iter().copied().map(f32_to_f16).collect();
+        let lora_a_ptr = arena.upload_slice(&a_f16, stream)?;
+        let lora_b_t_ptr = arena.upload_slice(&b_f16, stream)?;
+        Ok(DeviceMoeLoraStack {
+            lora_a_ptr,
+            lora_b_t_ptr,
+            num_experts: self.num_experts,
+            size_k: self.size_k,
+            size_n: self.size_n,
+            rank_pad: self.rank_pad,
+            num_adapters: self.num_adapters,
+            adapter_mask: self.adapter_mask,
+            state: std::sync::Arc::clone(state),
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn pack_moe_down_for_adapters(
+    adapters: &[LoraAdapterHost],
+    layer_id: usize,
+    num_experts: usize,
+    size_n: usize,
+    local_k: usize,
+    col_start: usize,
+    col_end: usize,
+) -> Result<Option<PackedMoeLoraHost>> {
+    let mut slices: Vec<Option<MoeLoraExpertWeight>> = Vec::with_capacity(adapters.len());
+    let mut max_r = 0usize;
+    let mut mask = 0u64;
+    for (aid, ad) in adapters.iter().enumerate() {
+        let slice = match ad.get_layer_moe_module(layer_id, TargetLoraModule::MoeExpertsDownProj) {
+            Some(w) => {
+                if w.num_experts != num_experts || w.out_features != size_n {
+                    return Err(loader_err_msg(format!(
+                        "LoRA adapter '{}' layer {layer_id} MoE expert shape mismatch: got E={} out={}, expected E={num_experts} out={size_n}",
+                        ad.name, w.num_experts, w.out_features
+                    )));
+                }
+                let sharded = w
+                    .slice_cols(col_start, col_end)
+                    .map_err(|e| loader_err_msg(e.to_string()))?;
+                if sharded.in_features != local_k {
+                    return Err(loader_err_msg(format!(
+                        "LoRA adapter '{}' layer {layer_id} MoE expert local_k mismatch: got {}, expected {local_k}",
+                        ad.name, sharded.in_features
+                    )));
+                }
+                max_r = max_r.max(sharded.r);
+                mask |= 1u64 << aid;
+                Some(sharded)
+            }
+            None => None,
+        };
+        slices.push(slice);
+    }
+    if mask == 0 {
+        return Ok(None);
+    }
+    if max_r > MAX_LORA_RANK_PAD {
+        return Err(loader_err_msg(format!(
+            "MoE LoRA per-expert rank {max_r} exceeds MAX_LORA_RANK_PAD={MAX_LORA_RANK_PAD}"
+        )));
+    }
+    let rank_pad = max_r;
+    let num_adapters = adapters.len();
+    let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * local_k];
+    let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * size_n];
+    for (aid, sl_opt) in slices.into_iter().enumerate() {
+        let Some(sl) = sl_opt else { continue };
+        for e in 0..num_experts {
+            let dst_e_a = (aid * num_experts + e) * rank_pad * local_k;
+            let src_e_a = e * sl.r * local_k;
+            a_f32[dst_e_a..dst_e_a + sl.r * local_k]
+                .copy_from_slice(&sl.a_f32[src_e_a..src_e_a + sl.r * local_k]);
+
+            let dst_e_b = (aid * num_experts + e) * rank_pad * size_n;
+            let src_e_b = e * sl.r * size_n;
+            b_t_f32[dst_e_b..dst_e_b + sl.r * size_n]
+                .copy_from_slice(&sl.b_t_f32[src_e_b..src_e_b + sl.r * size_n]);
+        }
+    }
+    Ok(Some(PackedMoeLoraHost {
+        num_adapters,
+        num_experts,
+        rank_pad,
+        size_k: local_k,
+        size_n,
+        adapter_mask: mask,
+        a_f32,
+        b_t_f32,
+    }))
 }
 
 /// Host-side packed LoRA matrices for a single `(layer, projection, tp_rank)` before GPU upload.
@@ -1712,7 +2106,7 @@ pub fn attach_lora_to_rank(
     adapters: &[LoraAdapterHost],
 ) -> Result<Option<RankLoraRuntime>> {
     use crate::loader::LayerKind;
-    use crate::model::{FfnBlockWeights, LayerBlockWeights};
+    use crate::model::{FfnBlockWeights, LayerBlockWeights, MoeExpertStorage};
 
     for layer in layers.iter_mut() {
         match &mut layer.block {
@@ -1811,6 +2205,30 @@ pub fn attach_lora_to_rank(
                 _ => {}
             }
         }
+        for &(layer_id, target) in ad.moe_expert_weights.keys() {
+            if layer_id >= cfg.num_hidden_layers {
+                return Err(loader_err_msg(format!(
+                    "LoRA adapter '{}' references out-of-range layer {layer_id} (model has {} layers)",
+                    ad.name, cfg.num_hidden_layers
+                )));
+            }
+            match &layers[layer_id].ffn {
+                FfnBlockWeights::Moe(moe) => {
+                    if matches!(moe.experts, MoeExpertStorage::Tiered { .. }) {
+                        return Err(loader_err_msg(format!(
+                            "LoRA adapter '{}' targets routed MoE {target:?} on tiered-offload layer {layer_id}, which is not supported",
+                            ad.name
+                        )));
+                    }
+                }
+                FfnBlockWeights::Dense { .. } => {
+                    return Err(loader_err_msg(format!(
+                        "LoRA adapter '{}' targets {target:?} on non-MoE layer {layer_id}",
+                        ad.name
+                    )));
+                }
+            }
+        }
     }
 
     let h_dim = cfg.hidden_size;
@@ -1841,6 +2259,7 @@ pub fn attach_lora_to_rank(
         out: Option<PackedProjLoraHost>,
         ffn_gu: Option<PackedProjLoraHost>,
         ffn_down: Option<PackedProjLoraHost>,
+        moe_down: Option<PackedMoeLoraHost>,
     }
 
     let mut pending_layers = Vec::with_capacity(layers.len());
@@ -1869,6 +2288,7 @@ pub fn attach_lora_to_rank(
             out: None,
             ffn_gu: None,
             ffn_down: None,
+            moe_down: None,
         };
         match &layer.block {
             LayerBlockWeights::FullAttention(fa) => {
@@ -2129,6 +2549,15 @@ pub fn attach_lora_to_rank(
                     )?;
                     account_packed(&pl.ffn_down, sh_down);
                 }
+                pl.moe_down = pack_moe_down_for_adapters(
+                    adapters,
+                    layer_id,
+                    moe.num_experts,
+                    h_dim,
+                    moe.local_moe_interm,
+                    rank * moe.local_moe_interm,
+                    (rank + 1) * moe.local_moe_interm,
+                )?;
             }
         }
         pending_layers.push(pl);
@@ -2147,7 +2576,15 @@ pub fn attach_lora_to_rank(
         None
     };
 
-    let arena_cap = total_arena_bytes.saturating_add(64 * 1024).max(64 * 1024);
+    let moe_arena_bytes: usize = pending_layers
+        .iter()
+        .filter_map(|pl| pl.moe_down.as_ref())
+        .map(PackedMoeLoraHost::arena_bytes)
+        .sum();
+    let arena_cap = total_arena_bytes
+        .saturating_add(moe_arena_bytes)
+        .saturating_add(64 * 1024)
+        .max(64 * 1024);
     let mut weight_arena = DeviceArena::new(device_id, arena_cap)?;
     let max_tokens = crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS.max(6144);
     let lowrank_ws_elems = max_tokens.saturating_mul(max_rank_pad);
@@ -2199,6 +2636,14 @@ pub fn attach_lora_to_rank(
                 }
                 if let (Some(sh_down), Some(pk)) = (&mut moe.shared_down_proj, &pl.ffn_down) {
                     sh_down.wrap_with_lora(pk, &mut weight_arena, stream, &state)?;
+                }
+                if let Some(pk) = &pl.moe_down {
+                    moe.routed_down_lora = Some(pk.upload(
+                        &mut weight_arena,
+                        stream,
+                        &state,
+                        moe.routed_down_hadamard,
+                    )?);
                 }
             }
         }

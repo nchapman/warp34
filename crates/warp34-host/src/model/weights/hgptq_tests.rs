@@ -549,6 +549,7 @@ fn h64_moe_ffn_block_shares_input_rotation_and_matches_reference() {
             size_k: h_dim,
         }),
         local_shared_interm: sh_interm,
+        routed_down_lora: None,
     }));
 
     let h_x: Vec<u16> = (0..m * h_dim)
@@ -1041,6 +1042,7 @@ fn marlin_w2a16_and_hadamard_w2a16_match_dilated_w4a16_zero_ulp() {
             shared_down_proj: None,
             shared_expert_gate: None,
             local_shared_interm: 0,
+            routed_down_lora: None,
         }))
     };
     let ffn_u2 = make_moe(MoeExpertStorage::W2A16 {
@@ -1738,6 +1740,7 @@ fn moe_w2a16_sym_half_offset_matches_dilated_w4a16_zero_ulp() {
                 shared_down_proj: None,
                 shared_expert_gate: None,
                 local_shared_interm: 0,
+                routed_down_lora: None,
             }))
         };
         let ffn_u2 = make_moe(MoeExpertStorage::W2A16 {

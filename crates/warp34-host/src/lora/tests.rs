@@ -2575,3 +2575,282 @@ fn test_pack_multi_slice_lora_deduplicates_shared_a() {
     .unwrap();
     assert_eq!(packed256.rank_pad, 256);
 }
+
+#[test]
+fn test_lora_adapter_host_loads_2d_and_3d_moe_experts() {
+    let dir = std::env::temp_dir().join(format!("warp34_moe_lora_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("adapter_config.json"),
+        serde_json::json!({
+            "peft_type": "LORA",
+            "r": 1,
+            "lora_alpha": 2.0,
+            "target_modules": ["o_proj"],
+            "bias": "none"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 2D block-per-expert form: mlp.experts (E=4, r=1, in=8, out=6 -> A=[4,8], B=[6,4]).
+    let e_cnt = 4usize;
+    let in_f = 8usize;
+    let out_f = 6usize;
+    let a2d: Vec<f32> = (0..e_cnt * in_f).map(|i| (i as f32 + 1.0) * 0.1).collect();
+    let b2d: Vec<f32> = (0..out_f * e_cnt)
+        .map(|i| (i as f32 - 10.0) * 0.05)
+        .collect();
+
+    // 3D PEFT form: mlp.experts.down_proj (E=4, r=2, in=8, out=6 -> A=[4,2,8], B=[4,6,2]).
+    let r3d = 2usize;
+    let a3d: Vec<f32> = (0..e_cnt * r3d * in_f)
+        .map(|i| (i as f32 + 2.0) * 0.05)
+        .collect();
+    let b3d: Vec<f32> = (0..e_cnt * out_f * r3d)
+        .map(|i| (i as f32 - 5.0) * 0.02)
+        .collect();
+
+    let a2d_bytes = f32s_to_bytes(&a2d);
+    let b2d_bytes = f32s_to_bytes(&b2d);
+    let a3d_bytes = f32s_to_bytes(&a3d);
+    let b3d_bytes = f32s_to_bytes(&b3d);
+
+    write_safetensors_file(
+        &dir.join("adapter_model.safetensors"),
+        &[
+            (
+                "base_model.model.model.layers.18.mlp.experts.lora_A.weight",
+                "F32",
+                &[e_cnt, in_f],
+                &a2d_bytes,
+            ),
+            (
+                "base_model.model.model.layers.18.mlp.experts.lora_B.weight",
+                "F32",
+                &[out_f, e_cnt],
+                &b2d_bytes,
+            ),
+            (
+                "base_model.model.model.layers.19.mlp.experts.down_proj.lora_A.weight",
+                "F32",
+                &[e_cnt, r3d, in_f],
+                &a3d_bytes,
+            ),
+            (
+                "base_model.model.model.layers.19.mlp.experts.down_proj.lora_B.weight",
+                "F32",
+                &[e_cnt, out_f, r3d],
+                &b3d_bytes,
+            ),
+        ],
+    )
+    .unwrap();
+
+    let host = LoraAdapterHost::load_from_dir("heretic-test", dir.to_string_lossy(), &dir).unwrap();
+    let w18 = host
+        .get_layer_moe_module(18, TargetLoraModule::MoeExpertsDownProj)
+        .expect("layer 18 2D mlp.experts loaded");
+    assert_eq!(
+        (w18.num_experts, w18.r, w18.in_features, w18.out_features),
+        (4, 1, 8, 6)
+    );
+    // scale = alpha / r = 2.0 / 1 = 2.0; b_t[e, 0, row] == b2d[row, e] * 2.0.
+    for e in 0..e_cnt {
+        for row in 0..out_f {
+            let expected = b2d[row * e_cnt + e] * 2.0;
+            let got = w18.b_t_f32[e * out_f + row];
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "2D b_t[{e},{row}]: {got} vs {expected}"
+            );
+        }
+    }
+    // TP=2 column shard on A: cols [4..8) -> in_features=4, B preserved.
+    let w18_tp1 = w18.slice_cols(4, 8).unwrap();
+    assert_eq!(w18_tp1.in_features, 4);
+    assert_eq!(w18_tp1.a_f32[0..4], a2d[4..8]);
+    assert_eq!(w18_tp1.b_t_f32, w18.b_t_f32);
+
+    let w19 = host
+        .get_layer_moe_module(19, TargetLoraModule::MoeExpertsDownProj)
+        .expect("layer 19 3D mlp.experts.down_proj loaded");
+    assert_eq!(
+        (w19.num_experts, w19.r, w19.in_features, w19.out_features),
+        (4, 2, 8, 6)
+    );
+    // scale = alpha / r3d = 2.0 / 2 = 1.0; b_t[e, k, row] == b3d[e, row, k] * 1.0.
+    for e in 0..e_cnt {
+        for k in 0..r3d {
+            for row in 0..out_f {
+                let expected = b3d[(e * out_f + row) * r3d + k];
+                let got = w19.b_t_f32[(e * r3d + k) * out_f + row];
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "3D b_t[{e},{k},{row}]: {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    let spec = LoraModuleSpec {
+        name: "heretic-test".to_string(),
+        path: dir.to_string_lossy().to_string(),
+        revision: None,
+        resolved_dir: Some(dir.clone()),
+    };
+    let res = estimate_lora_reserve_from_specs(&[spec], 2).unwrap();
+    assert!(res.device_bytes_per_rank > 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_cuda_lora_moe_down_parity() {
+    let _gpu_guard = crate::LIB_GPU_ENGINE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _dev = crate::cuda::CudaDevice::set_current(0).unwrap();
+    let stream = crate::cuda::CudaStream::new(0).unwrap();
+
+    let num_experts = 8usize;
+    let top_k = 4usize;
+    let k_in = 64usize;
+    let n_out = 128usize;
+    let num_adapters = 2usize;
+    let rank_pad = 4usize;
+
+    // Adapter 0: r=1 (padded to rank_pad=4 with zeros), Adapter 1: r=4.
+    let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * k_in];
+    let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * n_out];
+    for aid in 0..num_adapters {
+        let active_r = if aid == 0 { 1 } else { 4 };
+        for e in 0..num_experts {
+            for r in 0..active_r {
+                for k in 0..k_in {
+                    let idx = (((aid * num_experts + e) * rank_pad + r) * k_in) + k;
+                    a_f32[idx] = (((idx * 13 + 5) % 41) as f32 - 20.0) * 0.02;
+                }
+                for n in 0..n_out {
+                    let idx = (((aid * num_experts + e) * rank_pad + r) * n_out) + n;
+                    b_t_f32[idx] = (((idx * 19 + 7) % 37) as f32 - 18.0) * 0.02;
+                }
+            }
+        }
+    }
+
+    let packed = PackedMoeLoraHost {
+        num_adapters,
+        num_experts,
+        rank_pad,
+        size_k: k_in,
+        size_n: n_out,
+        adapter_mask: 0b11,
+        a_f32: a_f32.clone(),
+        b_t_f32: b_t_f32.clone(),
+    };
+
+    let mut arena = DeviceArena::new(0, packed.arena_bytes() + 4096).unwrap();
+    let state = std::sync::Arc::new(RankLoraState::new(0, 0));
+    // Test with H_64 Hadamard pre-rotation (matching Qwen4-35B-A3B-W4A16-HGPTQ).
+    let dev_stack = packed.upload(&mut arena, &stream, &state, 64).unwrap();
+
+    // Small scratch (1024 bytes) to also exercise token-chunking when num_tokens=130.
+    let d_scratch = DeviceBuffer::alloc(0, 1024).unwrap();
+    let ex = stream.exec(d_scratch.addr(), 1024);
+
+    for &num_tokens in &[1usize, 7, 130] {
+        let x_unrot: Vec<f32> = (0..num_tokens * top_k * k_in)
+            .map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let mut x_rot = x_unrot.clone();
+        hadamard_rows_f32(&mut x_rot, k_in, 64);
+        let x_rot_f16: Vec<u16> = x_rot.iter().copied().map(f32_to_f16).collect();
+
+        let topk_ids: Vec<i32> = (0..num_tokens * top_k)
+            .map(|i| ((i * 3 + 1) % num_experts) as i32)
+            .collect();
+        let topk_weights: Vec<f32> = (0..num_tokens * top_k)
+            .map(|i| 0.1 + 0.05 * ((i % top_k) as f32))
+            .collect();
+        let token_lora_ids: Vec<i32> = (0..num_tokens)
+            .map(|t| match t % 3 {
+                0 => -1,
+                1 => 0,
+                _ => 1,
+            })
+            .collect();
+        let y_init_f16: Vec<u16> = (0..num_tokens * n_out)
+            .map(|i| f32_to_f16((((i * 7) % 23) as f32 - 11.0) * 0.1))
+            .collect();
+
+        let d_x = DeviceBuffer::alloc(0, x_rot_f16.len() * 2).unwrap();
+        d_x.copy_from_host(&x_rot_f16, &stream).unwrap();
+        let d_ids = DeviceBuffer::alloc(0, topk_ids.len() * 4).unwrap();
+        d_ids.copy_from_host(&topk_ids, &stream).unwrap();
+        let d_tw = DeviceBuffer::alloc(0, topk_weights.len() * 4).unwrap();
+        d_tw.copy_from_host(&topk_weights, &stream).unwrap();
+        let d_lids = DeviceBuffer::alloc(0, token_lora_ids.len() * 4).unwrap();
+        d_lids.copy_from_host(&token_lora_ids, &stream).unwrap();
+        let d_y = DeviceBuffer::alloc(0, y_init_f16.len() * 2).unwrap();
+        d_y.copy_from_host(&y_init_f16, &stream).unwrap();
+
+        state
+            .token_lora_ids_ptr
+            .store(d_lids.addr(), Ordering::Relaxed);
+        state.default_lora_id.store(-1, Ordering::Relaxed);
+
+        dev_stack
+            .forward(
+                &ex,
+                d_x.addr(),
+                d_y.addr(),
+                d_ids.addr(),
+                d_tw.addr(),
+                num_tokens,
+                top_k,
+            )
+            .unwrap();
+        let mut got_f16 = vec![0u16; num_tokens * n_out];
+        d_y.copy_to_host(&mut got_f16, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        // FP64 CPU reference in the unrotated basis (validates both kernel AND H_64 orthogonality!).
+        let mut max_abs = 0.0f64;
+        for t in 0..num_tokens {
+            let aid = token_lora_ids[t];
+            for n in 0..n_out {
+                let mut ref_v = f16_to_f32(y_init_f16[t * n_out + n]) as f64;
+                if aid >= 0 {
+                    let aid_u = aid as usize;
+                    for slot in 0..top_k {
+                        let pair = t * top_k + slot;
+                        let e = topk_ids[pair] as usize;
+                        let w = topk_weights[pair] as f64;
+                        for r in 0..rank_pad {
+                            let mut dot = 0.0f64;
+                            let a_off = ((aid_u * num_experts + e) * rank_pad + r) * k_in;
+                            for k in 0..k_in {
+                                dot +=
+                                    (x_unrot[pair * k_in + k] as f64) * (a_f32[a_off + k] as f64);
+                            }
+                            let b_off = ((aid_u * num_experts + e) * rank_pad + r) * n_out + n;
+                            ref_v += w * dot * (b_t_f32[b_off] as f64);
+                        }
+                    }
+                }
+                let got_v = f16_to_f32(got_f16[t * n_out + n]) as f64;
+                let err = (got_v - ref_v).abs();
+                if err > max_abs {
+                    max_abs = err;
+                }
+            }
+        }
+        assert!(
+            max_abs <= 1.5e-2,
+            "MoE routed LoRA parity failed for num_tokens={num_tokens}: max_abs={max_abs}"
+        );
+    }
+}

@@ -1201,6 +1201,26 @@ unsafe extern "C" {
         b_slices4: *const i32,
     ) -> i32;
 
+    pub fn warp34_lora_moe_down_f16(
+        ex: *const Warp34Exec,
+        x_f16: *const c_void,
+        lora_a_stacked: *const c_void,
+        lora_b_t_stacked: *const c_void,
+        topk_ids: *const i32,
+        topk_weights: *const f32,
+        token_lora_ids: *const i32,
+        y_inout_f16: *mut c_void,
+        num_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        k_in: i32,
+        n_out: i32,
+        rank_pad: i32,
+        num_adapters: i32,
+        default_lora_id: i32,
+        adapter_mask: u64,
+    ) -> i32;
+
     pub fn warp34_sampler_shard_fast_greedy_f16(
         ex: *const Warp34Exec,
         logits_f16: *const c_void,

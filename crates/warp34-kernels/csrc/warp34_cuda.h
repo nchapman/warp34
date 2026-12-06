@@ -1164,6 +1164,13 @@ int warp34_lora_shrink_expand_f16(
     float* lowrank_f32_ws, size_t lowrank_ws_elems, void* y_inout_f16, int m,
     int size_n, int size_k, int rank_pad, int num_adapters, int default_lora_id,
     uint64_t adapter_mask, int num_b_slices, const int32_t* b_slices4);
+int warp34_lora_moe_down_f16(
+    const warp34_exec* ex, const void* x_f16, const void* lora_a_stacked,
+    const void* lora_b_t_stacked, const int32_t* topk_ids,
+    const float* topk_weights, const int32_t* token_lora_ids,
+    void* y_inout_f16, int num_tokens, int top_k, int num_experts, int k_in,
+    int n_out, int rank_pad, int num_adapters, int default_lora_id,
+    uint64_t adapter_mask);
 int warp34_sampler_shard_fast_greedy_f16(
     const warp34_exec* ex, const void* logits_f16, const warp34_sampler_row_cfg* row_cfgs,
     const uint32_t* bitmask_u32, const warp34_sampler_sparse_entry* sparse_entries,
