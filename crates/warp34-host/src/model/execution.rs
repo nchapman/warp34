@@ -247,6 +247,9 @@ impl Qwen3_5Engine {
             if let Some(ple_st) = &r.state_pool.ple_conv_state {
                 ple_st.zero_async(&r.stream)?;
             }
+            for qsa_raw in &r.state_pool.qsa_raw_k_state {
+                qsa_raw.zero_async(&r.stream)?;
+            }
             if let Some(tmoe) = &mut r.tiered_moe {
                 tmoe.sync_all_dirty_from_device(&r.stream)?;
                 for (store, cache) in tmoe.stores.iter().zip(&mut tmoe.caches) {

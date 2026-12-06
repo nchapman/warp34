@@ -665,6 +665,51 @@ pub fn qsa_indexer_cache_update_f16(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_cache_update_ring_f16(
+    ex: &Warp34Exec,
+    k_in: u64,
+    raw_k_state_pool: u64,
+    comp_k_cache: u64,
+    k_norm_weight: u64,
+    positions: u64,
+    write_slot_mapping: u64,
+    valid_token_mask: u64,
+    gdn_batch: &Warp34GdnBatch,
+    num_tokens: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    eps: f32,
+    mrope_s1: usize,
+    mrope_s2: usize,
+    pos_plane_stride: usize,
+) -> Result<()> {
+    // SAFETY: Device pointers and `gdn_batch` are validated by the caller.
+    let rc = unsafe {
+        ffi::warp34_qsa_indexer_cache_update_ring_f16(
+            ex,
+            k_in as usize as *const c_void,
+            raw_k_state_pool as usize as *mut c_void,
+            comp_k_cache as usize as *mut c_void,
+            k_norm_weight as usize as *const c_void,
+            positions as usize as *const i32,
+            write_slot_mapping as usize as *const i32,
+            valid_token_mask as usize as *const u8,
+            gdn_batch,
+            num_tokens as i32,
+            head_dim as i32,
+            rotary_dim as i32,
+            rope_theta,
+            eps,
+            mrope_s1 as i32,
+            mrope_s2 as i32,
+            pos_plane_stride as i32,
+        )
+    };
+    check(rc, "warp34_qsa_indexer_cache_update_ring_f16")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn qsa_select_blocks_f16(
     ex: &Warp34Exec,
     q_indexer: u64,

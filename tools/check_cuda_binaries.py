@@ -49,6 +49,16 @@ STACK_ALLOWLIST: tuple[tuple[str, int, str], ...] = (
         "libdevice __nv_powf/__nv_sinf/__nv_cosf call frame",
     ),
     (
+        "qsa_indexer_update_ring_seq_f16_kernel",
+        32,
+        "libdevice __nv_powf/__nv_sinf/__nv_cosf call frame",
+    ),
+    (
+        "qsa_indexer_update_ring_prefill_comp_f16_kernel",
+        32,
+        "libdevice __nv_powf/__nv_sinf/__nv_cosf call frame",
+    ),
+    (
         "qsa_indexer_norm_rope_f16_kernel",
         32,
         "libdevice __nv_powf/__nv_sinf/__nv_cosf call frame",

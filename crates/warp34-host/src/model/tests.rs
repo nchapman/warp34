@@ -1283,7 +1283,8 @@ mod serving_capacity_tests {
             "boot_need must account for 2 * staging_bytes in PinnedUploadRing"
         );
 
-        // I4: QSA indexer KV geometry includes +8 padding on raw tokens (matching `KvPool::init_qsa_indexer_caches`).
+        // I4: QSA indexer KV geometry stores only 4:1 compressed keys per KV page (`KvPool::init_qsa_comp_cache`)
+        // and stages the 3-token raw-key ring (+8 mRoPE metadata tail) per state slot (`StateBundlePool::init_qsa_raw_k_state`).
         let mut qsa_only = sample_qwen4_exp_config();
         qsa_only.layer_types = vec![LayerKind::FullAttention];
         qsa_only.num_hidden_layers = 1;
@@ -1293,12 +1294,16 @@ mod serving_capacity_tests {
         qsa_only.indexer_kv_heads = 1;
         qsa_only.indexer_head_dim = 128;
         qsa_only.indexer_compress_ratio = 4;
-        let (page_with_qsa, _) = target_pool_geometry(&qsa_only, 1, KvFormatPolicy::Fp16);
+        let (page_with_qsa, state_with_qsa) =
+            target_pool_geometry(&qsa_only, 1, KvFormatPolicy::Fp16);
         let mut no_qsa = qsa_only.clone();
         no_qsa.indexer_n_heads = 0;
-        let (page_without_qsa, _) = target_pool_geometry(&no_qsa, 1, KvFormatPolicy::Fp16);
-        let expected_qsa_bytes = (16 * (128 + 8) + 4 * 128) * 2;
-        assert_eq!(page_with_qsa - page_without_qsa, expected_qsa_bytes);
+        let (page_without_qsa, state_without_qsa) =
+            target_pool_geometry(&no_qsa, 1, KvFormatPolicy::Fp16);
+        let expected_qsa_page_bytes = (4 * 128) * 2;
+        let expected_qsa_state_bytes = (3 * (128 + 8)) * 2;
+        assert_eq!(page_with_qsa - page_without_qsa, expected_qsa_page_bytes);
+        assert_eq!(state_with_qsa - state_without_qsa, expected_qsa_state_bytes);
 
         // `clamp_state_slots` must never panic when `requested < MIN_ACTIVE_STATE_SLOTS`.
         assert_eq!(clamp_state_slots(1, 10 * gib, gib, 128 * mib), 1);
@@ -1640,14 +1645,20 @@ mod serving_capacity_tests {
             .iter()
             .filter(|kind| matches!(kind, LayerKind::FullAttention))
             .count();
-        let qsa = full
+        let qsa_page = full
             * cfg.indexer_kv_heads
-            * (16 * (cfg.indexer_head_dim + 8)
-                + (16 / cfg.indexer_compress_ratio) * cfg.indexer_head_dim)
+            * (16 / cfg.indexer_compress_ratio)
+            * cfg.indexer_head_dim
+            * 2;
+        let qsa_state = full
+            * cfg.indexer_kv_heads
+            * cfg.indexer_compress_ratio.saturating_sub(1).max(1)
+            * (cfg.indexer_head_dim + 8)
             * 2;
         let ple = cfg.ple_layer_ids.len() * cfg.hc_count * cfg.hidden_size * 18;
-        assert_eq!(tp_page, (page - qsa) / 2 + qsa);
-        assert_eq!(tp_state, (state - ple) / 2 + ple);
+        let replicated_state = ple + qsa_state;
+        assert_eq!(tp_page, (page - qsa_page) / 2 + qsa_page);
+        assert_eq!(tp_state, (state - replicated_state) / 2 + replicated_state);
         // KV heads replicate for TP=4 with two KV heads; QSA remains replicated.
         assert_eq!(
             target_pool_geometry(&cfg, 4, KvFormatPolicy::Tq4).0,
@@ -1657,7 +1668,7 @@ mod serving_capacity_tests {
         cfg.ple_layer_ids.clear();
         assert_eq!(
             target_pool_geometry(&cfg, 1, KvFormatPolicy::Tq4),
-            (page - qsa, state - ple)
+            (page - qsa_page, state - replicated_state)
         );
     }
 

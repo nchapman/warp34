@@ -2553,7 +2553,12 @@ impl PrePoolModelRank {
             kv_policy,
         )?;
         if cfg.uses_qsa() {
-            kv_pool.init_qsa_indexer_caches(cfg.indexer_head_dim, cfg.indexer_compress_ratio)?;
+            kv_pool.init_qsa_comp_cache(cfg.indexer_head_dim, cfg.indexer_compress_ratio)?;
+            state_pool.init_qsa_raw_k_state(
+                full_attn_layer_ids.len(),
+                cfg.indexer_head_dim,
+                cfg.indexer_compress_ratio,
+            )?;
         }
         if capacity.enable_checkpoint_pool {
             let host_budget_ranks = tp_size.saturating_mul(capacity.dp_size.max(1));

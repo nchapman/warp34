@@ -903,10 +903,11 @@ pub(super) fn target_pool_geometry_with_fp8(
                 .saturating_mul(rows),
         );
         if cfg.uses_qsa() {
+            // Only the 4:1 compressed indexer keys live per KV page; raw indexer keys are staged
+            // in per-state-slot rings (`StateBundlePool::qsa_raw_k_state`, matching vLLM's
+            // `CircularBufferManager`).
             let compressed = block / cfg.indexer_compress_ratio.max(1);
-            let qsa_elems = block
-                .saturating_mul(cfg.indexer_head_dim.saturating_add(8))
-                .saturating_add(compressed.saturating_mul(cfg.indexer_head_dim));
+            let qsa_elems = compressed.saturating_mul(cfg.indexer_head_dim);
             page = page.saturating_add(
                 cfg.indexer_kv_heads
                     .saturating_mul(qsa_elems)
@@ -940,10 +941,19 @@ pub(super) fn target_pool_geometry_with_fp8(
     } else {
         0
     };
+    let qsa_raw_state = if cfg.uses_qsa() {
+        full.saturating_mul(cfg.indexer_kv_heads)
+            .saturating_mul(cfg.indexer_compress_ratio.saturating_sub(1).max(1))
+            .saturating_mul(cfg.indexer_head_dim.saturating_add(8))
+            .saturating_mul(2)
+    } else {
+        0
+    };
     (
         page,
         gdn.saturating_mul(conv.saturating_add(recurrent))
-            .saturating_add(ple),
+            .saturating_add(ple)
+            .saturating_add(qsa_raw_state),
     )
 }
 

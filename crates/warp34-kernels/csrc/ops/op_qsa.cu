@@ -344,6 +344,459 @@ __global__ void qsa_indexer_update_comp_k_f16_kernel(
     }
 }
 
+// Shared helper: mean-pool 4 raw indexer keys, apply GemmaRMSNorm + partial mRoPE at the
+// group's first-token coordinates, and commit one compressed key row into `comp_dst`.
+// Assumes blockDim.x == 128 == head_dim.
+__device__ __forceinline__ void qsa_commit_comp_group_f16(
+    float v0,
+    float v1,
+    float v2,
+    float v3,
+    const __half* __restrict__ k_norm_weight,
+    const int32_t* __restrict__ positions,
+    const int32_t* s_meta,
+    __half* __restrict__ comp_dst,
+    float* s_warp,
+    float* s_normed,
+    int tok,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float eps,
+    int mrope_s1,
+    int mrope_s2,
+    int pos_plane_stride) {
+    const int d = threadIdx.x;
+    if (k_norm_weight == nullptr || positions == nullptr) {
+        comp_dst[d] = __float2half(0.25f * (v0 + v1 + v2 + v3));
+        return;
+    }
+
+    const float pooled = __half2float(__float2half(0.25f * (v0 + v1 + v2 + v3)));
+    s_normed[d] = pooled;
+    float sum_sq = qsa_warp_reduce_sum(pooled * pooled);
+    const int lane = d & 31;
+    const int wid = d >> 5;
+    if (lane == 0) s_warp[wid] = sum_sq;
+    __syncthreads();
+    sum_sq = (d < 4) ? s_warp[lane] : 0.0f;
+    if (wid == 0) {
+        sum_sq = qsa_warp_reduce_sum(sum_sq);
+        if (lane == 0) s_warp[0] = sum_sq;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(s_warp[0] / (float)head_dim + eps);
+
+    const float v = s_normed[d] * inv_rms;
+    const float w = 1.0f + __half2float(k_norm_weight[d]);
+    s_normed[d] = __half2float(__float2half(v * w));
+    __syncthreads();
+
+    const bool has_cached_first = (s_meta[3] == 0x51534130);
+    const int half_rot = rotary_dim / 2;
+    if (d < half_rot) {
+        int plane = 0;
+        if ((d % 3) == 1 && d < mrope_s1 * 3) {
+            plane = 1;
+        } else if ((d % 3) == 2 && d < mrope_s2 * 3) {
+            plane = 2;
+        }
+        const int eff_plane = (pos_plane_stride > 0) ? plane : 0;
+        const float first_pos = has_cached_first
+            ? (float)s_meta[eff_plane]
+            : (float)(positions[(size_t)eff_plane * pos_plane_stride + tok] - 3);
+        const float inv_freq =
+            __fdiv_rn(1.0f, __nv_powf(rope_theta, (float)(2 * d) / (float)rotary_dim));
+        const float angle = first_pos * inv_freq;
+        float sin_a = __half2float(__float2half_rn(__nv_sinf(angle)));
+        float cos_a = __half2float(__float2half_rn(__nv_cosf(angle)));
+
+        const float x1 = s_normed[d];
+        const float x2 = s_normed[d + half_rot];
+        comp_dst[d] = __float2half(x1 * cos_a - x2 * sin_a);
+        comp_dst[d + half_rot] = __float2half(x2 * cos_a + x1 * sin_a);
+    } else if (d >= rotary_dim) {
+        comp_dst[d] = __float2half(s_normed[d]);
+    }
+}
+
+__device__ __forceinline__ void qsa_store_ring_state_f16(
+    __half* __restrict__ raw_k_state_pool,
+    int dst_slot,
+    int head_dim,
+    const float* s_hist,
+    const int32_t* s_meta) {
+    const int d = threadIdx.x;
+    const int raw_stride = head_dim + 8;
+    __half* dst = raw_k_state_pool + (size_t)dst_slot * 3 * raw_stride;
+    dst[0 * raw_stride + d] = __float2half(s_hist[0 * 128 + d]);
+    dst[1 * raw_stride + d] = __float2half(s_hist[1 * 128 + d]);
+    dst[2 * raw_stride + d] = __float2half(s_hist[2 * 128 + d]);
+    if (d < 4) {
+        int32_t* meta = reinterpret_cast<int32_t*>(dst + head_dim);
+        meta[d] = s_meta[d];
+    }
+}
+
+// Per-state-slot QSA raw-key ring update (sequential per request; used for decode, batched decode,
+// MTP/DFlash2 speculative verify with per-token `spec_state_indices` snapshots, and short prefills).
+// Grid: (num_reqs,), Block: 128 (1 thread per dim of head_dim=128).
+// History lives in shared memory and batch pointers are passed directly so extern trig/pow calls
+// in `qsa_commit_comp_group_f16` spill 0 bytes to local/stack memory.
+__global__ void qsa_indexer_update_ring_seq_f16_kernel(
+    const __half* __restrict__ k_in,
+    __half* __restrict__ raw_k_state_pool,
+    __half* __restrict__ comp_k_cache,
+    const __half* __restrict__ k_norm_weight,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ write_slot_mapping,
+    const uint8_t* __restrict__ valid_token_mask,
+    int num_reqs,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ state_in_indices,
+    const int32_t* __restrict__ state_out_indices,
+    const uint8_t* __restrict__ has_initial_state,
+    const int32_t* __restrict__ spec_state_indices,
+    int max_verify_tokens,
+    const int32_t* __restrict__ checkpoint_dst_indices,
+    const int32_t* __restrict__ checkpoint_token_offsets,
+    int max_checkpoints_per_req,
+    const uint8_t* __restrict__ valid_req_mask,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float eps,
+    int mrope_s1,
+    int mrope_s2,
+    int pos_plane_stride) {
+    const int req = blockIdx.x;
+    const int d = threadIdx.x;
+    if (req >= num_reqs || d >= head_dim) return;
+    if (valid_req_mask != nullptr && valid_req_mask[req] == 0) return;
+
+    const int q_start = query_start_loc[req];
+    const int q_end = query_start_loc[req + 1];
+    const int seq_len = q_end - q_start;
+    if (seq_len <= 0) return;
+
+    const int state_in = (state_in_indices != nullptr) ? state_in_indices[req] : -1;
+    const int state_out =
+        (state_out_indices != nullptr) ? state_out_indices[req] : state_in;
+    const bool has_init =
+        (has_initial_state != nullptr) && (has_initial_state[req] != 0) && (state_in >= 0);
+
+    const int raw_stride = head_dim + 8;
+    __shared__ float s_warp[8];
+    __shared__ float s_normed[128];
+    __shared__ float s_hist[3 * 128];
+    __shared__ int32_t s_meta[4];
+
+    if (has_init) {
+        const __half* src = raw_k_state_pool + (size_t)state_in * 3 * raw_stride;
+        s_hist[0 * 128 + d] = __half2float(src[0 * raw_stride + d]);
+        s_hist[1 * 128 + d] = __half2float(src[1 * raw_stride + d]);
+        s_hist[2 * 128 + d] = __half2float(src[2 * raw_stride + d]);
+        if (d < 4) {
+            const int32_t* meta = reinterpret_cast<const int32_t*>(src + head_dim);
+            s_meta[d] = meta[d];
+        }
+    } else {
+        s_hist[0 * 128 + d] = 0.0f;
+        s_hist[1 * 128 + d] = 0.0f;
+        s_hist[2 * 128 + d] = 0.0f;
+        if (d < 4) s_meta[d] = 0;
+    }
+    __syncthreads();
+
+    for (int t = 0; t < seq_len; ++t) {
+        const int tok = q_start + t;
+        const bool tok_valid =
+            (valid_token_mask == nullptr || valid_token_mask[tok] != 0);
+        const int32_t slot = tok_valid ? write_slot_mapping[tok] : -1;
+        if (slot >= 0) {
+            const float kv = __half2float(k_in[(size_t)tok * head_dim + d]);
+            const int g = slot & 3;
+            if (g == 0) {
+                s_hist[0 * 128 + d] = kv;
+                if (positions != nullptr) {
+                    if (d < 3) {
+                        const int plane = (pos_plane_stride > 0) ? d : 0;
+                        s_meta[d] = positions[(size_t)plane * pos_plane_stride + tok];
+                    } else if (d == 3) {
+                        s_meta[3] = 0x51534130;
+                    }
+                } else if (d == 3) {
+                    s_meta[3] = 0;
+                }
+                __syncthreads();
+            } else if (g == 1) {
+                s_hist[1 * 128 + d] = kv;
+            } else if (g == 2) {
+                s_hist[2 * 128 + d] = kv;
+            } else {
+                const int32_t sub_block = slot >> 2;
+                __half* comp_dst = comp_k_cache + (size_t)sub_block * head_dim;
+                qsa_commit_comp_group_f16(
+                    s_hist[0 * 128 + d],
+                    s_hist[1 * 128 + d],
+                    s_hist[2 * 128 + d],
+                    kv,
+                    k_norm_weight,
+                    positions,
+                    s_meta,
+                    comp_dst,
+                    s_warp,
+                    s_normed,
+                    tok,
+                    head_dim,
+                    rotary_dim,
+                    rope_theta,
+                    eps,
+                    mrope_s1,
+                    mrope_s2,
+                    pos_plane_stride);
+                __syncthreads();
+            }
+        }
+
+        if (spec_state_indices != nullptr && max_verify_tokens > 0 && t < max_verify_tokens) {
+            const int spec_slot = spec_state_indices[req * max_verify_tokens + t];
+            if (spec_slot >= 0) {
+                qsa_store_ring_state_f16(raw_k_state_pool, spec_slot, head_dim, s_hist, s_meta);
+            }
+        }
+        if (checkpoint_dst_indices != nullptr && checkpoint_token_offsets != nullptr &&
+            max_checkpoints_per_req > 0) {
+            for (int e = 0; e < max_checkpoints_per_req; ++e) {
+                const int trig_off =
+                    checkpoint_token_offsets[req * max_checkpoints_per_req + e];
+                if (trig_off == t + 1) {
+                    const int chk_slot =
+                        checkpoint_dst_indices[req * max_checkpoints_per_req + e];
+                    if (chk_slot >= 0) {
+                        qsa_store_ring_state_f16(
+                            raw_k_state_pool, chk_slot, head_dim, s_hist, s_meta);
+                    }
+                }
+            }
+        }
+    }
+
+    if (spec_state_indices == nullptr && state_out >= 0) {
+        qsa_store_ring_state_f16(raw_k_state_pool, state_out, head_dim, s_hist, s_meta);
+    }
+}
+
+// Parallel prefill phase 1: commit every completed 4-token compressed group directly from `k_in`
+// (and `raw_k_state_pool[state_in]` for the at-most-1 boundary group spanning the prior chunk).
+// Grid: (num_tokens,), Block: 128.
+__global__ void qsa_indexer_update_ring_prefill_comp_f16_kernel(
+    const __half* __restrict__ k_in,
+    const __half* __restrict__ raw_k_state_pool,
+    __half* __restrict__ comp_k_cache,
+    const __half* __restrict__ k_norm_weight,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ write_slot_mapping,
+    const uint8_t* __restrict__ valid_token_mask,
+    int num_reqs,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ state_in_indices,
+    const uint8_t* __restrict__ has_initial_state,
+    const uint8_t* __restrict__ valid_req_mask,
+    int num_tokens,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float eps,
+    int mrope_s1,
+    int mrope_s2,
+    int pos_plane_stride) {
+    const int tok = blockIdx.x;
+    const int d = threadIdx.x;
+    if (tok >= num_tokens || d >= head_dim) return;
+    if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) return;
+    const int32_t slot = write_slot_mapping[tok];
+    if (slot < 0 || (slot & 3) != 3) return;
+
+    // Binary search `req` in `[0, num_reqs)` such that query_start_loc[req] <= tok < [req+1].
+    int lo = 0;
+    int hi = num_reqs;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (query_start_loc[mid] <= tok) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const int req = lo;
+    if (req >= num_reqs) return;
+    if (valid_req_mask != nullptr && valid_req_mask[req] == 0) return;
+
+    const int q_start = query_start_loc[req];
+    const int q_end = query_start_loc[req + 1];
+    if (tok < q_start || tok >= q_end) return;
+    const int t = tok - q_start;
+
+    const int state_in = (state_in_indices != nullptr) ? state_in_indices[req] : -1;
+    const bool has_init =
+        (has_initial_state != nullptr) && (has_initial_state[req] != 0) && (state_in >= 0);
+    const int raw_stride = head_dim + 8;
+    const __half* raw_in =
+        has_init ? (raw_k_state_pool + (size_t)state_in * 3 * raw_stride) : nullptr;
+
+    const float v0 = (t >= 3)
+        ? __half2float(k_in[(size_t)(tok - 3) * head_dim + d])
+        : (raw_in != nullptr ? __half2float(raw_in[0 * raw_stride + d]) : 0.0f);
+    const float v1 = (t >= 2)
+        ? __half2float(k_in[(size_t)(tok - 2) * head_dim + d])
+        : (raw_in != nullptr ? __half2float(raw_in[1 * raw_stride + d]) : 0.0f);
+    const float v2 = (t >= 1)
+        ? __half2float(k_in[(size_t)(tok - 1) * head_dim + d])
+        : (raw_in != nullptr ? __half2float(raw_in[2 * raw_stride + d]) : 0.0f);
+    const float v3 = __half2float(k_in[(size_t)tok * head_dim + d]);
+
+    __shared__ float s_warp[8];
+    __shared__ float s_normed[128];
+    __shared__ int32_t s_meta[4];
+    if (d < 4) {
+        if (t >= 3 && positions != nullptr) {
+            if (d < 3) {
+                const int plane = (pos_plane_stride > 0) ? d : 0;
+                s_meta[d] = positions[(size_t)plane * pos_plane_stride + (tok - 3)];
+            } else {
+                s_meta[3] = 0x51534130;
+            }
+        } else if (t < 3 && raw_in != nullptr) {
+            const int32_t* meta = reinterpret_cast<const int32_t*>(raw_in + head_dim);
+            s_meta[d] = meta[d];
+        } else {
+            s_meta[d] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int32_t sub_block = slot >> 2;
+    __half* comp_dst = comp_k_cache + (size_t)sub_block * head_dim;
+    qsa_commit_comp_group_f16(
+        v0,
+        v1,
+        v2,
+        v3,
+        k_norm_weight,
+        positions,
+        s_meta,
+        comp_dst,
+        s_warp,
+        s_normed,
+        tok,
+        head_dim,
+        rotary_dim,
+        rope_theta,
+        eps,
+        mrope_s1,
+        mrope_s2,
+        pos_plane_stride);
+}
+
+// Parallel prefill phase 2: commit each request's incomplete trailing 1..3 raw keys into
+// `raw_k_state_pool[state_out]` (and any non-4-aligned `checkpoint_dst_indices`).
+// Runs strictly after phase 1 on the same stream, so `state_in == state_out` has no hazard.
+// Grid: (batch.num_reqs,), Block: 128.
+__global__ void qsa_indexer_update_ring_prefill_tail_f16_kernel(
+    const __half* __restrict__ k_in,
+    __half* __restrict__ raw_k_state_pool,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ write_slot_mapping,
+    const uint8_t* __restrict__ valid_token_mask,
+    warp34_gdn_batch batch,
+    int head_dim,
+    int pos_plane_stride) {
+    const int req = blockIdx.x;
+    const int d = threadIdx.x;
+    if (req >= batch.num_reqs || d >= head_dim) return;
+    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[req] == 0) return;
+
+    const int q_start = batch.query_start_loc[req];
+    const int q_end = batch.query_start_loc[req + 1];
+    const int seq_len = q_end - q_start;
+    if (seq_len <= 0) return;
+
+    const int state_in = (batch.state_in_indices != nullptr) ? batch.state_in_indices[req] : -1;
+    const int state_out =
+        (batch.state_out_indices != nullptr) ? batch.state_out_indices[req] : state_in;
+    const bool has_init =
+        (batch.has_initial_state != nullptr) && (batch.has_initial_state[req] != 0) &&
+        (state_in >= 0);
+    const int raw_stride = head_dim + 8;
+    const __half* raw_in =
+        has_init ? (raw_k_state_pool + (size_t)state_in * 3 * raw_stride) : nullptr;
+
+    auto commit_tail = [&](int end_len, int dst_slot) {
+        if (dst_slot < 0 || end_len <= 0) return;
+        int last_t = -1;
+        int32_t last_slot = -1;
+        for (int t = end_len - 1; t >= 0 && t >= end_len - 4; --t) {
+            const int tok = q_start + t;
+            if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) continue;
+            const int32_t s = write_slot_mapping[tok];
+            if (s >= 0) {
+                last_t = t;
+                last_slot = s;
+                break;
+            }
+        }
+        if (last_t < 0) return;
+        const int rem = (last_slot & 3) + 1;
+        if (rem >= 4) return; // Last 4-token group is complete; no pending raw keys.
+
+        __half* dst = raw_k_state_pool + (size_t)dst_slot * 3 * raw_stride;
+        for (int g = 0; g < rem; ++g) {
+            const int src_t = last_t - (rem - 1 - g);
+            if (src_t >= 0) {
+                const int src_tok = q_start + src_t;
+                dst[g * raw_stride + d] = k_in[(size_t)src_tok * head_dim + d];
+                if (g == 0 && d < 4) {
+                    int32_t* meta = reinterpret_cast<int32_t*>(dst + head_dim);
+                    if (positions != nullptr) {
+                        if (d < 3) {
+                            const int plane = (pos_plane_stride > 0) ? d : 0;
+                            meta[d] = positions[(size_t)plane * pos_plane_stride + src_tok];
+                        } else {
+                            meta[3] = 0x51534130;
+                        }
+                    } else {
+                        meta[d] = 0;
+                    }
+                }
+            } else if (raw_in != nullptr && dst_slot != state_in) {
+                dst[g * raw_stride + d] = raw_in[g * raw_stride + d];
+                if (g == 0 && d < 4) {
+                    const int32_t* src_meta = reinterpret_cast<const int32_t*>(raw_in + head_dim);
+                    int32_t* dst_meta = reinterpret_cast<int32_t*>(dst + head_dim);
+                    dst_meta[d] = src_meta[d];
+                }
+            }
+        }
+    };
+
+    if (batch.checkpoint_dst_indices != nullptr && batch.checkpoint_token_offsets != nullptr &&
+        batch.max_checkpoints_per_req > 0) {
+        for (int e = 0; e < batch.max_checkpoints_per_req; ++e) {
+            const int trig_off =
+                batch.checkpoint_token_offsets[req * batch.max_checkpoints_per_req + e];
+            const int chk_slot =
+                batch.checkpoint_dst_indices[req * batch.max_checkpoints_per_req + e];
+            if (trig_off > 0 && trig_off <= seq_len && chk_slot >= 0) {
+                commit_tail(trig_off, chk_slot);
+            }
+        }
+    }
+    if (state_out >= 0) {
+        commit_tail(seq_len, state_out);
+    }
+}
+
 __device__ __forceinline__ bool qsa_cand_better(
     float sc_a,
     int32_t blk_a,
@@ -2660,6 +3113,92 @@ int warp34_qsa_indexer_cache_update_f16(
         mrope_s1,
         mrope_s2,
         pos_plane_stride);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+int warp34_qsa_indexer_cache_update_ring_f16(
+    const warp34_exec* ex,
+    const void* k_in,
+    void* raw_k_state_pool,
+    void* comp_k_cache,
+    const void* k_norm_weight,
+    const int32_t* positions,
+    const int32_t* write_slot_mapping,
+    const uint8_t* valid_token_mask,
+    const warp34_gdn_batch* batch,
+    int num_tokens,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float eps,
+    int mrope_s1,
+    int mrope_s2,
+    int pos_plane_stride) {
+    if (!ex || !k_in || !raw_k_state_pool || !comp_k_cache || !write_slot_mapping || !batch ||
+        !batch->query_start_loc || batch->num_reqs < 0 || num_tokens < 0 || head_dim != 128) {
+        return -1;
+    }
+    if (num_tokens == 0 || batch->num_reqs == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(ex->stream);
+    if (batch->spec_state_indices != nullptr || num_tokens <= batch->num_reqs * 16) {
+        warp34::qsa_indexer_update_ring_seq_f16_kernel<<<batch->num_reqs, 128, 0, stream>>>(
+            static_cast<const __half*>(k_in),
+            static_cast<__half*>(raw_k_state_pool),
+            static_cast<__half*>(comp_k_cache),
+            static_cast<const __half*>(k_norm_weight),
+            positions,
+            write_slot_mapping,
+            valid_token_mask,
+            batch->num_reqs,
+            batch->query_start_loc,
+            batch->state_in_indices,
+            batch->state_out_indices,
+            batch->has_initial_state,
+            batch->spec_state_indices,
+            batch->max_verify_tokens,
+            batch->checkpoint_dst_indices,
+            batch->checkpoint_token_offsets,
+            batch->max_checkpoints_per_req,
+            batch->valid_req_mask,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            eps,
+            mrope_s1,
+            mrope_s2,
+            pos_plane_stride);
+    } else {
+        warp34::qsa_indexer_update_ring_prefill_comp_f16_kernel<<<num_tokens, 128, 0, stream>>>(
+            static_cast<const __half*>(k_in),
+            static_cast<const __half*>(raw_k_state_pool),
+            static_cast<__half*>(comp_k_cache),
+            static_cast<const __half*>(k_norm_weight),
+            positions,
+            write_slot_mapping,
+            valid_token_mask,
+            batch->num_reqs,
+            batch->query_start_loc,
+            batch->state_in_indices,
+            batch->has_initial_state,
+            batch->valid_req_mask,
+            num_tokens,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            eps,
+            mrope_s1,
+            mrope_s2,
+            pos_plane_stride);
+        warp34::qsa_indexer_update_ring_prefill_tail_f16_kernel<<<batch->num_reqs, 128, 0, stream>>>(
+            static_cast<const __half*>(k_in),
+            static_cast<__half*>(raw_k_state_pool),
+            positions,
+            write_slot_mapping,
+            valid_token_mask,
+            *batch,
+            head_dim,
+            pos_plane_stride);
+    }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 

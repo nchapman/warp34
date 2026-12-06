@@ -770,6 +770,73 @@ pub(super) fn warmup_vision_moe_and_qwen4(
         ),
         "warmup warp34_qsa_indexer_cache_update_f16"
     )?;
+    // Warm both dispatch paths of `warp34_qsa_indexer_cache_update_ring_f16`
+    // (sequential decode/verify kernel and parallel prefill comp + tail kernels).
+    let qsa_qstart_1 = arena.upload_slice(&[0i32, 1i32], stream)?;
+    let qsa_qstart_17 = arena.upload_slice(&[0i32, 17i32], stream)?;
+    let qsa_slots_17 = arena.upload_slice(&[0i32; 17], stream)?;
+    let qsa_pos_17 = arena.upload_slice(&[0i32; 51], stream)?;
+    let qsa_init_0 = arena.upload_slice(&[0u8; 4], stream)?;
+    let mut qsa_ring_batch = ffi::Warp34GdnBatch {
+        num_reqs: 1,
+        total_tokens: 1,
+        query_start_loc: qsa_qstart_1 as *const i32,
+        state_in_indices: zero_i32 as *const i32,
+        state_out_indices: zero_i32 as *const i32,
+        has_initial_state: qsa_init_0 as *const u8,
+        spec_state_indices: core::ptr::null(),
+        max_verify_tokens: 0,
+        checkpoint_dst_indices: core::ptr::null(),
+        checkpoint_token_offsets: core::ptr::null(),
+        max_checkpoints_per_req: 0,
+        valid_req_mask: core::ptr::null(),
+    };
+    warmup_ffi!(
+        ffi::warp34_qsa_indexer_cache_update_ring_f16(
+            ex,
+            buf_a as *const c_void,
+            buf_c as *mut c_void,
+            buf_d as *mut c_void,
+            buf_b as *const c_void,
+            zero_i32 as *const i32,
+            zero_i32 as *const i32,
+            core::ptr::null(),
+            &qsa_ring_batch,
+            1,
+            128,
+            64,
+            10_000_000.0,
+            1e-6,
+            11,
+            11,
+            1,
+        ),
+        "warmup warp34_qsa_indexer_cache_update_ring_f16 (seq)"
+    )?;
+    qsa_ring_batch.total_tokens = 17;
+    qsa_ring_batch.query_start_loc = qsa_qstart_17 as *const i32;
+    warmup_ffi!(
+        ffi::warp34_qsa_indexer_cache_update_ring_f16(
+            ex,
+            buf_a as *const c_void,
+            buf_c as *mut c_void,
+            buf_d as *mut c_void,
+            buf_b as *const c_void,
+            qsa_pos_17 as *const i32,
+            qsa_slots_17 as *const i32,
+            core::ptr::null(),
+            &qsa_ring_batch,
+            17,
+            128,
+            64,
+            10_000_000.0,
+            1e-6,
+            11,
+            11,
+            17,
+        ),
+        "warmup warp34_qsa_indexer_cache_update_ring_f16 (prefill)"
+    )?;
     let warm_scratch = arena.alloc_aligned(256 * 1024)?;
     let ex_no_ws = stream.exec(0, 0);
     let ex_ws = stream.exec(warm_scratch, 256 * 1024);

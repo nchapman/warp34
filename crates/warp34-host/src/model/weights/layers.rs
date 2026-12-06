@@ -90,6 +90,8 @@ impl FullAttentionLayerWeights {
         kv_pool: &crate::cache::KvPool,
         kv_layout: &ffi::Warp34KvLayerLayout,
         attn_batch: &Warp34AttentionBatch,
+        gdn_batch: &Warp34GdnBatch,
+        qsa_raw_k_state_ptr: u64,
         normed_buf: u64,
         q_buf: u64,
         gate_buf: u64,
@@ -141,25 +143,21 @@ impl FullAttentionLayerWeights {
             cfg.mrope_section[1],
             pos_plane_stride as usize,
         )?;
-        let raw_k_cache_ptr = kv_bufs
-            .qsa_raw_k_buf
-            .as_ref()
-            .ok_or_else(|| loader_err("missing qsa_raw_k_buf"))?
-            .addr();
         let comp_k_cache_ptr = kv_bufs
             .qsa_comp_k_buf
             .as_ref()
             .ok_or_else(|| loader_err("missing qsa_comp_k_buf"))?
             .addr();
-        crate::ple::gpu_ops::qsa_indexer_cache_update_f16(
+        crate::ple::gpu_ops::qsa_indexer_cache_update_ring_f16(
             ex,
             qsa_k_buf,
-            raw_k_cache_ptr,
+            qsa_raw_k_state_ptr,
             comp_k_cache_ptr,
             qsa_idx.k_layernorm_ptr,
             positions_ptr,
             attn_batch.write_slot_mapping as usize as u64,
             0,
+            gdn_batch,
             num_tokens,
             cfg.indexer_head_dim,
             cfg.rotary_dim,

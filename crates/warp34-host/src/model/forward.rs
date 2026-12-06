@@ -1535,6 +1535,12 @@ impl Qwen3_5ModelRank {
                     && fa.qsa_indexer.is_none()
                     && fa.o_proj.can_fuse_h1024_from_producer();
                 if let Some(indexer) = &fa.qsa_indexer {
+                    let qsa_raw_k_state = self
+                        .state_pool
+                        .qsa_raw_k_state
+                        .get(cache_ord)
+                        .ok_or_else(|| loader_err("missing qsa_raw_k_state"))?
+                        .addr();
                     fa.forward_qsa_attention(
                         indexer,
                         ex,
@@ -1545,6 +1551,8 @@ impl Qwen3_5ModelRank {
                         &self.kv_pool,
                         layout,
                         attn,
+                        batch,
+                        qsa_raw_k_state,
                         s.normed,
                         q,
                         gate,

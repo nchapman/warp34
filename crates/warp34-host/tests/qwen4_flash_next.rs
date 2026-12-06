@@ -1980,3 +1980,188 @@ fn test_qwen4_flash_next_128tok_plain_mtp3_dflash2_exact_parity() {
         );
     }
 }
+
+#[test]
+fn test_qsa_indexer_ring_cache_update_bit_exact_parity() {
+    use warp34_host::cuda::{CudaDevice, CudaStream, DeviceBuffer, f32_to_f16};
+    use warp34_host::ple::gpu_ops::{
+        qsa_indexer_cache_update_f16, qsa_indexer_cache_update_ring_f16,
+    };
+    use warp34_kernels::ffi::Warp34GdnBatch;
+
+    let dev = CudaDevice::set_current(0).expect("CUDA device 0");
+    let stream = CudaStream::new(dev.device_id).expect("stream");
+    let ex = stream.exec(0, 0);
+
+    let upload_u8 = |slice: &[u8]| -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(dev.device_id, slice.len()).unwrap();
+        buf.copy_from_host(slice, &stream).unwrap();
+        buf
+    };
+    let upload_i32 = |slice: &[i32]| -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(dev.device_id, core::mem::size_of_val(slice)).unwrap();
+        buf.copy_from_host(slice, &stream).unwrap();
+        buf
+    };
+    let upload_u16 = |slice: &[u16]| -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(dev.device_id, core::mem::size_of_val(slice)).unwrap();
+        buf.copy_from_host(slice, &stream).unwrap();
+        buf
+    };
+
+    let head_dim = 128usize;
+    let rotary_dim = 64usize;
+    let rope_theta = 10_000_000.0f32;
+    let eps = 1e-6f32;
+    let total_tokens = 72usize; // 18 compressed groups of 4
+    let num_pages = 8usize;
+    let num_slots = 6usize;
+
+    let mut k_host = vec![0u16; total_tokens * head_dim];
+    for t in 0..total_tokens {
+        for d in 0..head_dim {
+            let v = (((t * 37 + d * 13) % 97) as f32 - 48.0) * 0.03125;
+            k_host[t * head_dim + d] = f32_to_f16(v);
+        }
+    }
+    let mut norm_host = vec![0u16; head_dim];
+    for (d, w) in norm_host.iter_mut().enumerate() {
+        *w = f32_to_f16(((d % 17) as f32 - 8.0) * 0.02);
+    }
+    // 3-plane mRoPE positions [3, total_tokens] with distinct planes to exercise cached metadata.
+    let mut pos_host = vec![0i32; 3 * total_tokens];
+    for t in 0..total_tokens {
+        pos_host[t] = (t * 2) as i32;
+        pos_host[total_tokens + t] = (t * 2 + 1) as i32;
+        pos_host[2 * total_tokens + t] = (t * 3 + 5) as i32;
+    }
+    // Non-contiguous physical page order to verify page-slot indirection.
+    let page_order = [3i32, 0, 5, 2, 7];
+    let slots_host: Vec<i32> = (0..total_tokens)
+        .map(|t| page_order[t / 16] * 16 + (t % 16) as i32)
+        .collect();
+
+    let norm_dev = upload_u16(&norm_host);
+
+    // Reference: legacy per-page `qsa_indexer_cache_update_f16` across all 72 tokens in one shot.
+    let k_all_dev = upload_u16(&k_host);
+    let pos_all_dev = upload_i32(&pos_host);
+    let slots_all_dev = upload_i32(&slots_host);
+    let ref_raw = DeviceBuffer::alloc(dev.device_id, num_pages * 16 * (head_dim + 8) * 2).unwrap();
+    let ref_comp = DeviceBuffer::alloc(dev.device_id, num_pages * 4 * head_dim * 2).unwrap();
+    ref_raw.zero_async(&stream).unwrap();
+    ref_comp.zero_async(&stream).unwrap();
+    qsa_indexer_cache_update_f16(
+        &ex,
+        k_all_dev.addr(),
+        ref_raw.addr(),
+        ref_comp.addr(),
+        norm_dev.addr(),
+        pos_all_dev.addr(),
+        slots_all_dev.addr(),
+        0,
+        total_tokens,
+        head_dim,
+        rotary_dim,
+        rope_theta,
+        eps,
+        11,
+        11,
+        total_tokens,
+    )
+    .unwrap();
+
+    // Ring path:
+    // 1. Parallel prefill chunk 1: [0..37) (37 tokens, leaves 1 pending raw key in slot 0)
+    // 2. Parallel prefill chunk 2: [37..62) (25 tokens, crosses split group + leaves 2 pending in slot 0)
+    // 3. Single-token decode: [62..68) (6 steps, crosses group boundary at 63)
+    // 4. Speculative verify: [68..72) with spec_state_indices = [1, 2, 3, 4], then rollback to
+    //    spec slot 2 (after token 69) and replay [70..72) to verify rollback fidelity.
+    let ring_state =
+        DeviceBuffer::alloc(dev.device_id, num_slots * 3 * (head_dim + 8) * 2).unwrap();
+    let ring_comp = DeviceBuffer::alloc(dev.device_id, num_pages * 4 * head_dim * 2).unwrap();
+    ring_state.zero_async(&stream).unwrap();
+    ring_comp.zero_async(&stream).unwrap();
+
+    let run_chunk = |start: usize,
+                     len: usize,
+                     state_in: i32,
+                     state_out: i32,
+                     has_init: u8,
+                     spec_slots: Option<&[i32]>| {
+        let k_sub = &k_host[start * head_dim..(start + len) * head_dim];
+        let mut pos_sub = Vec::with_capacity(3 * len);
+        for p in 0..3 {
+            pos_sub.extend_from_slice(
+                &pos_host[p * total_tokens + start..p * total_tokens + start + len],
+            );
+        }
+        let slots_sub = &slots_host[start..start + len];
+        let k_dev = upload_u16(k_sub);
+        let pos_dev = upload_i32(&pos_sub);
+        let slots_dev = upload_i32(slots_sub);
+        let qstart_dev = upload_i32(&[0i32, len as i32]);
+        let sin_dev = upload_i32(&[state_in]);
+        let sout_dev = upload_i32(&[state_out]);
+        let init_dev = upload_u8(&[has_init]);
+        let spec_dev = spec_slots.map(upload_i32);
+        let batch = Warp34GdnBatch {
+            num_reqs: 1,
+            total_tokens: len as i32,
+            query_start_loc: qstart_dev.addr() as *const i32,
+            state_in_indices: sin_dev.addr() as *const i32,
+            state_out_indices: sout_dev.addr() as *const i32,
+            has_initial_state: init_dev.addr() as *const u8,
+            spec_state_indices: spec_dev
+                .as_ref()
+                .map_or(core::ptr::null(), |b| b.addr() as *const i32),
+            max_verify_tokens: spec_slots.map_or(0, |s| s.len() as i32),
+            checkpoint_dst_indices: core::ptr::null(),
+            checkpoint_token_offsets: core::ptr::null(),
+            max_checkpoints_per_req: 0,
+            valid_req_mask: core::ptr::null(),
+        };
+        qsa_indexer_cache_update_ring_f16(
+            &ex,
+            k_dev.addr(),
+            ring_state.addr(),
+            ring_comp.addr(),
+            norm_dev.addr(),
+            pos_dev.addr(),
+            slots_dev.addr(),
+            0,
+            &batch,
+            len,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            eps,
+            11,
+            11,
+            len,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+    };
+
+    run_chunk(0, 37, 0, 0, 0, None);
+    run_chunk(37, 25, 0, 0, 1, None);
+    for t in 62..68 {
+        run_chunk(t, 1, 0, 0, 1, None);
+    }
+    // Speculative verify of [68..72) writing snapshots to slots [1, 2, 3, 4], then rollback to
+    // slot 2 (after token 69) and replay [70..72) into slot 5.
+    run_chunk(68, 4, 0, 0, 1, Some(&[1, 2, 3, 4]));
+    run_chunk(70, 2, 2, 5, 1, None);
+
+    let mut ref_out = vec![0u16; num_pages * 4 * head_dim];
+    let mut ring_out = vec![0u16; num_pages * 4 * head_dim];
+    ref_comp.copy_to_host(&mut ref_out, &stream).unwrap();
+    ring_comp.copy_to_host(&mut ring_out, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    assert_eq!(
+        ring_out, ref_out,
+        "per-state-slot QSA ring update must be 0-ULP bit-exact with legacy per-page update"
+    );
+}

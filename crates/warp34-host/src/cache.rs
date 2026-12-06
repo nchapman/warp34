@@ -471,6 +471,30 @@ impl KvPool {
         Ok(())
     }
 
+    /// Allocates only the 4:1 compressed QSA indexer key cache per page
+    /// (`[num_pages * (block_size / compress_ratio), indexer_head_dim]` `FP16`); raw indexer keys
+    /// are staged in `StateBundlePool::qsa_raw_k_state` (one 3-token ring per state slot,
+    /// matching vLLM's `CircularBufferManager`), saving ~680 MiB at 262K on Qwen4-35B.
+    pub fn init_qsa_comp_cache(
+        &mut self,
+        indexer_head_dim: usize,
+        compress_ratio: usize,
+    ) -> Result<()> {
+        let ratio = compress_ratio.max(1);
+        let comp_page_stride = (self.block_size / ratio) * indexer_head_dim * 2;
+        let comp_bytes = self.num_pages * comp_page_stride;
+        for layer in &mut self.layers {
+            layer.qsa_raw_k_buf = None;
+            layer.qsa_raw_k_page_stride = 0;
+            layer.qsa_comp_k_buf = Some(DeviceBuffer::alloc(self.device_id, comp_bytes)?);
+            layer.qsa_comp_k_page_stride = comp_page_stride;
+        }
+        if let Some(max_host_pages) = self.host_swap.as_ref().map(|h| h.max_pages) {
+            self.enable_host_swap(max_host_pages);
+        }
+        Ok(())
+    }
+
     pub fn new_target_full_attn(
         device_id: i32,
         layer_ids: &[usize],
@@ -974,6 +998,9 @@ pub struct StateBundlePool {
     /// Per-slot 2-token n-gram history `[w_prev2, w_prev1]` (`total_slots` entries).
     pub ple_ngram_context: Vec<[i32; 2]>,
     pub ple_eos_token_id: i32,
+    /// Optional per-full-attention-layer QSA raw-key staging rings
+    /// `[total_slots, compress_ratio - 1, indexer_head_dim + 8]` in `FP16`.
+    pub qsa_raw_k_state: Vec<DeviceBuffer>,
     free_slots: Vec<i32>,
 }
 
@@ -1017,6 +1044,7 @@ impl StateBundlePool {
             ple_conv_dim: 0,
             ple_ngram_context: Vec::new(),
             ple_eos_token_id: 0,
+            qsa_raw_k_state: Vec::new(),
             free_slots,
         })
     }
@@ -1030,6 +1058,24 @@ impl StateBundlePool {
         self.ple_conv_dim = ple_conv_dim;
         self.ple_eos_token_id = eos_token_id;
         self.ple_ngram_context = vec![[eos_token_id, eos_token_id]; self.total_slots];
+        Ok(())
+    }
+
+    /// Allocates per-full-attention-layer QSA raw-key staging rings
+    /// (`[total_slots, compress_ratio - 1, indexer_head_dim + 8]` `FP16`) for target QSA layers.
+    pub fn init_qsa_raw_k_state(
+        &mut self,
+        num_full_attn_layers: usize,
+        indexer_head_dim: usize,
+        compress_ratio: usize,
+    ) -> Result<()> {
+        let hist_rows = compress_ratio.saturating_sub(1).max(1);
+        let bytes = self.total_slots * hist_rows * (indexer_head_dim + 8) * 2;
+        let mut bufs = Vec::with_capacity(num_full_attn_layers);
+        for _ in 0..num_full_attn_layers {
+            bufs.push(DeviceBuffer::alloc(self.device_id, bytes)?);
+        }
+        self.qsa_raw_k_state = bufs;
         Ok(())
     }
 
@@ -1171,6 +1217,7 @@ impl StateBundlePool {
         if self.layers.is_empty()
             && self.ple_conv_state.is_none()
             && self.ple_ngram_context.is_empty()
+            && self.qsa_raw_k_state.is_empty()
         {
             let slot = i32::try_from(self.total_slots).ok()?;
             if is_checkpoint_pool_slot(slot) {
