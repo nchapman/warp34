@@ -20,6 +20,7 @@ pub const U4_NIBBLES_PER_U32: usize = 8;
 pub const U8_BYTES_PER_U32: usize = 4;
 pub const DEVICE_SCRATCH_ALIGNMENT_BYTES: usize = 256;
 pub const SMALL_N_GEMM_ALWAYS_MAX_N: usize = 256;
+pub const SMALL_N_GEMM_ALWAYS_MAX_K: usize = 5120;
 pub const SMALL_N_GEMM_ROUTER_512_MAX_N: usize = 512;
 pub const SMALL_N_GEMM_DECODE_MAX_N: usize = 2048;
 pub const SMALL_N_GEMM_DECODE_MAX_DIM: usize = 9216;
@@ -198,7 +199,7 @@ impl LinearProj {
             } => lora.is_currently_noop() && inner.can_fork_on_aux_stream(),
             Self::DenseF16 { size_n, size_k, .. } => {
                 size_n <= SMALL_N_GEMM_ALWAYS_MAX_N
-                    && size_k <= SMALL_N_GEMM_WIDE_N_MIN_K
+                    && size_k <= SMALL_N_GEMM_ALWAYS_MAX_K
                     && size_k.is_multiple_of(SMALL_N_GEMM_K_ALIGN)
             }
             Self::MarlinW2A16 { .. }
@@ -604,10 +605,11 @@ impl LinearProj {
                 size_k,
             } => {
                 // Small-N projections:
-                // - `size_n <= 256 && size_k <= 2048` (GDN `in_proj_ba`, 256-expert `router_gate`)
-                //   uses the batch-size-invariant warp-reduction kernel across all `m` for 0-ULP
-                //   prefill/decode parity and aux-stream safety (`can_fork_on_aux_stream`).
-                // - `size_n <= 256 && size_k > 2048` (e.g. Qwen4 `hc_down_proj`, `N=256, K=8192`)
+                // - `size_n <= 256 && size_k <= 5120` (GDN `in_proj_ba` across 4B/9B/27B/35B,
+                //   256-expert `router_gate`) uses the batch-size-invariant warp-reduction kernel
+                //   across all `m` for 0-ULP prefill/decode parity and aux-stream safety
+                //   (`can_fork_on_aux_stream`).
+                // - `size_n <= 256 && size_k > 5120` (e.g. Qwen4 `hc_down_proj`, `N=256, K=8192`)
                 //   uses the warp-reduction kernel for decode/verify (`m <= 16`, preserving 0-ULP
                 //   decode-vs-verify parity) and routes `m > 16` chunked prefill to cuBLAS Tensor
                 //   Cores (avoiding scalar GEMV weight re-reads on 4 MiB HC matrices).
@@ -616,7 +618,7 @@ impl LinearProj {
                 //   warp-reduction kernel for decode and speculative verify (`m <= 16`) while keeping
                 //   `m > 16` chunked prefill on cuBLAS Tensor Cores.
                 if ((size_n <= SMALL_N_GEMM_ALWAYS_MAX_N
-                    && (size_k <= SMALL_N_GEMM_WIDE_N_MIN_K || m <= SMALL_N_GEMM_DECODE_MAX_M))
+                    && (size_k <= SMALL_N_GEMM_ALWAYS_MAX_K || m <= SMALL_N_GEMM_DECODE_MAX_M))
                     || (size_k <= SMALL_N_GEMM_DECODE_MAX_DIM
                         && (size_n <= SMALL_N_GEMM_DECODE_MAX_N
                             || (size_n <= SMALL_N_GEMM_PLE_MAX_N
