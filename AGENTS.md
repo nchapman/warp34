@@ -19,8 +19,8 @@ Prefix GPU commands with `export PATH="/opt/cuda/bin:$PATH"` and select free car
 ```sh
 nvidia-smi --query-compute-apps=pid,used_memory --format=csv              # check GPU squatters first
 mise run smoke                                                            # Tier 1 (~1–2m, 1 GPU): fast inner-loop lint, static audits, harness/doc tests, GPU unit tests
-mise run gate                                                             # Tier 2 (~10–15m, 2 GPUs): pre-merge suite (all checks + full tests + multi-GPU sanitizer + 4B bench-gate + oracle-greedy)
-mise run qualify                                                          # Tier 3 (~35–50m, 2 GPUs): pre-release suite (deduped gate + full-fleet bench + oracle-dump + 262K needles + soak + SWE-bench slice)
+mise run gate                                                             # Tier 2 (~45–60m, 2 GPUs; cuda-sanitize is ~40m): pre-merge suite (all checks + full tests + multi-GPU sanitizer + 4B bench-gate + oracle-greedy)
+mise run qualify                                                          # Tier 3 (~60–90m, 2 GPUs): pre-release suite (deduped gate + full-fleet bench + oracle-dump + 262K needles + soak + SWE-bench slice)
 mise run soak                                                             # standalone managed live-server soak (27B DFlash2 SWE, 4B DP=2, Qwen-Image-2.1, Bonsai 5-Trit)
 mise run test-prep                                                        # verify/download pinned 4B test checkpoints (use test-prep-all for 2B–Flash-Next + Qwen-Image)
 mise run build                                                            # dashboard build + cargo build --release --features cuda
@@ -29,7 +29,7 @@ mise run test-quick                                                       # fast
 mise run test-cpu                                                         # CPU-only unit & integration tests: cargo test --lib --tests
 mise run check                                                            # full release gate: check-quick + dashboard-check + oracle-check + perf-check + test + cuda-sanitize
 mise run cuda-bin-check                                                   # static cuobjdump STACK/LOCAL/SHARED/REG gate across sm_86/sm_89 (<0.4s)
-mise run cuda-sanitize                                                    # compute-sanitizer memcheck+racecheck+synccheck across all 6 CUDA subsystems + TP=2
+mise run cuda-sanitize                                                    # compute-sanitizer memcheck+racecheck+synccheck across all 6 CUDA subsystems + TP=2 (~40m)
 mise run bench-gate                                                       # ~13s 4B throughput & parity regression gate (Plain vs MTP-3/DFlash2, synth vs realistic)
 mise run bench-gate-full                                                  # full throughput & parity regression gate across 4B, 9B+LoRA, 27B, 35B-A3B, & Flash-Next
 mise run oracle-check                                                     # host unit tests for oracle, CUDA gates, and benchmark regression harnesses
