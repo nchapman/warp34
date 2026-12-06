@@ -537,4 +537,242 @@ __global__ void moe_sparse_mma_kernel(
     }
 }
 
+// Unpack 4 unsigned 4-bit nibbles (u4b8: signed value = nibble - 8 in [-8, +7])
+// from bits [15:0] of `lo16` into 4 packed signed int8 bytes in a uint32_t.
+static __device__ __forceinline__ uint32_t unpack_u4b8_4xs8(uint32_t lo16) {
+    const uint32_t t = (lo16 & 0x00FFu) | ((lo16 & 0xFF00u) << 8);
+    const uint32_t u = (t & 0x000F000Fu) | ((t & 0x00F000F0u) << 4);
+    // Bit 3 == 0 (nibble in [0..7]) -> sign-extend upper 5 bits to 0xF8 via *0x1Fu (no cross-byte carry).
+    return (u & 0x07070707u) | ((~u & 0x08080808u) * 0x1Fu);
+}
+
+// W4A8 INT8 IMMA (mma.sync.m16n8k32.row.col.s32.s8.s8.s32.satfinite) expert-grouped
+// prefill MoE kernel with BLOCK_M = 16 tokens per tile (2x weight reuse vs BLOCK_M = 8,
+// 4x higher Tensor Core throughput on sm_86/sm_89, and per-group float scale accumulation).
+// `x_q8` is per-token symmetrically quantized INT8 with per-row `x_scales` (applied once
+// in the epilogue since x_scale is constant across K).
+// N is a multiple of 64 and K is a multiple of 128 at dispatch.
+template <bool GATE, int GROUP_SIZE = 64>
+__global__ void moe_sparse_imma_kernel(
+    const int8_t * __restrict__ x_q8,
+    const float * __restrict__ x_scales,
+    const uint32_t * __restrict__ w,
+    const __half * __restrict__ scales,
+    const int32_t * __restrict__ pairs,
+    const int32_t * __restrict__ experts,
+    const float * __restrict__ tw,
+    __half * __restrict__ intermediate,
+    __half * __restrict__ down,
+    int top_k, int N, int K) {
+    static_assert(GROUP_SIZE == 64 || GROUP_SIZE == 128, "GROUP_SIZE must be 64 or 128");
+    constexpr int TILE_K = 128;
+    constexpr int SCALES_PER_TILE = TILE_K / GROUP_SIZE;
+    constexpr int STEPS_PER_GROUP = GROUP_SIZE / 32;
+    const int e = __ldg(&experts[blockIdx.y]);
+    if (e < 0)
+        return;
+
+    constexpr int K_WARPS = GATE ? 4 : 2;
+    constexpr int ROW_TILES = 4 / K_WARPS;
+    const int wid = threadIdx.x >> 5;
+    const int tile_m = GATE ? 0 : (wid >> 1);
+    const int warp_k = GATE ? wid : (wid & 1);
+    const int lane = threadIdx.x & 31;
+    const int r = lane >> 2, c = lane & 3;
+
+    const int pair0 = __ldg(&pairs[blockIdx.y * 16 + r]);
+    const int pair1 = __ldg(&pairs[blockIdx.y * 16 + 8 + r]);
+    const int xr0 = GATE ? (pair0 >= 0 ? pair0 / top_k : -1) : pair0;
+    const int xr1 = GATE ? (pair1 >= 0 ? pair1 / top_k : -1) : pair1;
+    const bool has_t1 = __any_sync(0xffffffffu, xr1 >= 0);
+
+    const int rows = GATE ? N * 2 : N;
+    const int base = ((int)blockIdx.x * ROW_TILES + tile_m) * 16;
+    const int nr = base + r;
+
+    float acc0[4] = {}, acc1[4] = {};
+    float up0[4] = {}, up1[4] = {};
+
+    for (int kg = warp_k * TILE_K; kg < K; kg += K_WARPS * TILE_K) {
+        uint4 gw[2], uw[2];
+        float gs[2][SCALES_PER_TILE], us[2][SCALES_PER_TILE];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int row = nr + j * 8;
+            gw[j] = __ldg(reinterpret_cast<const uint4 *>(
+                w + ((size_t)e * rows + row) * (K / 8) + kg / 8 + c * 4));
+#pragma unroll
+            for (int sg = 0; sg < SCALES_PER_TILE; ++sg) {
+                gs[j][sg] = __half2float(__ldg(
+                    &scales[((size_t)e * rows + row) * (K / GROUP_SIZE) + kg / GROUP_SIZE + sg]));
+            }
+            if constexpr (GATE) {
+                uw[j] = __ldg(reinterpret_cast<const uint4 *>(
+                    w + ((size_t)e * rows + N + row) * (K / 8) + kg / 8 + c * 4));
+#pragma unroll
+                for (int sg = 0; sg < SCALES_PER_TILE; ++sg) {
+                    us[j][sg] = __half2float(__ldg(
+                        &scales[((size_t)e * rows + N + row) * (K / GROUP_SIZE) + kg / GROUP_SIZE + sg]));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int sg = 0; sg < SCALES_PER_TILE; ++sg) {
+            int32_t ga0[4] = {}, ga1[4] = {};
+            int32_t gu0[4] = {}, gu1[4] = {};
+#pragma unroll
+            for (int st = 0; st < STEPS_PER_GROUP; ++st) {
+                const int step = sg * STEPS_PER_GROUP + st;
+                const int k = kg + step * 32;
+                const int src = (lane & ~3) + step;
+
+                uint32_t av[4], uv[4];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t v0 = __shfl_sync(0xffffffffu, gw[j].x, src);
+                    const uint32_t v1 = __shfl_sync(0xffffffffu, gw[j].y, src);
+                    const uint32_t v2 = __shfl_sync(0xffffffffu, gw[j].z, src);
+                    const uint32_t v3 = __shfl_sync(0xffffffffu, gw[j].w, src);
+                    const uint32_t lo16 = ((c < 2) ? v0 : v1) >> ((c & 1) * 16);
+                    const uint32_t hi16 = ((c < 2) ? v2 : v3) >> ((c & 1) * 16);
+                    av[j] = unpack_u4b8_4xs8(lo16);
+                    av[j + 2] = unpack_u4b8_4xs8(hi16);
+                    if constexpr (GATE) {
+                        const uint32_t u0 = __shfl_sync(0xffffffffu, uw[j].x, src);
+                        const uint32_t u1 = __shfl_sync(0xffffffffu, uw[j].y, src);
+                        const uint32_t u2 = __shfl_sync(0xffffffffu, uw[j].z, src);
+                        const uint32_t u3 = __shfl_sync(0xffffffffu, uw[j].w, src);
+                        const uint32_t ulo16 = ((c < 2) ? u0 : u1) >> ((c & 1) * 16);
+                        const uint32_t uhi16 = ((c < 2) ? u2 : u3) >> ((c & 1) * 16);
+                        uv[j] = unpack_u4b8_4xs8(ulo16);
+                        uv[j + 2] = unpack_u4b8_4xs8(uhi16);
+                    }
+                }
+
+                const uint32_t b0_0 =
+                    xr0 >= 0 ? __ldg(reinterpret_cast<const uint32_t *>(x_q8 + (size_t)xr0 * K + k + 4 * c)) : 0u;
+                const uint32_t b1_0 =
+                    xr0 >= 0 ? __ldg(reinterpret_cast<const uint32_t *>(x_q8 + (size_t)xr0 * K + k + 16 + 4 * c)) : 0u;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+r"(ga0[0]), "+r"(ga0[1]), "+r"(ga0[2]), "+r"(ga0[3])
+                    : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(b0_0), "r"(b1_0));
+                if constexpr (GATE) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(gu0[0]), "+r"(gu0[1]), "+r"(gu0[2]), "+r"(gu0[3])
+                        : "r"(uv[0]), "r"(uv[1]), "r"(uv[2]), "r"(uv[3]), "r"(b0_0), "r"(b1_0));
+                }
+                if (has_t1) {
+                    const uint32_t b0_1 =
+                        xr1 >= 0 ? __ldg(reinterpret_cast<const uint32_t *>(x_q8 + (size_t)xr1 * K + k + 4 * c)) : 0u;
+                    const uint32_t b1_1 =
+                        xr1 >= 0 ? __ldg(reinterpret_cast<const uint32_t *>(x_q8 + (size_t)xr1 * K + k + 16 + 4 * c)) : 0u;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(ga1[0]), "+r"(ga1[1]), "+r"(ga1[2]), "+r"(ga1[3])
+                        : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(b0_1), "r"(b1_1));
+                    if constexpr (GATE) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+r"(gu1[0]), "+r"(gu1[1]), "+r"(gu1[2]), "+r"(gu1[3])
+                            : "r"(uv[0]), "r"(uv[1]), "r"(uv[2]), "r"(uv[3]), "r"(b0_1), "r"(b1_1));
+                    }
+                }
+            }
+            const float gs0 = gs[0][sg], gs1 = gs[1][sg];
+            acc0[0] += (float)ga0[0] * gs0;
+            acc0[1] += (float)ga0[1] * gs0;
+            acc0[2] += (float)ga0[2] * gs1;
+            acc0[3] += (float)ga0[3] * gs1;
+            if (has_t1) {
+                acc1[0] += (float)ga1[0] * gs0;
+                acc1[1] += (float)ga1[1] * gs0;
+                acc1[2] += (float)ga1[2] * gs1;
+                acc1[3] += (float)ga1[3] * gs1;
+            }
+            if constexpr (GATE) {
+                const float us0 = us[0][sg], us1 = us[1][sg];
+                up0[0] += (float)gu0[0] * us0;
+                up0[1] += (float)gu0[1] * us0;
+                up0[2] += (float)gu0[2] * us1;
+                up0[3] += (float)gu0[3] * us1;
+                if (has_t1) {
+                    up1[0] += (float)gu1[0] * us0;
+                    up1[1] += (float)gu1[1] * us0;
+                    up1[2] += (float)gu1[2] * us1;
+                    up1[3] += (float)gu1[3] * us1;
+                }
+            }
+        }
+    }
+
+    __shared__ float partial[4][GATE ? 16 : 8][32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        partial[wid][j][lane] = acc0[j];
+        partial[wid][j + 4][lane] = acc1[j];
+        if constexpr (GATE) {
+            partial[wid][j + 8][lane] = up0[j];
+            partial[wid][j + 12][lane] = up1[j];
+        }
+    }
+    __syncthreads();
+
+    if constexpr (GATE) {
+        const int j = wid;
+        const int row = nr + (j / 2) * 8;
+        const int p0 = __ldg(&pairs[blockIdx.y * 16 + c * 2 + (j & 1)]);
+        if (p0 >= 0) {
+            const float xs0 = __ldg(&x_scales[p0 / top_k]);
+            const float a0 = ((partial[0][j][lane] + partial[1][j][lane]) +
+                              (partial[2][j][lane] + partial[3][j][lane])) * xs0;
+            const float u0 = ((partial[0][j + 8][lane] + partial[1][j + 8][lane]) +
+                              (partial[2][j + 8][lane] + partial[3][j + 8][lane])) * xs0;
+            intermediate[(size_t)p0 * N + row] =
+                marlin_silu_and_mul_f16(__float2half_rn(a0), __float2half_rn(u0));
+        }
+        if (has_t1) {
+            const int p1 = __ldg(&pairs[blockIdx.y * 16 + 8 + c * 2 + (j & 1)]);
+            if (p1 >= 0) {
+                const float xs1 = __ldg(&x_scales[p1 / top_k]);
+                const float a1 = ((partial[0][j + 4][lane] + partial[1][j + 4][lane]) +
+                                  (partial[2][j + 4][lane] + partial[3][j + 4][lane])) * xs1;
+                const float u1 = ((partial[0][j + 12][lane] + partial[1][j + 12][lane]) +
+                                  (partial[2][j + 12][lane] + partial[3][j + 12][lane])) * xs1;
+                intermediate[(size_t)p1 * N + row] =
+                    marlin_silu_and_mul_f16(__float2half_rn(a1), __float2half_rn(u1));
+            }
+        }
+    } else {
+        const int w0 = tile_m * 2;
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const int j = warp_k * 2 + jj;
+            const int row = nr + (j / 2) * 8;
+            const int p0 = __ldg(&pairs[blockIdx.y * 16 + c * 2 + (j & 1)]);
+            if (p0 >= 0) {
+                const float xs0 = __ldg(&x_scales[p0]);
+                const float a0 = (partial[w0][j][lane] + partial[w0 + 1][j][lane]) * xs0;
+                const __half tw0 = __float2half_rn(__ldg(&tw[p0]));
+                down[(size_t)p0 * N + row] = __hmul(__float2half_rn(a0), tw0);
+            }
+            if (has_t1) {
+                const int p1 = __ldg(&pairs[blockIdx.y * 16 + 8 + c * 2 + (j & 1)]);
+                if (p1 >= 0) {
+                    const float xs1 = __ldg(&x_scales[p1]);
+                    const float a1 = (partial[w0][j + 4][lane] + partial[w0 + 1][j + 4][lane]) * xs1;
+                    const __half tw1 = __float2half_rn(__ldg(&tw[p1]));
+                    down[(size_t)p1 * N + row] = __hmul(__float2half_rn(a1), tw1);
+                }
+            }
+        }
+    }
+}
+
 } // namespace warp34_moe

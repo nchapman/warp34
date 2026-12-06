@@ -1653,14 +1653,30 @@ static int moe_wna16_mlp_ex_f16_impl(
             (n_interm % group_size) == 0 && (k_hidden % group_size) == 0 &&
             (group_size == 128 || group_size == 64) &&
             ex->scratch_ptr && !(ex->scratch_ptr & 15u)) {
+            warp34_device_props dev_props{};
+            const bool arch_wants_s8_prefill =
+                (warp34_get_current_device_props(&dev_props) == 0) &&
+                (dev_props.compute_major == 8 && dev_props.compute_minor >= 6);
+            const bool use_w4a8_imma = (BITS == 4) && arch_wants_s8_prefill &&
+                ((ex->flags & WARP34_EXEC_FLAG_ALLOW_W4A8_PREFILL) != 0u) &&
+                (num_tokens >= 128);
             int sparse_chunks = 0;
             for (int cand = 1; cand <= num_tokens; ++cand) {
                 const int cm = (num_tokens + cand - 1) / cand;
                 const int np = cm * top_k;
-                const int nt = compute_moe_max_tiles<8>(np, num_experts);
-                const size_t pb = (size_t)nt * 8 * sizeof(int32_t);
+                const int nt = use_w4a8_imma ? compute_moe_max_tiles<16>(np, num_experts)
+                                             : compute_moe_max_tiles<8>(np, num_experts);
+                const size_t pb = (size_t)nt * (use_w4a8_imma ? 16 : 8) * sizeof(int32_t);
                 const size_t eb = ((size_t)nt * sizeof(int32_t) + 15) & ~size_t(15);
-                const size_t need = pb + eb + (size_t)np * k_hidden * sizeof(__half);
+                const size_t down_b = (((size_t)np * k_hidden * sizeof(__half)) + 15) & ~size_t(15);
+                const size_t q8_elems = ((size_t)cm * k_hidden > (size_t)np * n_interm)
+                                            ? ((size_t)cm * k_hidden)
+                                            : ((size_t)np * n_interm);
+                const size_t q8_b = use_w4a8_imma ? ((q8_elems + 15) & ~size_t(15)) : 0;
+                const size_t sc_b = use_w4a8_imma
+                                        ? (((size_t)np * sizeof(float) + 15) & ~size_t(15))
+                                        : 0;
+                const size_t need = pb + eb + down_b + q8_b + sc_b;
                 if (need <= ex->scratch_size) {
                     sparse_chunks = cand;
                     break;
@@ -1674,9 +1690,15 @@ static int moe_wna16_mlp_ex_f16_impl(
                 for (int c = 0; c < sparse_chunks; ++c) {
                     const int cm = base_m + ((c < rem_m) ? 1 : 0);
                     const int np = cm * top_k;
-                    const int nt = compute_moe_max_tiles<8>(np, num_experts);
-                    const size_t pb = (size_t)nt * 8 * sizeof(int32_t);
+                    const int nt = use_w4a8_imma ? compute_moe_max_tiles<16>(np, num_experts)
+                                                 : compute_moe_max_tiles<8>(np, num_experts);
+                    const size_t pb = (size_t)nt * (use_w4a8_imma ? 16 : 8) * sizeof(int32_t);
                     const size_t eb = ((size_t)nt * sizeof(int32_t) + 15) & ~size_t(15);
+                    const size_t down_b = (((size_t)np * k_hidden * sizeof(__half)) + 15) & ~size_t(15);
+                    const size_t q8_elems = ((size_t)cm * k_hidden > (size_t)np * n_interm)
+                                                ? ((size_t)cm * k_hidden)
+                                                : ((size_t)np * n_interm);
+                    const size_t q8_b = (q8_elems + 15) & ~size_t(15);
                     auto pairs = reinterpret_cast<int32_t *>((uintptr_t)ex->scratch_ptr);
                     auto experts = reinterpret_cast<int32_t *>((char *)pairs + pb);
                     auto down = reinterpret_cast<__half *>((char *)experts + eb);
@@ -1692,42 +1714,76 @@ static int moe_wna16_mlp_ex_f16_impl(
                         : nullptr;
                     __half *out_c = (__half *)out + (size_t)tok_off * k_hidden;
 
-                    moe_align_block_size_kernel<8>
-                        <<<1, 256, 0, st>>>(ids_c, pairs, experts, np, num_experts, nt);
-                    if (fuse_down_h64) {
+                    if (use_w4a8_imma) {
+                        auto q8_buf = reinterpret_cast<int8_t *>((char *)down + down_b);
+                        auto sc_buf = reinterpret_cast<float *>((char *)q8_buf + q8_b);
+                        moe_align_block_size_kernel<16>
+                            <<<1, 256, 0, st>>>(ids_c, pairs, experts, np, num_experts, nt);
+                        int qrc = warp34_per_token_quant_i8(ex, x_c, q8_buf, sc_buf, cm, k_hidden);
+                        if (qrc != 0) return qrc;
                         if (group_size == 64) {
-                            moe_sparse_mma_kernel<true, 64, true, BITS><<<dim3(n_interm / 64, nt), 128, 0, st>>>(
-                                x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
-                                tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            moe_sparse_imma_kernel<true, 64><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
+                                q8_buf, sc_buf, gate_up_packed, (const __half *)gate_up_scales,
+                                pairs, experts, tw_c, interm_c, down, top_k, n_interm, k_hidden);
                         } else {
-                            moe_sparse_mma_kernel<true, 128, true, BITS><<<dim3(n_interm / 64, nt), 128, 0, st>>>(
-                                x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
-                                tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
-                        }
-                    } else {
-                        if (group_size == 64) {
-                            moe_sparse_mma_kernel<true, 64, false, BITS><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
-                                x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
-                                tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
-                        } else {
-                            moe_sparse_mma_kernel<true, 128, false, BITS><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
-                                x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
-                                tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            moe_sparse_imma_kernel<true, 128><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
+                                q8_buf, sc_buf, gate_up_packed, (const __half *)gate_up_scales,
+                                pairs, experts, tw_c, interm_c, down, top_k, n_interm, k_hidden);
                         }
                         if (down_hadamard_block_size > 0) {
                             const int rc = warp34_block_hadamard_inplace_f16(
                                 ex, interm_c, np, n_interm, down_hadamard_block_size);
                             if (rc != 0) return rc;
                         }
-                    }
-                    if (group_size == 64) {
-                        moe_sparse_mma_kernel<false, 64, false, BITS><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
-                            interm_c, down_packed, (const __half *)down_scales, pairs, experts,
-                            tw_c, interm_c, down, top_k, k_hidden, n_interm, u2_add_bits);
+                        qrc = warp34_per_token_quant_i8(ex, interm_c, q8_buf, sc_buf, np, n_interm);
+                        if (qrc != 0) return qrc;
+                        if (group_size == 64) {
+                            moe_sparse_imma_kernel<false, 64><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
+                                q8_buf, sc_buf, down_packed, (const __half *)down_scales,
+                                pairs, experts, tw_c, interm_c, down, top_k, k_hidden, n_interm);
+                        } else {
+                            moe_sparse_imma_kernel<false, 128><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
+                                q8_buf, sc_buf, down_packed, (const __half *)down_scales,
+                                pairs, experts, tw_c, interm_c, down, top_k, k_hidden, n_interm);
+                        }
                     } else {
-                        moe_sparse_mma_kernel<false, 128, false, BITS><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
-                            interm_c, down_packed, (const __half *)down_scales, pairs, experts,
-                            tw_c, interm_c, down, top_k, k_hidden, n_interm, u2_add_bits);
+                        moe_align_block_size_kernel<8>
+                            <<<1, 256, 0, st>>>(ids_c, pairs, experts, np, num_experts, nt);
+                        if (fuse_down_h64) {
+                            if (group_size == 64) {
+                                moe_sparse_mma_kernel<true, 64, true, BITS><<<dim3(n_interm / 64, nt), 128, 0, st>>>(
+                                    x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
+                                    tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            } else {
+                                moe_sparse_mma_kernel<true, 128, true, BITS><<<dim3(n_interm / 64, nt), 128, 0, st>>>(
+                                    x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
+                                    tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            }
+                        } else {
+                            if (group_size == 64) {
+                                moe_sparse_mma_kernel<true, 64, false, BITS><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
+                                    x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
+                                    tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            } else {
+                                moe_sparse_mma_kernel<true, 128, false, BITS><<<dim3(n_interm / 16, nt), 128, 0, st>>>(
+                                    x_c, gate_up_packed, (const __half *)gate_up_scales, pairs, experts,
+                                    tw_c, interm_c, down, top_k, n_interm, k_hidden, u2_add_bits);
+                            }
+                            if (down_hadamard_block_size > 0) {
+                                const int rc = warp34_block_hadamard_inplace_f16(
+                                    ex, interm_c, np, n_interm, down_hadamard_block_size);
+                                if (rc != 0) return rc;
+                            }
+                        }
+                        if (group_size == 64) {
+                            moe_sparse_mma_kernel<false, 64, false, BITS><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
+                                interm_c, down_packed, (const __half *)down_scales, pairs, experts,
+                                tw_c, interm_c, down, top_k, k_hidden, n_interm, u2_add_bits);
+                        } else {
+                            moe_sparse_mma_kernel<false, 128, false, BITS><<<dim3(k_hidden / 32, nt), 128, 0, st>>>(
+                                interm_c, down_packed, (const __half *)down_scales, pairs, experts,
+                                tw_c, interm_c, down, top_k, k_hidden, n_interm, u2_add_bits);
+                        }
                     }
                     moe_down_topk_reduce_f16_kernel
                         <<<dim3((k_hidden + 511) / 512, cm), 128, 0, st>>>(

@@ -447,6 +447,40 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             }
         }
     }
+    // Warm W4A8 INT8 IMMA sparse prefill MoE (M >= 128, BLOCK_M = 16, g64/g128).
+    let moe_ids_m128 = arena.upload_slice(&[0i32; 128], stream)?;
+    let moe_w_m128 = arena.upload_slice(&[1.0f32; 128], stream)?;
+    let moe_x_m128 = arena.alloc_aligned(128 * 128 * 2)?;
+    let moe_interm_m128 = arena.alloc_aligned(128 * 128 * 2)?;
+    let moe_out_m128 = arena.alloc_aligned(128 * 128 * 2)?;
+    let mut ex_moe_w4a8 = ex_moe;
+    ex_moe_w4a8.flags |= ffi::WARP34_EXEC_FLAG_ALLOW_W4A8_PREFILL;
+    for group_size in [64i32, 128] {
+        warmup_ffi!(
+            ffi::warp34_moe_w4a16_mlp_ex_f16(
+                &ex_moe_w4a8,
+                moe_x_m128 as *const c_void,
+                moe_sparse_weights as *const u32,
+                buf_a as *const c_void,
+                moe_sparse_weights as *const u32,
+                buf_a as *const c_void,
+                moe_ids_m128 as *const i32,
+                moe_w_m128 as *const f32,
+                core::ptr::null(),
+                core::ptr::null(),
+                moe_interm_m128 as *mut c_void,
+                moe_out_m128 as *mut c_void,
+                128,
+                1,
+                16,
+                128,
+                128,
+                group_size,
+                0,
+            ),
+            "warmup sparse w4a8 imma warp34_moe_w4a16_mlp_ex_f16"
+        )?;
+    }
     warmup_ffi!(
         ffi::warp34_moe_f16_gate_up_silu(
             ex,

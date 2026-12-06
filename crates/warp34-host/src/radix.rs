@@ -597,6 +597,53 @@ impl MambaRadixCache {
         best
     }
 
+    /// Read-only prefix lookup returning `(matched_tokens, locked_pages)` for the longest
+    /// restorable checkpoint match whose checkpoint is already locked (`mamba_lock_ref > 0`)
+    /// by an active sequence. Because `mamba_lock_ref > 0` guarantees every ancestor along
+    /// `[node..root)` has `full_lock_ref > 0` (already counted in [`Self::full_protected_pages`])
+    /// and cannot be evicted under state-slot pressure, admission is guaranteed not to lose
+    /// these shared pages to cold fallback.
+    pub fn peek_locked_matched_pages(&self, token_ids: &[i32]) -> (usize, usize) {
+        if self.disable || token_ids.len() < self.page_size {
+            return (0, 0);
+        }
+        let aligned_len = (token_ids.len() / self.page_size) * self.page_size;
+        let salted_buf;
+        let key = if self.active_lora_id >= 0 {
+            salted_buf = crate::lora::salt_radix_key_for_lora(
+                &token_ids[..aligned_len],
+                self.active_lora_id,
+            );
+            salted_buf.as_slice()
+        } else {
+            &token_ids[..aligned_len]
+        };
+        let mut cur = RadixNodeId::ROOT;
+        let mut offset = 0usize;
+        let mut locked_pages = 0usize;
+        let mut best = (0usize, 0usize);
+        while offset < key.len() {
+            let first_page = &key[offset..offset + self.page_size];
+            let Some(&child_id) = self.nodes[cur.0].children.get(first_page) else {
+                break;
+            };
+            let child = &self.nodes[child_id.0];
+            let prefix_len = self.page_aligned_common_prefix_len(&child.key, &key[offset..]);
+            if prefix_len == 0 || prefix_len < child.key.len() {
+                break;
+            }
+            offset += child.key.len();
+            if child.full_lock_ref > 0 {
+                locked_pages += child.value.len();
+            }
+            if child.mamba_value.is_some() && child.mamba_lock_ref > 0 {
+                best = (offset, locked_pages);
+            }
+            cur = child_id;
+        }
+        best
+    }
+
     /// Increments `mamba_lock_ref` on `node_id` (if `mamba_value.is_some()`) and `full_lock_ref`
     /// on `[node_id .. root)` (`mamba_radix_cache.py:922-948`).
     pub fn inc_lock_ref(&mut self, node_id: RadixNodeId) {
@@ -2458,5 +2505,28 @@ mod tests {
             "expected >= 2 VRAM pages reclaimed behind host-only leaf, got {freed_vram}"
         );
         assert!(radix.sanity_check().is_ok());
+    }
+
+    #[test]
+    fn test_peek_locked_matched_pages_counts_only_locked_checkpoint_prefix() {
+        let mut radix = MambaRadixCache::new(16, 64);
+        let p0: Vec<i32> = (1..=64).collect();
+        let ins0 = radix.insert(&p0, &[0, 1, 2, 3], &[], 1, 1);
+        let mut p1 = p0.clone();
+        p1.extend(65..=128);
+        radix.insert(&p1, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 2, 2);
+
+        // Unlocked prefix must report (0, 0) even though 8 pages match.
+        assert_eq!(radix.peek_matched_tokens(&p1), 128);
+        assert_eq!(radix.peek_locked_matched_pages(&p1), (0, 0));
+
+        // Locking parent node (64 tokens, 4 pages) reports (64, 4) for child lookup.
+        radix.inc_lock_ref(ins0.terminal_node);
+        assert_eq!(radix.full_protected_pages(), 4);
+        assert_eq!(radix.peek_locked_matched_pages(&p1), (64, 4));
+
+        // Unlocking returns to (0, 0).
+        radix.dec_lock_ref(ins0.terminal_node);
+        assert_eq!(radix.peek_locked_matched_pages(&p1), (0, 0));
     }
 }

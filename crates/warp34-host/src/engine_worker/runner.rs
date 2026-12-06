@@ -435,6 +435,49 @@ fn max_spec_batch_limit(max_num_seqs: usize, proposer: &crate::proposer::NativeP
         .min(kind_cap)
 }
 
+/// Total unique KV pages committed by active sequences, counting shared locked radix prefix
+/// pages once via `radix.full_protected_pages()` plus each sequence's unshared private +
+/// future-growth budget.
+fn committed_active_kv_pages(sched: &SchedulerV1, requests: &HashMap<u64, Request>) -> usize {
+    let private_and_future: usize = sched
+        .active
+        .iter()
+        .map(|seq| {
+            requests[&seq.req_id]
+                .reserved_pages
+                .saturating_sub(seq.radix_state.protected_pages)
+        })
+        .sum();
+    sched.radix.full_protected_pages() + private_and_future
+}
+
+/// Additional unique KV pages required to admit a waiting request whose matched prefix may
+/// already be locked in `sched.radix` by active sequences (zero-copy CoW shared pages).
+/// Only credits pages when `allow_credit(matched_tokens)` confirms admission will not shorten
+/// the restored prefix below `matched_tokens`.
+fn incremental_waiting_kv_pages(
+    radix: &mut crate::radix::MambaRadixCache,
+    radix_key_tokens: &[i32],
+    lora_id: i32,
+    unshareable: bool,
+    need_pages: usize,
+    allow_credit: impl FnOnce(usize) -> bool,
+) -> usize {
+    if unshareable || radix_key_tokens.len() <= 1 {
+        return need_pages;
+    }
+    let prev_lora = radix.active_lora_id;
+    radix.active_lora_id = lora_id;
+    let (matched_tokens, locked_shared) =
+        radix.peek_locked_matched_pages(&radix_key_tokens[..radix_key_tokens.len() - 1]);
+    radix.active_lora_id = prev_lora;
+    if matched_tokens > 0 && allow_credit(matched_tokens) {
+        need_pages.saturating_sub(locked_shared)
+    } else {
+        need_pages
+    }
+}
+
 fn admit_into_mtp_batch_slots(
     engine: &mut Qwen3_5Engine,
     proposer: &mut crate::proposer::NativeProposer,
@@ -448,11 +491,6 @@ fn admit_into_mtp_batch_slots(
     } else {
         effective_spec_batch_limit(saved_max, proposer)
     };
-    let mut active_reserved: usize = sched
-        .active
-        .iter()
-        .map(|seq| requests[&seq.req_id].reserved_pages)
-        .sum();
     while sched.active.len() < slot_limit && sched.active.iter().all(|s| s.is_prefill_complete()) {
         let Some(w) = sched.waiting.front() else {
             break;
@@ -476,14 +514,29 @@ fn admit_into_mtp_batch_slots(
             requests[&id].reserved_pages,
             proposer.k,
         );
-        if active_reserved + need_pages > engine.ranks[0].kv_pool.num_pages {
-            break;
-        }
         let Some(slot_idx) =
             proposer.pick_free_mtp_batch_slot(mtp_batch_slots, &w.radix_key_tokens)
         else {
             break;
         };
+        let active_committed = committed_active_kv_pages(sched, requests);
+        let incremental_pages = incremental_waiting_kv_pages(
+            &mut sched.radix,
+            &w.radix_key_tokens,
+            w.lora_id,
+            w.prefix_bidir_len.is_some(),
+            need_pages,
+            |matched| {
+                proposer.can_restore_batch_slot(
+                    slot_idx,
+                    &w.radix_key_tokens[..matched],
+                    w.prompt_tokens.len(),
+                )
+            },
+        );
+        if active_committed + incremental_pages > engine.ranks[0].kv_pool.num_pages {
+            break;
+        }
         let prev_reserved = requests[&id].reserved_pages;
         requests.get_mut(&id).unwrap().reserved_pages = need_pages;
         if engine.dp_prefix_pool.is_some()
@@ -564,7 +617,6 @@ fn admit_into_mtp_batch_slots(
             Ok(()) => {
                 sched.active.last_mut().unwrap().custom_prefill = true;
                 mtp_batch_slots[slot_idx] = Some((id, Vec::new()));
-                active_reserved += need_pages;
             }
             Err(e) => {
                 let _ = proposer.reset_mtp_batch_slot(slot_idx);
@@ -1311,11 +1363,6 @@ fn admit_requests(
             engine.speculative = Some(proposer);
         }
         if speculative_id.is_none() && mtp_batch_slots.iter().all(|s| s.is_none()) {
-            let mut reserved: usize = sched
-                .active
-                .iter()
-                .map(|seq| requests[&seq.req_id].reserved_pages)
-                .sum();
             let limit = if engine.cfg.uses_tiered_moe() {
                 1
             } else {
@@ -1326,7 +1373,16 @@ fn admit_requests(
                     break;
                 };
                 let pages = requests[&waiting.req_id].reserved_pages;
-                if reserved + pages > engine.ranks[0].kv_pool.num_pages {
+                let active_committed = committed_active_kv_pages(sched, requests);
+                let incremental_pages = incremental_waiting_kv_pages(
+                    &mut sched.radix,
+                    &waiting.radix_key_tokens,
+                    waiting.lora_id,
+                    waiting.prefix_bidir_len.is_some(),
+                    pages,
+                    |_| true,
+                );
+                if active_committed + incremental_pages > engine.ranks[0].kv_pool.num_pages {
                     break;
                 }
                 if engine.dp_prefix_pool.is_some()
@@ -1362,7 +1418,6 @@ fn admit_requests(
                 if sched.active.len() == before {
                     break;
                 }
-                reserved += pages;
             }
         }
     }

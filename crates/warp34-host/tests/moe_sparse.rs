@@ -1964,3 +1964,167 @@ fn moe_pulled_add_hadamard64_skips_inactive_and_matches_reference() {
         );
     }
 }
+
+#[test]
+fn moe_sparse_w4a8_imma_prefill_matches_w4a16() {
+    let _guard = GPU_LOCK.lock().unwrap();
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let m = 144usize;
+    let top_k = 4usize;
+    let num_experts = 32usize;
+    let n_interm = 128usize;
+    let k_hidden = 256usize;
+    let pairs = m * top_k;
+
+    for &(group_size, down_had) in &[(64usize, 64i32), (128usize, 0i32)] {
+        let mut x = vec![0u16; m * k_hidden];
+        for (i, v) in x.iter_mut().enumerate() {
+            let s = ((i as f32 * 0.37).sin() * 0.6) + ((i as f32 * 0.13).cos() * 0.3);
+            *v = f32_to_f16(s);
+        }
+        let mut gup = vec![0u32; num_experts * 2 * n_interm * (k_hidden / 8)];
+        for (i, w) in gup.iter_mut().enumerate() {
+            let mut word = 0u32;
+            for nib in 0..8 {
+                let q = (((i * 13 + nib * 7) % 15) + 1) as u32; // [1..15] -> [-7..+7]
+                word |= q << (nib * 4);
+            }
+            *w = word;
+        }
+        let mut gus = vec![0u16; num_experts * 2 * n_interm * (k_hidden / group_size)];
+        for (i, s) in gus.iter_mut().enumerate() {
+            *s = f32_to_f16(0.015 + ((i % 7) as f32) * 0.003);
+        }
+        let mut dnp = vec![0u32; num_experts * k_hidden * (n_interm / 8)];
+        for (i, w) in dnp.iter_mut().enumerate() {
+            let mut word = 0u32;
+            for nib in 0..8 {
+                let q = (((i * 11 + nib * 5) % 15) + 1) as u32;
+                word |= q << (nib * 4);
+            }
+            *w = word;
+        }
+        let mut dns = vec![0u16; num_experts * k_hidden * (n_interm / group_size)];
+        for (i, s) in dns.iter_mut().enumerate() {
+            *s = f32_to_f16(0.018 + ((i % 5) as f32) * 0.004);
+        }
+        // Skew routing so experts 0..15 get >16 pairs (full 16-slot tiles + partial 2nd tile)
+        // and experts 16..31 get <=8 pairs (has_t1 == false).
+        let mut ids = vec![0i32; pairs];
+        let mut tw = vec![0.0f32; pairs];
+        for t in 0..m {
+            for k in 0..top_k {
+                let e = if t < 112 {
+                    ((t + k * 3) % 16) as i32
+                } else {
+                    (16 + ((t + k * 5) % 16)) as i32
+                };
+                ids[t * top_k + k] = e;
+                tw[t * top_k + k] = 0.25f32;
+            }
+        }
+
+        let d_x = DeviceBuffer::alloc(0, x.len() * 2).unwrap();
+        let d_gup = DeviceBuffer::alloc(0, gup.len() * 4).unwrap();
+        let d_gus = DeviceBuffer::alloc(0, gus.len() * 2).unwrap();
+        let d_dnp = DeviceBuffer::alloc(0, dnp.len() * 4).unwrap();
+        let d_dns = DeviceBuffer::alloc(0, dns.len() * 2).unwrap();
+        let d_ids = DeviceBuffer::alloc(0, ids.len() * 4).unwrap();
+        let d_tw = DeviceBuffer::alloc(0, tw.len() * 4).unwrap();
+        let d_interm_ref = DeviceBuffer::alloc(0, pairs * n_interm * 2).unwrap();
+        let d_interm_imma = DeviceBuffer::alloc(0, pairs * n_interm * 2).unwrap();
+        let d_out_ref = DeviceBuffer::alloc(0, m * k_hidden * 2).unwrap();
+        let d_out_imma = DeviceBuffer::alloc(0, m * k_hidden * 2).unwrap();
+        let d_scratch = DeviceBuffer::alloc(0, 8 * 1024 * 1024).unwrap();
+
+        d_x.copy_from_host(&x, &stream).unwrap();
+        d_gup.copy_from_host(&gup, &stream).unwrap();
+        d_gus.copy_from_host(&gus, &stream).unwrap();
+        d_dnp.copy_from_host(&dnp, &stream).unwrap();
+        d_dns.copy_from_host(&dns, &stream).unwrap();
+        d_ids.copy_from_host(&ids, &stream).unwrap();
+        d_tw.copy_from_host(&tw, &stream).unwrap();
+
+        let ex_ref = stream.exec(d_scratch.addr(), 8 * 1024 * 1024);
+        let mut ex_imma = ex_ref;
+        ex_imma.flags |= ffi::WARP34_EXEC_FLAG_ALLOW_W4A8_PREFILL;
+
+        // SAFETY: All device buffers are live on device 0 and sized for (m, top_k, num_experts, n_interm, k_hidden).
+        let rc_ref = unsafe {
+            ffi::warp34_moe_w4a16_mlp_ex_f16(
+                &ex_ref,
+                d_x.addr() as *const c_void,
+                d_gup.addr() as *const u32,
+                d_gus.addr() as *const c_void,
+                d_dnp.addr() as *const u32,
+                d_dns.addr() as *const c_void,
+                d_ids.addr() as *const i32,
+                d_tw.addr() as *const f32,
+                core::ptr::null(),
+                core::ptr::null(),
+                d_interm_ref.addr() as *mut c_void,
+                d_out_ref.addr() as *mut c_void,
+                m as i32,
+                top_k as i32,
+                num_experts as i32,
+                n_interm as i32,
+                k_hidden as i32,
+                group_size as i32,
+                down_had,
+            )
+        };
+        assert_eq!(rc_ref, 0);
+
+        // SAFETY: Same live device buffers, exercising W4A8 IMMA prefill path via ALLOW_W4A8_PREFILL.
+        let rc_imma = unsafe {
+            ffi::warp34_moe_w4a16_mlp_ex_f16(
+                &ex_imma,
+                d_x.addr() as *const c_void,
+                d_gup.addr() as *const u32,
+                d_gus.addr() as *const c_void,
+                d_dnp.addr() as *const u32,
+                d_dns.addr() as *const c_void,
+                d_ids.addr() as *const i32,
+                d_tw.addr() as *const f32,
+                core::ptr::null(),
+                core::ptr::null(),
+                d_interm_imma.addr() as *mut c_void,
+                d_out_imma.addr() as *mut c_void,
+                m as i32,
+                top_k as i32,
+                num_experts as i32,
+                n_interm as i32,
+                k_hidden as i32,
+                group_size as i32,
+                down_had,
+            )
+        };
+        assert_eq!(rc_imma, 0);
+
+        let mut out_ref = vec![0u16; m * k_hidden];
+        let mut out_imma = vec![0u16; m * k_hidden];
+        d_out_ref.copy_to_host(&mut out_ref, &stream).unwrap();
+        d_out_imma.copy_to_host(&mut out_imma, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        let mut dot = 0.0f64;
+        let mut n_ref = 0.0f64;
+        let mut n_imma = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&r, &g) in out_ref.iter().zip(out_imma.iter()) {
+            let rf = f16_to_f32(r);
+            let gf = f16_to_f32(g);
+            assert!(gf.is_finite(), "non-finite W4A8 MoE output");
+            dot += (rf as f64) * (gf as f64);
+            n_ref += (rf as f64) * (rf as f64);
+            n_imma += (gf as f64) * (gf as f64);
+            max_abs = max_abs.max((rf - gf).abs());
+        }
+        let cos = dot / (n_ref.sqrt() * n_imma.sqrt()).max(1e-12);
+        assert!(
+            cos > 0.999,
+            "W4A8 IMMA MoE parity failed for group_size={group_size} down_had={down_had}: cos={cos:.6} max_abs={max_abs:.5}"
+        );
+    }
+}
