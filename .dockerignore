@@ -4,6 +4,7 @@
 **
 !LICENSE
 !NOTICE
+!.mise.toml
 !Cargo.toml
 !Cargo.lock
 !dashboard/
