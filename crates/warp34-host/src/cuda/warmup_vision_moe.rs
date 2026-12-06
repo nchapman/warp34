@@ -856,7 +856,10 @@ pub(super) fn warmup_vision_moe_and_qwen4(
     let warm_scratch = arena.alloc_aligned(256 * 1024)?;
     let ex_no_ws = stream.exec(0, 0);
     let ex_ws = stream.exec(warm_scratch, 256 * 1024);
+    let ex_tile_ws = stream.exec(warm_scratch, 1024);
     let zeros_16_i32 = arena.upload_slice(&[0i32; 16], stream)?;
+    let mut qsa_mma_batch = *attn_batch;
+    qsa_mma_batch.max_seq_len = 16;
     for qsa_ex in [&ex_no_ws, &ex_ws] {
         warmup_ffi!(
             ffi::warp34_qsa_select_blocks_f16(
@@ -877,6 +880,27 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             ),
             "warmup warp34_qsa_select_blocks_f16"
         )?;
+        for mma_ex in [&ex_ws, &ex_tile_ws] {
+            warmup_ffi!(
+                ffi::warp34_qsa_select_blocks_f16(
+                    mma_ex,
+                    buf_a as *const c_void,
+                    buf_b as *const c_void,
+                    &qsa_mma_batch,
+                    buf_c as *mut i32,
+                    (buf_c + 256) as *mut i32,
+                    (buf_c + 512) as *mut i32,
+                    (buf_c + 768) as *mut i32,
+                    4,
+                    128,
+                    16,
+                    1,
+                    0,
+                    0,
+                ),
+                "warmup warp34_qsa_select_blocks_f16 (decode mma)"
+            )?;
+        }
         for local_q_heads in [2i32, 4] {
             warmup_ffi!(
                 ffi::warp34_qsa_sparse_paged_attn_f16(

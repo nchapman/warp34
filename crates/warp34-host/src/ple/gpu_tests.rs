@@ -1358,6 +1358,94 @@ fn test_gpu_hc_ple_qsa_kernels_parity() {
         let got_phys: Vec<i32> = dev_to_vec(&d_got_phys, lg_select_k, &stream);
         assert_eq!(got_log, ref_log, "Split-B QSA logical block mismatch");
         assert_eq!(got_phys, ref_phys, "Split-B QSA physical block mismatch");
+
+        // 6a-mma-split: exercise `qsa_score_decode_mma` + `qsa_merge_topk_split` +
+        // `qsa_merge_topk_final` (`>= 256 KiB` scratch) for both single-req bit-exact parity and
+        // multi-req masked-slot sentinel zero-fill (`valid_req_mask = [1, 0]`).
+        let d_mma_ws = DeviceBuffer::alloc(0, 256 * 1024).unwrap();
+        let ex_mma = stream.exec(d_mma_ws.addr(), 256 * 1024);
+        gpu_ops::qsa_select_blocks_f16(
+            &ex_mma,
+            d_lg_q_idx.addr(),
+            d_sb_comp_k.addr(),
+            &sb_batch,
+            d_got_phys.addr(),
+            d_got_log.addr(),
+            d_got_num.addr(),
+            d_got_pos.addr(),
+            4,
+            128,
+            block_size,
+            lg_select_k,
+            lg_sink,
+            lg_recent,
+        )
+        .unwrap();
+        let mma_log: Vec<i32> = dev_to_vec(&d_got_log, lg_select_k, &stream);
+        let mma_phys: Vec<i32> = dev_to_vec(&d_got_phys, lg_select_k, &stream);
+        assert_eq!(
+            mma_log, ref_log,
+            "Decode MMA split QSA logical block mismatch"
+        );
+        assert_eq!(
+            mma_phys, ref_phys,
+            "Decode MMA split QSA physical block mismatch"
+        );
+
+        let h_q_one: Vec<u16> = dev_to_vec(&d_lg_q_idx, 4 * 128, &stream);
+        let d_q2 = dev_from_slice(&[h_q_one.clone(), h_q_one].concat(), &stream);
+        let d_bt2 = dev_from_slice(&[sb_blk_tbl.clone(), sb_blk_tbl.clone()].concat(), &stream);
+        let d_qs2 = dev_from_slice(&[0i32, 1, 2], &stream);
+        let d_ctx2 = dev_from_slice(&[(sb_seq_len - 1) as i32, (sb_seq_len - 1) as i32], &stream);
+        let d_vrm2 = dev_from_slice(&[1u8, 0u8], &stream);
+        let m2_batch = Warp34AttentionBatch {
+            query_start_loc: d_qs2.addr() as *const i32,
+            context_lens_before: d_ctx2.addr() as *const i32,
+            block_tables: d_bt2.addr() as *const i32,
+            valid_req_mask: d_vrm2.addr() as *const u8,
+            num_reqs: 2,
+            total_tokens: 2,
+            ..sb_batch
+        };
+        let d_m2_phys = dev_from_slice(&vec![99i32; 2 * lg_select_k], &stream);
+        let d_m2_log = dev_from_slice(&vec![99i32; 2 * lg_select_k], &stream);
+        let d_m2_num = dev_from_slice(&[99i32, 99i32], &stream);
+        let d_m2_pos = dev_from_slice(&[99i32, 99i32], &stream);
+        let d_mma2_ws = DeviceBuffer::alloc(0, 512 * 1024).unwrap();
+        let ex_mma2 = stream.exec(d_mma2_ws.addr(), 512 * 1024);
+        gpu_ops::qsa_select_blocks_f16(
+            &ex_mma2,
+            d_q2.addr(),
+            d_sb_comp_k.addr(),
+            &m2_batch,
+            d_m2_phys.addr(),
+            d_m2_log.addr(),
+            d_m2_num.addr(),
+            d_m2_pos.addr(),
+            4,
+            128,
+            block_size,
+            lg_select_k,
+            lg_sink,
+            lg_recent,
+        )
+        .unwrap();
+        let m2_log: Vec<i32> = dev_to_vec(&d_m2_log, 2 * lg_select_k, &stream);
+        let m2_phys: Vec<i32> = dev_to_vec(&d_m2_phys, 2 * lg_select_k, &stream);
+        let m2_num: Vec<i32> = dev_to_vec(&d_m2_num, 2, &stream);
+        let m2_pos: Vec<i32> = dev_to_vec(&d_m2_pos, 2, &stream);
+        assert_eq!(&m2_log[..lg_select_k], &ref_log[..]);
+        assert_eq!(&m2_phys[..lg_select_k], &ref_phys[..]);
+        assert_eq!(
+            m2_num[1], 0,
+            "masked request must zero out_num_selected_blocks"
+        );
+        assert_eq!(m2_pos[1], 0, "masked request must zero out_token_seq_pos");
+        assert!(
+            m2_log[lg_select_k..].iter().all(|&x| x == -1)
+                && m2_phys[lg_select_k..].iter().all(|&x| x == -1),
+            "masked request must fill -1 sentinels"
+        );
     }
 
     // Verify GQA-6 (`local_q_heads = 6, local_kv_heads = 1`) with and without Split-K scratch:

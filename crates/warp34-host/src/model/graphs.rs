@@ -41,7 +41,7 @@ impl Qwen3_5ModelRank {
             };
             self.decode_graph.remove(evict_idx);
         }
-        let max_seq_len = if long_ctx {
+        let max_seq_len = if long_ctx || self.cfg.uses_qsa() {
             (self.decode_io.max_blocks_per_req * 16).max(2048) as i32
         } else {
             1024
@@ -217,7 +217,7 @@ impl Qwen3_5ModelRank {
                 "insufficient free VRAM for spec_verify CUDA Graph capture",
             ));
         }
-        let max_seq_len = if long_ctx {
+        let max_seq_len = if long_ctx || self.cfg.uses_qsa() {
             (self.spec_verify_io.max_blocks_per_req * 16).max(2048) as i32
         } else {
             1024
@@ -383,7 +383,7 @@ impl Qwen3_5ModelRank {
                 "insufficient free VRAM for batched_spec_verify CUDA Graph capture",
             ));
         }
-        let max_seq_len = if long_ctx {
+        let max_seq_len = if long_ctx || self.cfg.uses_qsa() {
             (self.batched_decode_io.max_blocks_per_req * 16).max(2048) as i32
         } else {
             1024
@@ -521,7 +521,7 @@ impl Qwen3_5ModelRank {
             self.stream.synchronize()?;
             self.batched_decode_graphs.remove(evict_pos);
         }
-        let max_seq_len = if long_ctx {
+        let max_seq_len = if long_ctx || self.cfg.uses_qsa() {
             (self.batched_decode_io.max_blocks_per_req * 16).max(2048) as i32
         } else {
             1024

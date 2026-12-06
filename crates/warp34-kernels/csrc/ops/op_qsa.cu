@@ -2187,6 +2187,156 @@ __global__ __launch_bounds__(128, 3) void qsa_score_tile_mma_f16_kernel(
     }
 }
 
+// Tensor-Core (`mma.sync.aligned.m16n8k16`) decode/verify QSA indexer scorer (`num_reqs >= 1`,
+// `max_q_len <= 16`, `q_heads == 4`, `head_dim == 128`, `block_size == 16`).
+// Grid: `(ceil_div(tile_groups, 64), num_reqs)`. All `req_tokens <= 16` of request `blockIdx.y`
+// share a single 16-row MMA tile and a single `comp_k_cache` read per 64-group CTA, saturating
+// all SMs and early-exiting CTAs past live `context_lens_before[req]` so captured long-context
+// CUDA graphs stay O(live_ctx) for both single-request and batched parallel decode/verify.
+__global__ __launch_bounds__(128, 4) void qsa_score_decode_mma_f16_kernel(
+    const __half* __restrict__ q_indexer,
+    const __half* __restrict__ comp_k_cache,
+    warp34_attention_batch batch,
+    float* __restrict__ scores_buf,
+    int tile_base,
+    int tile_groups,
+    int select_k_blocks,
+    int recent_blocks) {
+    const int req = (int)blockIdx.y;
+    if (req >= batch.num_reqs) return;
+    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[req] == 0) return;
+    const int ctx_before =
+        (batch.context_lens_before != nullptr) ? batch.context_lens_before[req] : 0;
+    const int q_start = batch.query_start_loc[req];
+    const int q_end = batch.query_start_loc[req + 1];
+    const int req_tokens = q_end - q_start;
+    if (req_tokens <= 0 || req_tokens > 16) return;
+    const int max_token_pos = ctx_before + (req_tokens - 1);
+    const int actual_comp_groups = (max_token_pos + 1) >> 2;
+    const bool has_tail = ((max_token_pos + 1) & 3) != 0;
+    const int max_comp = (select_k_blocks > 512) ? 512 : select_k_blocks;
+    if (actual_comp_groups + (has_tail ? 1 : 0) <= select_k_blocks &&
+        actual_comp_groups <= max_comp) {
+        return;
+    }
+    const int actual_mid_end = ((actual_comp_groups - recent_blocks) > tile_base)
+        ? (actual_comp_groups - recent_blocks)
+        : tile_base;
+    const int g_tile_off = (int)blockIdx.x * 64;
+    const int g_base = tile_base + g_tile_off;
+    if (g_base >= actual_mid_end || g_tile_off >= tile_groups) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int rem_live = actual_mid_end - g_base;
+    const int rem_tile = tile_groups - g_tile_off;
+    const int rem_groups = (rem_live < rem_tile) ? rem_live : rem_tile;
+    const int32_t* req_block_table = batch.block_tables + (size_t)req * batch.max_blocks_per_req;
+
+    __shared__ __half s_k[64][136];
+    __shared__ __half s_q[16][136];
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = tid + i * 128;
+        const int r = idx >> 4;
+        const int c8 = (idx & 15) * 8;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (r < rem_groups) {
+            const int gg = g_base + r;
+            const int32_t phys_page = req_block_table[gg >> 2];
+            if (phys_page >= 0) {
+                const int sub_group = gg & 3;
+                const __half* ck =
+                    comp_k_cache + ((size_t)phys_page * 4u + (size_t)sub_group) * 128u + c8;
+                v = *reinterpret_cast<const uint4*>(ck);
+            }
+        }
+        *reinterpret_cast<uint4*>(&s_k[r][c8]) = v;
+    }
+
+    const int n_base = wid * 16; // 4 warps x 16 groups = 64 groups (2 N=8 tiles per warp)
+    float sum_relu[2][4];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        sum_relu[nt][0] = 0.0f;
+        sum_relu[nt][1] = 0.0f;
+        sum_relu[nt][2] = 0.0f;
+        sum_relu[nt][3] = 0.0f;
+    }
+
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        // Cooperatively load up to 16 query tokens of request `req` for head `h`.
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 4;
+            const int c8 = (idx & 15) * 8;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (r < req_tokens) {
+                const int tok = q_start + r;
+                const __half* q_ptr = q_indexer + ((size_t)tok * 4u + (size_t)h) * 128u + c8;
+                v = *reinterpret_cast<const uint4*>(q_ptr);
+            }
+            *reinterpret_cast<uint4*>(&s_q[r][c8]) = v;
+        }
+        __syncthreads();
+
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[g][k0 + t4 * 2]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[g + 8][k0 + t4 * 2]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[g][k0 + t4 * 2 + 8]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[g + 8][k0 + t4 * 2 + 8]);
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int n0 = n_base + nt * 8;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[n0 + g][k0 + t4 * 2]);
+                const uint32_t b1 =
+                    *reinterpret_cast<const uint32_t*>(&s_k[n0 + g][k0 + t4 * 2 + 8]);
+                qsa_mma_m16n8k16_f32_f16(
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                    a0, a1, a2, a3, b0, b1,
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+            }
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            sum_relu[nt][0] += fmaxf(acc[nt][0], 0.0f);
+            sum_relu[nt][1] += fmaxf(acc[nt][1], 0.0f);
+            sum_relu[nt][2] += fmaxf(acc[nt][2], 0.0f);
+            sum_relu[nt][3] += fmaxf(acc[nt][3], 0.0f);
+        }
+        __syncthreads();
+    }
+
+    const float scale = rsqrtf(128.0f);
+    const int tok0 = q_start + g;
+    const int tok1 = q_start + g + 8;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col0 = g_tile_off + n_base + nt * 8 + t4 * 2;
+        const int col1 = col0 + 1;
+        if (g < req_tokens && tok0 < batch.total_tokens) {
+            float* row0 = scores_buf + (size_t)tok0 * (size_t)tile_groups;
+            if (col0 < g_tile_off + rem_groups) row0[col0] = sum_relu[nt][0] * scale;
+            if (col1 < g_tile_off + rem_groups) row0[col1] = sum_relu[nt][1] * scale;
+        }
+        if ((g + 8) < req_tokens && tok1 < batch.total_tokens) {
+            float* row1 = scores_buf + (size_t)tok1 * (size_t)tile_groups;
+            if (col0 < g_tile_off + rem_groups) row1[col0] = sum_relu[nt][2] * scale;
+            if (col1 < g_tile_off + rem_groups) row1[col1] = sum_relu[nt][3] * scale;
+        }
+    }
+}
+
 // Compact-threshold top-`need_mid` merger for one `G_TILE` chunk of pre-computed MMA indexer
 // scores (`num_reqs == 1`, `block_size == 16`). Filters out groups below the current running
 // threshold in 256-group steps and only runs a 512-element bitonic sort+merge when >256
@@ -2342,6 +2492,7 @@ __global__ void qsa_merge_topk_tile_f16_kernel(
                 }
                 __syncthreads();
                 const int cnt = s_cand_cnt;
+                __syncthreads();
                 const bool last_step = (sub + 256 >= tok_end);
                 if (cnt > 0 && (cnt > 256 || last_step)) {
                     if (tid >= cnt) {
@@ -2418,6 +2569,367 @@ __global__ void qsa_merge_topk_tile_f16_kernel(
                 g = out_idx;
             } else if (out_idx < prefix_cnt + mid_cnt) {
                 g = s_top_blk[out_idx - prefix_cnt];
+            } else if (out_idx < comp_out) {
+                g = mid_end + (out_idx - prefix_cnt - mid_cnt);
+            } else {
+                g = num_comp_groups;
+            }
+            const int32_t phys_page = req_block_table[g >> 2];
+            dst_log[out_idx] = g;
+            dst_phys[out_idx] = (phys_page >= 0) ? (phys_page * 4 + (g & 3)) : -1;
+        } else {
+            dst_log[out_idx] = -1;
+            dst_phys[out_idx] = -1;
+        }
+    }
+}
+
+__device__ __forceinline__ void qsa_bitonic_merge_top512(
+    float* top_sc,
+    int32_t* top_blk,
+    const float* cand_sc,
+    const int32_t* cand_blk,
+    int tid) {
+#pragma unroll
+    for (int half_idx = 0; half_idx < 512; half_idx += 256) {
+        const int i = tid + half_idx;
+        const int mirror = 511 - i;
+        if (qsa_cand_better(cand_sc[mirror], cand_blk[mirror], top_sc[i], top_blk[i])) {
+            top_sc[i] = cand_sc[mirror];
+            top_blk[i] = cand_blk[mirror];
+        }
+    }
+    __syncthreads();
+    qsa_bitonic_merge_512_desc(top_sc, top_blk, tid);
+}
+
+// Parallel split top-512 reduction over `scores_buf` for `total_tokens <= 16` decode/verify.
+// Grid: `(num_splits, total_tokens)`, block: `256`. Each CTA scans 1/num_splits of the live
+// middle range `[mid_start, mid_end)` and emits its sorted descending top-`<= 512` into
+// `split_sc` / `split_blk`, keeping 64+ SMs busy even for `M = 1..4` at 64K-262K context.
+__global__ void qsa_merge_topk_split_f16_kernel(
+    const float* __restrict__ scores_buf,
+    warp34_attention_batch batch,
+    float* __restrict__ split_sc,
+    int32_t* __restrict__ split_blk,
+    int tile_base,
+    int tile_stride,
+    int select_k_blocks,
+    int sink_blocks,
+    int recent_blocks,
+    int num_splits) {
+    const int split_id = (int)blockIdx.x;
+    const int tok = (int)blockIdx.y;
+    if (tok >= batch.total_tokens || split_id >= num_splits) return;
+    int req = -1;
+    for (int r = 0; r < batch.num_reqs; ++r) {
+        if (tok >= batch.query_start_loc[r] && tok < batch.query_start_loc[r + 1]) {
+            req = r;
+            break;
+        }
+    }
+    if (req < 0) return;
+    if (batch.valid_req_mask != nullptr && batch.valid_req_mask[req] == 0) return;
+
+    const int q_start = batch.query_start_loc[req];
+    const int ctx_before =
+        (batch.context_lens_before != nullptr) ? batch.context_lens_before[req] : 0;
+    const int token_pos = ctx_before + (tok - q_start);
+    const int num_comp_groups = (token_pos + 1) >> 2;
+    const bool has_tail = ((token_pos + 1) & 3) != 0;
+    const int max_comp = (select_k_blocks > 512) ? 512 : select_k_blocks;
+    if (num_comp_groups + (has_tail ? 1 : 0) <= select_k_blocks && num_comp_groups <= max_comp) {
+        return;
+    }
+
+    const int comp_budget = (select_k_blocks - (has_tail ? 1 : 0) < max_comp)
+        ? (select_k_blocks - (has_tail ? 1 : 0))
+        : max_comp;
+    const int mid_start = (sink_blocks < num_comp_groups) ? sink_blocks : num_comp_groups;
+    const int mid_end =
+        ((num_comp_groups - recent_blocks) > mid_start) ? (num_comp_groups - recent_blocks) : mid_start;
+    const int forced_groups = mid_start + (num_comp_groups - mid_end);
+    const int need_mid = (comp_budget > forced_groups) ? (comp_budget - forced_groups) : 0;
+    if (need_mid <= 0 || mid_end <= mid_start) return;
+
+    const int tid = threadIdx.x;
+    const size_t out_off = ((size_t)tok * (size_t)num_splits + (size_t)split_id) * 512u;
+    float* dst_sc = split_sc + out_off;
+    int32_t* dst_blk = split_blk + out_off;
+
+    const int mid_count = mid_end - mid_start;
+    const int per_split = (mid_count + num_splits - 1) / num_splits;
+    const int s_start = mid_start + split_id * per_split;
+    const int s_end_raw = s_start + per_split;
+    const int s_end = (s_end_raw < mid_end) ? s_end_raw : mid_end;
+    if (s_start >= s_end) {
+        dst_sc[tid] = -INFINITY;
+        dst_blk[tid] = -1;
+        dst_sc[tid + 256] = -INFINITY;
+        dst_blk[tid + 256] = -1;
+        return;
+    }
+
+    __shared__ float top_sc[512];
+    __shared__ int32_t top_blk[512];
+    __shared__ float cand_sc[512];
+    __shared__ int32_t cand_blk[512];
+    __shared__ int cand_count;
+
+    top_sc[tid] = -INFINITY;
+    top_blk[tid] = -1;
+    top_sc[tid + 256] = -INFINITY;
+    top_blk[tid + 256] = -1;
+    if (tid == 0) cand_count = 0;
+    __syncthreads();
+
+    const float* score_row = scores_buf + (size_t)tok * (size_t)tile_stride;
+    float thresh_sc = -INFINITY;
+    int32_t thresh_blk = -1;
+
+    for (int g0 = s_start; g0 < s_end; g0 += 256) {
+        const int g = g0 + tid;
+        if (g < s_end) {
+            const float sc = score_row[g - tile_base];
+            if (qsa_cand_better(sc, g, thresh_sc, thresh_blk)) {
+                const int pos = atomicAdd(&cand_count, 1);
+                cand_sc[pos] = sc;
+                cand_blk[pos] = g;
+            }
+        }
+        __syncthreads();
+        const int cnt = cand_count;
+        __syncthreads();
+        if (cnt > 256 || (g0 + 256 >= s_end && cnt > 0)) {
+            if (tid >= cnt) {
+                cand_sc[tid] = -INFINITY;
+                cand_blk[tid] = -1;
+            }
+            if (tid + 256 >= cnt) {
+                cand_sc[tid + 256] = -INFINITY;
+                cand_blk[tid + 256] = -1;
+            }
+            __syncthreads();
+            qsa_bitonic_sort_512_desc(cand_sc, cand_blk, tid);
+            qsa_bitonic_merge_top512(top_sc, top_blk, cand_sc, cand_blk, tid);
+            if (tid == 0) cand_count = 0;
+            __syncthreads();
+            thresh_sc = top_sc[need_mid - 1];
+            thresh_blk = top_blk[need_mid - 1];
+        }
+    }
+
+    dst_sc[tid] = top_sc[tid];
+    dst_blk[tid] = top_blk[tid];
+    dst_sc[tid + 256] = top_sc[tid + 256];
+    dst_blk[tid + 256] = top_blk[tid + 256];
+}
+
+// Final top-512 merge across `num_splits` sorted split outputs for `total_tokens <= 16`.
+// Exploits descending sort order per split with early-break against `top[need_mid - 1]`.
+__global__ void qsa_merge_topk_final_f16_kernel(
+    warp34_attention_batch batch,
+    const float* __restrict__ split_sc,
+    const int32_t* __restrict__ split_blk,
+    int32_t* __restrict__ out_selected_phys_blocks,
+    int32_t* __restrict__ out_selected_logical_blocks,
+    int32_t* __restrict__ out_num_selected_blocks,
+    int32_t* __restrict__ out_token_seq_pos,
+    int select_k_blocks,
+    int sink_blocks,
+    int recent_blocks,
+    int num_splits) {
+    const int tok = (int)blockIdx.x;
+    if (tok >= batch.total_tokens) return;
+    const int tid = threadIdx.x;
+    int32_t* dst_phys = out_selected_phys_blocks + (size_t)tok * (size_t)select_k_blocks;
+    int32_t* dst_log = out_selected_logical_blocks + (size_t)tok * (size_t)select_k_blocks;
+
+    const bool tok_masked =
+        (batch.valid_token_mask != nullptr && batch.valid_token_mask[tok] == 0);
+    int req = -1;
+    if (!tok_masked) {
+        for (int r = 0; r < batch.num_reqs; ++r) {
+            if (tok >= batch.query_start_loc[r] && tok < batch.query_start_loc[r + 1]) {
+                req = r;
+                break;
+            }
+        }
+    }
+    if (tok_masked || req < 0 ||
+        (batch.valid_req_mask != nullptr && batch.valid_req_mask[req] == 0)) {
+        if (tid == 0) {
+            out_num_selected_blocks[tok] = 0;
+            out_token_seq_pos[tok] = 0;
+        }
+        for (int out_idx = tid; out_idx < select_k_blocks; out_idx += blockDim.x) {
+            dst_log[out_idx] = -1;
+            dst_phys[out_idx] = -1;
+        }
+        return;
+    }
+
+    const int q_start = batch.query_start_loc[req];
+    const int ctx_before =
+        (batch.context_lens_before != nullptr) ? batch.context_lens_before[req] : 0;
+    const int token_pos = ctx_before + (tok - q_start);
+    const int num_comp_groups = (token_pos + 1) >> 2;
+    const bool has_tail_group = ((token_pos + 1) & 3) != 0;
+    const int num_valid_groups = num_comp_groups + (has_tail_group ? 1 : 0);
+    const int max_comp = (select_k_blocks > 512) ? 512 : select_k_blocks;
+    const int32_t* req_block_table = batch.block_tables + (size_t)req * batch.max_blocks_per_req;
+
+    if (tid == 0) {
+        out_token_seq_pos[tok] = token_pos;
+    }
+
+    if (num_valid_groups <= select_k_blocks && num_comp_groups <= max_comp) {
+        if (tid == 0) {
+            out_num_selected_blocks[tok] = num_valid_groups;
+        }
+        for (int out_idx = tid; out_idx < select_k_blocks; out_idx += blockDim.x) {
+            if (out_idx < num_valid_groups) {
+                const int32_t phys_page = req_block_table[out_idx >> 2];
+                dst_log[out_idx] = out_idx;
+                dst_phys[out_idx] = (phys_page >= 0) ? (phys_page * 4 + (out_idx & 3)) : -1;
+            } else {
+                dst_log[out_idx] = -1;
+                dst_phys[out_idx] = -1;
+            }
+        }
+        return;
+    }
+
+    const int comp_budget = (select_k_blocks - (has_tail_group ? 1 : 0) < max_comp)
+        ? (select_k_blocks - (has_tail_group ? 1 : 0))
+        : max_comp;
+    const int mid_start = (sink_blocks < num_comp_groups) ? sink_blocks : num_comp_groups;
+    const int mid_end =
+        ((num_comp_groups - recent_blocks) > mid_start) ? (num_comp_groups - recent_blocks) : mid_start;
+    const int forced_groups = mid_start + (num_comp_groups - mid_end);
+    const int need_mid = (comp_budget > forced_groups) ? (comp_budget - forced_groups) : 0;
+
+    __shared__ float top_sc[512];
+    __shared__ int32_t top_blk[512];
+    __shared__ float cand_sc[512];
+    __shared__ int32_t cand_blk[512];
+    __shared__ int cand_count;
+
+    if (need_mid > 0 && mid_end > mid_start) {
+        const size_t base0 = ((size_t)tok * (size_t)num_splits) * 512u;
+        top_sc[tid] = split_sc[base0 + tid];
+        top_blk[tid] = split_blk[base0 + tid];
+        top_sc[tid + 256] = split_sc[base0 + tid + 256];
+        top_blk[tid + 256] = split_blk[base0 + tid + 256];
+        if (tid == 0) cand_count = 0;
+        __syncthreads();
+
+        float thresh_sc = top_sc[need_mid - 1];
+        int32_t thresh_blk = top_blk[need_mid - 1];
+
+        for (int s = 1; s < num_splits; ++s) {
+            const size_t s_off = ((size_t)tok * (size_t)num_splits + (size_t)s) * 512u;
+            const float* src_sc = split_sc + s_off;
+            const int32_t* src_blk = split_blk + s_off;
+            const float head_sc = src_sc[0];
+            const int32_t head_blk = src_blk[0];
+            if (head_blk < 0 || !qsa_cand_better(head_sc, head_blk, thresh_sc, thresh_blk)) {
+                continue;
+            }
+            for (int half = 0; half < 2; ++half) {
+                const int j = half * 256 + tid;
+                if (j < need_mid) {
+                    const int32_t blk = src_blk[j];
+                    if (blk >= 0) {
+                        const float sc = src_sc[j];
+                        if (qsa_cand_better(sc, blk, thresh_sc, thresh_blk)) {
+                            const int pos = atomicAdd(&cand_count, 1);
+                            cand_sc[pos] = sc;
+                            cand_blk[pos] = blk;
+                        }
+                    }
+                }
+                __syncthreads();
+                const int cnt = cand_count;
+                __syncthreads();
+                if (cnt > 256) {
+                    if (tid >= cnt) {
+                        cand_sc[tid] = -INFINITY;
+                        cand_blk[tid] = -1;
+                    }
+                    if (tid + 256 >= cnt) {
+                        cand_sc[tid + 256] = -INFINITY;
+                        cand_blk[tid + 256] = -1;
+                    }
+                    __syncthreads();
+                    qsa_bitonic_sort_512_desc(cand_sc, cand_blk, tid);
+                    qsa_bitonic_merge_top512(top_sc, top_blk, cand_sc, cand_blk, tid);
+                    if (tid == 0) cand_count = 0;
+                    __syncthreads();
+                    thresh_sc = top_sc[need_mid - 1];
+                    thresh_blk = top_blk[need_mid - 1];
+                }
+                if (half == 0 && (need_mid <= 256 || src_blk[255] < 0 ||
+                                  !qsa_cand_better(src_sc[255], src_blk[255], thresh_sc, thresh_blk))) {
+                    break;
+                }
+            }
+        }
+        const int final_cnt = cand_count;
+        if (final_cnt > 0) {
+            if (tid >= final_cnt) {
+                cand_sc[tid] = -INFINITY;
+                cand_blk[tid] = -1;
+            }
+            if (tid + 256 >= final_cnt) {
+                cand_sc[tid + 256] = -INFINITY;
+                cand_blk[tid + 256] = -1;
+            }
+            __syncthreads();
+            qsa_bitonic_sort_512_desc(cand_sc, cand_blk, tid);
+            qsa_bitonic_merge_top512(top_sc, top_blk, cand_sc, cand_blk, tid);
+            __syncthreads();
+        }
+    } else {
+        top_blk[tid] = 0x7fffffff;
+        top_blk[tid + 256] = 0x7fffffff;
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int half_idx = 0; half_idx < 512; half_idx += 256) {
+        const int i = tid + half_idx;
+        if (i >= need_mid || top_blk[i] < 0) {
+            top_blk[i] = 0x7fffffff;
+        }
+    }
+    __syncthreads();
+    if (need_mid > 0 && mid_end > mid_start) {
+        qsa_bitonic_sort_512_i32_asc(top_blk, tid);
+    }
+
+    const int avail_mid = (mid_end > mid_start) ? (mid_end - mid_start) : 0;
+    const int valid_mid = (need_mid < avail_mid) ? need_mid : avail_mid;
+    const int prefix_cnt = (mid_start < comp_budget) ? mid_start : comp_budget;
+    const int rem_after_prefix = comp_budget - prefix_cnt;
+    const int mid_cnt = (valid_mid < rem_after_prefix) ? valid_mid : rem_after_prefix;
+    const int rem_after_mid = rem_after_prefix - mid_cnt;
+    const int suffix_avail = num_comp_groups - mid_end;
+    const int suffix_cnt = (suffix_avail < rem_after_mid) ? suffix_avail : rem_after_mid;
+    const int comp_out = prefix_cnt + mid_cnt + suffix_cnt;
+    const int total_out =
+        (has_tail_group && comp_out < select_k_blocks) ? (comp_out + 1) : comp_out;
+
+    if (tid == 0) {
+        out_num_selected_blocks[tok] = total_out;
+    }
+    for (int out_idx = tid; out_idx < select_k_blocks; out_idx += blockDim.x) {
+        if (out_idx < total_out) {
+            int32_t g;
+            if (out_idx < prefix_cnt) {
+                g = out_idx;
+            } else if (out_idx < prefix_cnt + mid_cnt) {
+                g = top_blk[out_idx - prefix_cnt];
             } else if (out_idx < comp_out) {
                 g = mid_end + (out_idx - prefix_cnt - mid_cnt);
             } else {
@@ -4021,6 +4533,103 @@ int warp34_qsa_select_blocks_f16(
     }
     if (batch->total_tokens <= 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(ex->stream);
+
+    // Single-request decode/verify Tensor-Core MMA indexer scorer + compact-threshold top-K
+    // merger (`total_tokens <= 16`, `max_seq_len > select_k_blocks * 4`). Reuses `comp_k_cache`
+    // across all `M <= 16` tokens in one pass and early-exits CTAs past live `context_lens_before`
+    // so captured long-context CUDA graphs scale cleanly with live context.
+    const int max_comp_groups = (batch->max_seq_len > 0) ? (batch->max_seq_len >> 2) : 0;
+    const int tile_mid_start = (sink_blocks < max_comp_groups) ? sink_blocks : max_comp_groups;
+    const int tile_mid_end = ((max_comp_groups - recent_blocks) > tile_mid_start)
+        ? (max_comp_groups - recent_blocks)
+        : tile_mid_start;
+    if (batch->num_reqs >= 1 && batch->max_q_len <= 16 &&
+        batch->max_seq_len > select_k_blocks * 4 && tile_mid_end > tile_mid_start &&
+        ex->scratch_ptr != 0) {
+        const int total_mid_groups = tile_mid_end - tile_mid_start;
+        const size_t score_bytes =
+            (size_t)batch->total_tokens * (size_t)total_mid_groups * sizeof(float);
+        const size_t score_bytes_aligned = (score_bytes + 255u) & ~(size_t)255u;
+        constexpr int kDecodeMergeSplits = 16;
+        const size_t split_elems =
+            (size_t)batch->total_tokens * (size_t)kDecodeMergeSplits * 512u;
+        const size_t split_sc_bytes = split_elems * sizeof(float);
+        const size_t split_blk_bytes = split_elems * sizeof(int32_t);
+        if (ex->scratch_size >= score_bytes_aligned + split_sc_bytes + split_blk_bytes) {
+            float* scores_buf = reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr);
+            float* split_sc =
+                reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr + score_bytes_aligned);
+            int32_t* split_blk = reinterpret_cast<int32_t*>(
+                (uintptr_t)ex->scratch_ptr + score_bytes_aligned + split_sc_bytes);
+            dim3 score_grid((total_mid_groups + 63) / 64, batch->num_reqs);
+            warp34::qsa_score_decode_mma_f16_kernel<<<score_grid, 128, 0, stream>>>(
+                static_cast<const __half*>(q_indexer),
+                static_cast<const __half*>(comp_k_cache),
+                *batch,
+                scores_buf,
+                tile_mid_start,
+                total_mid_groups,
+                select_k_blocks,
+                recent_blocks);
+            dim3 split_grid(kDecodeMergeSplits, batch->total_tokens);
+            warp34::qsa_merge_topk_split_f16_kernel<<<split_grid, 256, 0, stream>>>(
+                scores_buf,
+                *batch,
+                split_sc,
+                split_blk,
+                tile_mid_start,
+                total_mid_groups,
+                select_k_blocks,
+                sink_blocks,
+                recent_blocks,
+                kDecodeMergeSplits);
+            warp34::qsa_merge_topk_final_f16_kernel<<<batch->total_tokens, 256, 0, stream>>>(
+                *batch,
+                split_sc,
+                split_blk,
+                out_selected_phys_blocks,
+                out_selected_logical_blocks,
+                out_num_selected_blocks,
+                out_token_seq_pos,
+                select_k_blocks,
+                sink_blocks,
+                recent_blocks,
+                kDecodeMergeSplits);
+            return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+        }
+        if (batch->num_reqs == 1 && ex->scratch_size >= score_bytes) {
+            float* scores_buf = reinterpret_cast<float*>((uintptr_t)ex->scratch_ptr);
+            dim3 score_grid((total_mid_groups + 63) / 64, 1);
+            warp34::qsa_score_decode_mma_f16_kernel<<<score_grid, 128, 0, stream>>>(
+                static_cast<const __half*>(q_indexer),
+                static_cast<const __half*>(comp_k_cache),
+                *batch,
+                scores_buf,
+                tile_mid_start,
+                total_mid_groups,
+                select_k_blocks,
+                recent_blocks);
+            warp34::qsa_merge_topk_tile_f16_kernel<<<batch->total_tokens, 256, 0, stream>>>(
+                scores_buf,
+                *batch,
+                nullptr,
+                nullptr,
+                out_selected_phys_blocks,
+                out_selected_logical_blocks,
+                out_num_selected_blocks,
+                out_token_seq_pos,
+                tile_mid_start,
+                total_mid_groups,
+                total_mid_groups,
+                select_k_blocks,
+                sink_blocks,
+                recent_blocks,
+                1,
+                1);
+            return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+        }
+    }
+
     constexpr int kSelectSplits = 8;
     const size_t split_elems = (size_t)batch->total_tokens * kSelectSplits * 512u;
     const size_t split_sc_bytes = split_elems * sizeof(float);
@@ -4066,11 +4675,6 @@ int warp34_qsa_select_blocks_f16(
 
     // Multi-token Tensor-Core MMA indexer scorer + compact-threshold top-K merger for single-req
     // long-context prefill (`total_tokens > 16`, `max_seq_len > select_k_blocks * 4`).
-    const int max_comp_groups = (batch->max_seq_len > 0) ? (batch->max_seq_len >> 2) : 0;
-    const int tile_mid_start = (sink_blocks < max_comp_groups) ? sink_blocks : max_comp_groups;
-    const int tile_mid_end = ((max_comp_groups - recent_blocks) > tile_mid_start)
-        ? (max_comp_groups - recent_blocks)
-        : tile_mid_start;
     if (batch->num_reqs == 1 && batch->total_tokens > 16 &&
         batch->max_seq_len > select_k_blocks * 4 && tile_mid_end > tile_mid_start &&
         ex->scratch_ptr != 0) {
