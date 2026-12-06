@@ -407,15 +407,25 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
     unwarmed_long_radix_decision(local_matched, local_can_restore, l2_probe, l2_can_restore)
 }
 
+/// Maximum batched speculative decode slots on sparse MoE models (`num_experts >= 64`).
+/// Above 4 concurrent sequences, speculative verify activates nearly all routed experts per
+/// round (multiplying weight reads ~4×) and becomes slower than plain batched decode, while
+/// `try_promote_plain_active_to_mtp_batch` seamlessly resumes speculation once `B <= 4`.
+const MAX_MOE_SPEC_BATCH_SLOTS: usize = 4;
+
 fn effective_spec_batch_limit(
     max_num_seqs: usize,
     proposer: &crate::proposer::NativeProposer,
+    num_experts: usize,
 ) -> usize {
-    let kind_cap = if proposer.is_dflash() {
+    let mut kind_cap = if proposer.is_dflash() {
         crate::dflash::MAX_DFLASH_DRAFT_BATCH
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
+    if num_experts >= 64 {
+        kind_cap = kind_cap.min(MAX_MOE_SPEC_BATCH_SLOTS);
+    }
     max_num_seqs.min(proposer.batch_slot_count()).min(kind_cap)
 }
 
@@ -424,12 +434,19 @@ fn effective_spec_batch_limit(
 /// offered-load gate uses this so a prior shrink cannot permanently block a
 /// small handoff; the post-adapt `effective_spec_batch_limit` check remains the
 /// real admission bound.
-fn max_spec_batch_limit(max_num_seqs: usize, proposer: &crate::proposer::NativeProposer) -> usize {
-    let kind_cap = if proposer.is_dflash() {
+fn max_spec_batch_limit(
+    max_num_seqs: usize,
+    proposer: &crate::proposer::NativeProposer,
+    num_experts: usize,
+) -> usize {
+    let mut kind_cap = if proposer.is_dflash() {
         crate::dflash::MAX_DFLASH_DRAFT_BATCH
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
+    if num_experts >= 64 {
+        kind_cap = kind_cap.min(MAX_MOE_SPEC_BATCH_SLOTS);
+    }
     max_num_seqs
         .min(proposer.max_batch_slot_count())
         .min(kind_cap)
@@ -489,7 +506,7 @@ fn admit_into_mtp_batch_slots(
     let slot_limit = if engine.cfg.uses_tiered_moe() {
         1
     } else {
-        effective_spec_batch_limit(saved_max, proposer)
+        effective_spec_batch_limit(saved_max, proposer, engine.cfg.num_experts)
     };
     while sched.active.len() < slot_limit && sched.active.iter().all(|s| s.is_prefill_complete()) {
         let Some(w) = sched.waiting.front() else {
@@ -698,10 +715,9 @@ fn yield_single_speculation(
             );
             engine.speculative = Some(proposer);
         }
-        let slot_limit = engine
-            .speculative
-            .as_ref()
-            .map_or(0, |p| effective_spec_batch_limit(sched.cfg.max_num_seqs, p));
+        let slot_limit = engine.speculative.as_ref().map_or(0, |p| {
+            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+        });
         let w0_need = mtp_batch_pages_needed(
             w0.prompt_tokens.len(),
             w0.max_new_tokens,
@@ -823,15 +839,11 @@ fn extend_or_yield_mtp_batch(
                 active_slot_lens[slot_idx] = seq.prompt_tokens.len() + seq.generated_tokens.len();
             }
         }
-        let active_reserved: usize = sched
-            .active
-            .iter()
-            .map(|seq| requests[&seq.req_id].reserved_pages)
-            .sum();
+        let active_committed = committed_active_kv_pages(sched, requests);
         let mut rem_pages = engine.ranks[0]
             .kv_pool
             .num_pages
-            .saturating_sub(active_reserved);
+            .saturating_sub(active_committed);
         let max_open = sched.cfg.max_num_seqs.saturating_sub(active_mtp_now);
         let mut waiting_prompts: Vec<&[i32]> = Vec::with_capacity(max_open);
         for w in sched.waiting.iter().take(max_open) {
@@ -844,10 +856,18 @@ fn extend_or_yield_mtp_batch(
                 requests[&w.req_id].reserved_pages,
                 proposer.k,
             );
-            if need > rem_pages {
+            let incremental = incremental_waiting_kv_pages(
+                &mut sched.radix,
+                &w.radix_key_tokens,
+                w.lora_id,
+                w.prefix_bidir_len.is_some(),
+                need,
+                |_| true,
+            );
+            if incremental > rem_pages {
                 break;
             }
-            rem_pages -= need;
+            rem_pages -= incremental;
             waiting_prompts.push(&w.radix_key_tokens);
         }
         adapt_batch_slots_for_waiting_prefix(
@@ -901,29 +921,32 @@ fn extend_or_yield_mtp_batch(
     }
     if !sched.waiting.is_empty() {
         let active_mtp = mtp_batch_slots.iter().filter(|s| s.is_some()).count();
-        let slot_limit = engine
-            .speculative
-            .as_ref()
-            .map_or(0, |p| effective_spec_batch_limit(sched.cfg.max_num_seqs, p));
+        let slot_limit = engine.speculative.as_ref().map_or(0, |p| {
+            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+        });
         let active_cap = if engine.cfg.uses_tiered_moe() {
             1
         } else {
             slot_limit
         };
-        let active_reserved: usize = sched
-            .active
-            .iter()
-            .map(|seq| requests[&seq.req_id].reserved_pages)
-            .sum();
+        let active_committed = committed_active_kv_pages(sched, requests);
         let kv_cap = engine.ranks[0].kv_pool.num_pages;
-        let mut fit_pages = active_reserved;
+        let mut fit_pages = active_committed;
         let mut fit_waiting = 0usize;
         for w in &sched.waiting {
             let need = requests[&w.req_id].reserved_pages;
-            if fit_pages + need > kv_cap {
+            let incremental = incremental_waiting_kv_pages(
+                &mut sched.radix,
+                &w.radix_key_tokens,
+                w.lora_id,
+                w.prefix_bidir_len.is_some(),
+                need,
+                |_| true,
+            );
+            if fit_pages + incremental > kv_cap {
                 break;
             }
-            fit_pages += need;
+            fit_pages += incremental;
             fit_waiting += 1;
         }
         let desired_active = if engine.cfg.uses_tiered_moe() {
@@ -964,17 +987,23 @@ fn extend_or_yield_mtp_batch(
                             .is_ok()
                     }))));
         if should_yield {
-            let all_prefilled = mtp_batch_slots.iter().flatten().all(|(id, _)| {
-                sched
-                    .active
-                    .iter()
-                    .find(|s| s.req_id == *id)
-                    .is_none_or(|s| s.is_prefill_complete())
-            });
-            if all_prefilled && let Some(mut proposer) = engine.speculative.take() {
+            // Yield immediately even when some slots are still mid-prefill: completed slots
+            // flush their proposer memo via `finish_mtp_batch_slot`, while mid-prefill slots
+            // reset only the proposer slot and continue target prefill seamlessly in `step_plain`
+            // (avoiding serializing an entire `B=8` prefill burst behind `step_mtp_batch`).
+            if let Some(mut proposer) = engine.speculative.take() {
                 for (slot_idx, slot_entry) in mtp_batch_slots.iter_mut().enumerate() {
                     if let Some((id, mut pending)) = slot_entry.take() {
-                        let _ = proposer.finish_mtp_batch_slot(engine, slot_idx, &mut pending);
+                        let prefill_done = sched
+                            .active
+                            .iter()
+                            .find(|s| s.req_id == id)
+                            .is_none_or(|s| s.is_prefill_complete());
+                        if prefill_done {
+                            let _ = proposer.finish_mtp_batch_slot(engine, slot_idx, &mut pending);
+                        } else {
+                            let _ = proposer.reset_mtp_batch_slot(slot_idx);
+                        }
                         if let Some(seq) = sched.active.iter_mut().find(|s| s.req_id == id) {
                             seq.custom_prefill = false;
                         }
@@ -1020,7 +1049,8 @@ fn try_promote_plain_active_to_mtp_batch(
     // promotion off for a later small handoff.
     {
         let proposer = engine.speculative.as_ref().unwrap();
-        let slot_limit = max_spec_batch_limit(sched.cfg.max_num_seqs, proposer);
+        let slot_limit =
+            max_spec_batch_limit(sched.cfg.max_num_seqs, proposer, engine.cfg.num_experts);
         if !promotion_fits_offered_load(sched.active.len(), sched.waiting.len(), slot_limit) {
             return;
         }
@@ -1040,7 +1070,8 @@ fn try_promote_plain_active_to_mtp_batch(
         engine.speculative = Some(proposer);
         return;
     }
-    let slot_limit = effective_spec_batch_limit(sched.cfg.max_num_seqs, &proposer);
+    let slot_limit =
+        effective_spec_batch_limit(sched.cfg.max_num_seqs, &proposer, engine.cfg.num_experts);
     let active_count = sched.active.len();
     if active_count == 0 || active_count > slot_limit {
         engine.speculative = Some(proposer);
@@ -1193,6 +1224,20 @@ fn admit_requests(
         let proposer_k = engine.speculative.as_ref().map_or(3, |p| p.k);
         let mut fit_pages = 0usize;
         let mut fit_count = 0usize;
+        let first_waiting_prefix = sched
+            .waiting
+            .front()
+            .filter(|w| w.prefix_bidir_len.is_none() && w.radix_key_tokens.len() > 1)
+            .map(|w| {
+                let prev_lora = sched.radix.active_lora_id;
+                sched.radix.active_lora_id = w.lora_id;
+                let matched = sched
+                    .radix
+                    .peek_matched_tokens(&w.radix_key_tokens[..w.radix_key_tokens.len() - 1]);
+                sched.radix.active_lora_id = prev_lora;
+                (w.lora_id, w.radix_key_tokens[..matched].to_vec())
+            })
+            .filter(|(_, pfx)| !pfx.is_empty());
         for w in sched.waiting.iter().take(raw_target_batch) {
             let need = mtp_batch_pages_needed(
                 w.prompt_tokens.len(),
@@ -1200,10 +1245,27 @@ fn admit_requests(
                 requests[&w.req_id].reserved_pages,
                 proposer_k,
             );
-            if fit_count > 0 && fit_pages + need > engine.ranks[0].kv_pool.num_pages {
+            // Subsequent waiting requests that share the same warm radix prefix as the
+            // first waiting request reuse those CoW KV pages rather than allocating fresh copies.
+            let shared_pages = if fit_count > 0
+                && w.prefix_bidir_len.is_none()
+                && let Some((first_lora, ref first_pfx)) = first_waiting_prefix
+                && w.lora_id == first_lora
+            {
+                let lcp = first_pfx
+                    .iter()
+                    .zip(&w.radix_key_tokens)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                lcp / 16
+            } else {
+                0
+            };
+            let incremental = need.saturating_sub(shared_pages);
+            if fit_count > 0 && fit_pages + incremental > engine.ranks[0].kv_pool.num_pages {
                 break;
             }
-            fit_pages += need;
+            fit_pages += incremental;
             fit_count += 1;
         }
         let target_batch = fit_count;
@@ -1227,10 +1289,9 @@ fn admit_requests(
             );
             engine.speculative = Some(proposer);
         }
-        let batch_slot_limit = engine
-            .speculative
-            .as_ref()
-            .map_or(0, |p| effective_spec_batch_limit(sched.cfg.max_num_seqs, p));
+        let batch_slot_limit = engine.speculative.as_ref().map_or(0, |p| {
+            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+        });
         // Use multi-slot speculation by default whenever the server allows concurrent slots
         // (`max_num_seqs >= 2`), even for `target_batch == 1`, so alternating sequential
         // sessions (e.g. Claude Code main turns + background classifier calls) stay warm in
@@ -1264,13 +1325,29 @@ fn admit_requests(
                 .waiting
                 .iter()
                 .take(target_batch.min(2))
-                .map(|w| {
-                    mtp_batch_pages_needed(
+                .enumerate()
+                .map(|(idx, w)| {
+                    let need = mtp_batch_pages_needed(
                         w.prompt_tokens.len(),
                         w.max_new_tokens,
                         requests[&w.req_id].reserved_pages,
                         proposer.k,
-                    )
+                    );
+                    let shared = if idx > 0
+                        && w.prefix_bidir_len.is_none()
+                        && let Some((first_lora, ref first_pfx)) = first_waiting_prefix
+                        && w.lora_id == first_lora
+                    {
+                        first_pfx
+                            .iter()
+                            .zip(&w.radix_key_tokens)
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                            / 16
+                    } else {
+                        0
+                    };
+                    need.saturating_sub(shared)
                 })
                 .sum();
             if first_two_pages <= engine.ranks[0].kv_pool.num_pages

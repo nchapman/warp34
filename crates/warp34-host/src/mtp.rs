@@ -1336,8 +1336,96 @@ impl Qwen3_5MtpRank {
         if src_page_start == dst_page_start || pages_to_copy == 0 {
             return Ok(());
         }
+        let step = src_page_start.abs_diff(dst_page_start);
+        // When an overlapping slot shift has a small `step` (e.g. shifting a 2,200-page
+        // 35K slot by 1..16 pages during dynamic slot repartitioning), the `step`-chunked
+        // loop issues thousands of tiny `cudaMemcpyAsync` calls. Stage each buffer through
+        // the idle `target.scratch_arena` in two bulk D2D copies instead.
+        if step < pages_to_copy && pages_to_copy > step.saturating_mul(4) {
+            let (scratch_ptr, scratch_bytes) = target.scratch_arena.remaining_workspace();
+            let total_pages = self.kv.num_pages.max(1);
+            let max_layer_bytes = self
+                .kv
+                .layers
+                .iter()
+                .map(|layer| {
+                    let k = pages_to_copy * (layer.layout.k_page_stride_bytes as usize);
+                    let v = pages_to_copy * (layer.layout.v_page_stride_bytes as usize);
+                    let r = layer
+                        .qsa_raw_k_buf
+                        .as_ref()
+                        .map_or(0, |b| pages_to_copy * (b.len_bytes / total_pages));
+                    let c = layer
+                        .qsa_comp_k_buf
+                        .as_ref()
+                        .map_or(0, |b| pages_to_copy * (b.len_bytes / total_pages));
+                    k.max(v).max(r).max(c)
+                })
+                .max()
+                .unwrap_or(0);
+            if scratch_ptr != 0 && max_layer_bytes > 0 && max_layer_bytes <= scratch_bytes {
+                target.device.make_current()?;
+                let staged_move =
+                    |buf_addr: u64, stride: usize, label: &'static str| -> Result<()> {
+                        let bytes = pages_to_copy * stride;
+                        let src = buf_addr + (src_page_start * stride) as u64;
+                        let dst = buf_addr + (dst_page_start * stride) as u64;
+                        crate::cuda::check_rc(
+                            // SAFETY: `scratch_ptr` has `scratch_bytes >= bytes` on `target.stream`
+                            // and is disjoint from `self.kv` buffers.
+                            unsafe {
+                                ffi::warp34_memcpy_d2d_async(
+                                    scratch_ptr as *mut _,
+                                    src as *const _,
+                                    bytes,
+                                    target.stream.handle,
+                                )
+                            },
+                            label,
+                        )?;
+                        crate::cuda::check_rc(
+                            // SAFETY: `dst` spans `bytes` inside the KV buffer and is disjoint from `scratch_ptr`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2d_async(
+                                    dst as *mut _,
+                                    scratch_ptr as *const _,
+                                    bytes,
+                                    target.stream.handle,
+                                )
+                            },
+                            label,
+                        )
+                    };
+                for layer in &self.kv.layers {
+                    staged_move(
+                        layer.k_buf.addr(),
+                        layer.layout.k_page_stride_bytes as usize,
+                        "MTP slot K staged copy",
+                    )?;
+                    staged_move(
+                        layer.v_buf.addr(),
+                        layer.layout.v_page_stride_bytes as usize,
+                        "MTP slot V staged copy",
+                    )?;
+                    if let Some(ref raw_buf) = layer.qsa_raw_k_buf {
+                        staged_move(
+                            raw_buf.addr(),
+                            raw_buf.len_bytes / total_pages,
+                            "MTP slot QSA raw K staged copy",
+                        )?;
+                    }
+                    if let Some(ref comp_buf) = layer.qsa_comp_k_buf {
+                        staged_move(
+                            comp_buf.addr(),
+                            comp_buf.len_bytes / total_pages,
+                            "MTP slot QSA comp K staged copy",
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         if dst_page_start < src_page_start {
-            let step = src_page_start - dst_page_start;
             let mut off = 0;
             while off < pages_to_copy {
                 let chunk = step.min(pages_to_copy - off);
@@ -1350,7 +1438,6 @@ impl Qwen3_5MtpRank {
                 off += chunk;
             }
         } else {
-            let step = dst_page_start - src_page_start;
             let mut end = pages_to_copy;
             while end > 0 {
                 let chunk = step.min(end);

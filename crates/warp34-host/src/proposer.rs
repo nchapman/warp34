@@ -47,9 +47,155 @@ enum Ranks {
     Mtp(Vec<Qwen3_5MtpRank>),
     DFlash(Vec<DFlash2Rank>),
 }
+/// Copy-on-write segmented byte buffer for proposer prefix feature memos.
+///
+/// A shared base prefix (`base` + `base_len`) is cloned in O(1) via `Arc::clone` when
+/// concurrent agents fork from the same warm prefix (eliminating multi-hundred-MB CPU
+/// `malloc` / page-fault / `memcpy` stalls), while newly appended decode/suffix bytes live
+/// in a small contiguous `tail` buffer that grows without ever reallocating the shared base.
+#[derive(Clone, Default)]
+struct MemoFeatures {
+    base: Option<std::sync::Arc<Vec<u8>>>,
+    base_len: usize,
+    tail: Vec<u8>,
+}
+
+impl MemoFeatures {
+    const PROMOTE_THRESHOLD_BYTES: usize = 256 * 1024;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_vec(v: Vec<u8>) -> Self {
+        if v.len() >= Self::PROMOTE_THRESHOLD_BYTES {
+            let base_len = v.len();
+            Self {
+                base: Some(std::sync::Arc::new(v)),
+                base_len,
+                tail: Vec::new(),
+            }
+        } else {
+            Self {
+                base: None,
+                base_len: 0,
+                tail: v,
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.base_len + self.tail.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.capacity()) + self.tail.capacity()
+    }
+
+    #[inline]
+    fn base_identity_and_cap(&self) -> Option<(usize, usize)> {
+        self.base
+            .as_ref()
+            .map(|b| (std::sync::Arc::as_ptr(b) as usize, b.capacity()))
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.base = None;
+        self.base_len = 0;
+        self.tail.clear();
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        if new_len <= self.base_len {
+            self.tail = Vec::new();
+            self.base_len = new_len;
+            if new_len == 0 {
+                self.base = None;
+            }
+        } else {
+            self.tail.truncate(new_len - self.base_len);
+        }
+    }
+
+    fn promote_to_shared(&mut self) {
+        if self.base.is_none() && self.tail.len() >= Self::PROMOTE_THRESHOLD_BYTES {
+            let v = std::mem::take(&mut self.tail);
+            self.base_len = v.len();
+            self.base = Some(std::sync::Arc::new(v));
+        }
+    }
+
+    fn clone_prefix(&mut self, n_bytes: usize) -> Self {
+        self.promote_to_shared();
+        self.clone_prefix_ro(n_bytes)
+    }
+
+    fn clone_prefix_ro(&self, n_bytes: usize) -> Self {
+        if n_bytes == 0 {
+            return Self::new();
+        }
+        if n_bytes <= self.base_len {
+            Self {
+                base: self.base.clone(),
+                base_len: n_bytes,
+                tail: Vec::new(),
+            }
+        } else {
+            let tail_take = n_bytes - self.base_len;
+            Self {
+                base: self.base.clone(),
+                base_len: self.base_len,
+                tail: self.tail[..tail_take].to_vec(),
+            }
+        }
+    }
+
+    fn grow_append(&mut self, new_len: usize, row_bytes: usize) {
+        debug_assert!(new_len >= self.base_len);
+        let tail_new = new_len - self.base_len;
+        if tail_new > self.tail.capacity() {
+            let chunk = MEMO_GROWTH_ROWS.saturating_mul(row_bytes.max(1));
+            let target_cap = tail_new.div_ceil(chunk).saturating_mul(chunk);
+            self.tail
+                .reserve_exact(target_cap.saturating_sub(self.tail.len()));
+        }
+        self.tail.resize(tail_new, 0);
+    }
+
+    #[inline]
+    fn tail_mut_from(&mut self, old_len: usize) -> &mut [u8] {
+        debug_assert!(old_len >= self.base_len);
+        &mut self.tail[old_len - self.base_len..]
+    }
+
+    fn slice_range(&self, start: usize, end: usize) -> std::borrow::Cow<'_, [u8]> {
+        if start >= end {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        if end <= self.base_len {
+            std::borrow::Cow::Borrowed(&self.base.as_ref().unwrap()[start..end])
+        } else if start >= self.base_len {
+            std::borrow::Cow::Borrowed(&self.tail[start - self.base_len..end - self.base_len])
+        } else {
+            let mut out = Vec::with_capacity(end - start);
+            out.extend_from_slice(&self.base.as_ref().unwrap()[start..self.base_len]);
+            out.extend_from_slice(&self.tail[..end - self.base_len]);
+            std::borrow::Cow::Owned(out)
+        }
+    }
+
+    fn to_vec_prefix(&self, n_bytes: usize) -> Vec<u8> {
+        self.slice_range(0, n_bytes).into_owned()
+    }
+}
+
 struct PrefixMemo {
     tokens: Vec<i32>,
-    features: Vec<u8>,
+    features: MemoFeatures,
 }
 struct MtpBatchSlot {
     tail: Vec<DeviceBuffer>,
@@ -129,13 +275,8 @@ pub(crate) fn memo_fits_budget(
     memo_fits_budget_limit(kind, cur_tokens, add_tokens, row_bytes, MEMO_BUDGET)
 }
 
-fn grow_memo_features(buf: &mut Vec<u8>, new_len: usize, row_bytes: usize) {
-    if new_len > buf.capacity() {
-        let chunk = MEMO_GROWTH_ROWS.saturating_mul(row_bytes.max(1));
-        let target_cap = new_len.div_ceil(chunk).saturating_mul(chunk);
-        buf.reserve_exact(target_cap.saturating_sub(buf.len()));
-    }
-    buf.resize(new_len, 0);
+fn grow_memo_features(buf: &mut MemoFeatures, new_len: usize, row_bytes: usize) {
+    buf.grow_append(new_len, row_bytes);
 }
 
 pub(crate) fn dflash_effective_valid_from(
@@ -186,10 +327,27 @@ pub(crate) fn dflash_slot_has_prefix_for_prompt(
     true
 }
 
-fn push_mtp_memo_with_budget(memos: &mut Vec<PrefixMemo>, memo: PrefixMemo, budget: usize) {
+/// Total unique host bytes retained by a collection of `PrefixMemo`s, counting each
+/// CoW-shared `Arc` base buffer at most once plus every memo's private `tail` capacity.
+fn memo_collection_bytes<'a>(memos: impl IntoIterator<Item = &'a PrefixMemo>) -> usize {
+    let mut seen_bases = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for m in memos {
+        if let Some((ptr, cap)) = m.features.base_identity_and_cap()
+            && seen_bases.insert(ptr)
+        {
+            total = total.saturating_add(cap);
+        }
+        total = total.saturating_add(m.features.tail.capacity());
+    }
+    total
+}
+
+fn push_mtp_memo_with_budget(memos: &mut Vec<PrefixMemo>, mut memo: PrefixMemo, budget: usize) {
     if memo.tokens.is_empty() {
         return;
     }
+    memo.features.promote_to_shared();
     memos.retain(|existing| {
         !(memo.tokens.starts_with(&existing.tokens)
             && memo.features.len() >= existing.features.len())
@@ -201,15 +359,13 @@ fn push_mtp_memo_with_budget(memos: &mut Vec<PrefixMemo>, memo: PrefixMemo, budg
         memos.push(existing);
         return;
     }
-    let mut total_bytes: usize = memos.iter().map(|m| m.features.capacity()).sum();
-    let incoming = memo.features.capacity();
     while !memos.is_empty()
-        && (memos.len() >= MAX_MEMO_ENTRIES || total_bytes.saturating_add(incoming) > budget)
+        && (memos.len() >= MAX_MEMO_ENTRIES
+            || memo_collection_bytes(memos.iter().chain(std::iter::once(&memo))) > budget)
     {
-        let removed = memos.remove(0);
-        total_bytes = total_bytes.saturating_sub(removed.features.capacity());
+        memos.remove(0);
     }
-    if incoming <= budget {
+    if memo.features.capacity() <= budget {
         memos.push(memo);
     }
 }
@@ -835,7 +991,7 @@ impl NativeProposer {
                 req_id,
                 PrefixMemo {
                     tokens: Vec::new(),
-                    features: Vec::new(),
+                    features: MemoFeatures::new(),
                 },
             );
             return;
@@ -852,31 +1008,24 @@ impl NativeProposer {
         ) {
             return;
         }
-        let active_plain_bytes: usize = self
-            .plain_memos
-            .values()
-            .map(|m| m.features.capacity())
-            .sum();
+        let active_plain_bytes = memo_collection_bytes(self.plain_memos.values());
         if active_plain_bytes.saturating_add(need_bytes) > self.memo_budget {
             return;
         }
-        let donor_src: Option<&[u8]> = self
+        let donor_features: Option<MemoFeatures> = self
             .memos
-            .iter()
+            .iter_mut()
             .rev()
-            .chain(self.current.iter())
+            .chain(self.current.iter_mut())
             .chain(
                 self.mtp_batch_slots
-                    .iter()
-                    .filter_map(|s| s.current.as_ref()),
+                    .iter_mut()
+                    .filter_map(|s| s.current.as_mut()),
             )
-            .chain(self.plain_memos.values())
+            .chain(self.plain_memos.values_mut())
             .find(|m| m.tokens.starts_with(prefix_tokens) && m.features.len() >= need_bytes)
-            .map(|m| &m.features[..need_bytes]);
-        if let Some(src_bytes) = donor_src {
-            let mut features = Vec::new();
-            grow_memo_features(&mut features, need_bytes, self.row_bytes);
-            features.copy_from_slice(src_bytes);
+            .map(|m| m.features.clone_prefix(need_bytes));
+        if let Some(features) = donor_features {
             self.plain_memos.insert(
                 req_id,
                 PrefixMemo {
@@ -906,15 +1055,16 @@ impl NativeProposer {
             self.plain_memos.remove(&req_id);
             return;
         }
-        let active_plain_bytes: usize = self
-            .plain_memos
-            .values()
-            .map(|m| m.features.capacity())
-            .sum();
+        let active_plain_bytes = memo_collection_bytes(self.plain_memos.values());
         let Some(memo) = self.plain_memos.get_mut(&req_id) else {
             return;
         };
-        let prev_cap = memo.features.capacity();
+        let prev_tail_cap = memo.features.tail.capacity();
+        let next_tail_len = memo
+            .features
+            .tail
+            .len()
+            .saturating_add(raw_hidden_bytes.len());
         if !memo_fits_budget_limit(
             SpeculativeKind::Mtp,
             memo.tokens.len(),
@@ -922,8 +1072,8 @@ impl NativeProposer {
             self.row_bytes,
             self.memo_budget,
         ) || active_plain_bytes
-            .saturating_sub(prev_cap)
-            .saturating_add(memo.features.len().saturating_add(raw_hidden_bytes.len()))
+            .saturating_sub(prev_tail_cap)
+            .saturating_add(next_tail_len)
             > self.memo_budget
         {
             self.plain_memos.remove(&req_id);
@@ -935,7 +1085,9 @@ impl NativeProposer {
             old_len + raw_hidden_bytes.len(),
             self.row_bytes,
         );
-        memo.features[old_len..].copy_from_slice(raw_hidden_bytes);
+        memo.features
+            .tail_mut_from(old_len)
+            .copy_from_slice(raw_hidden_bytes);
         memo.tokens.extend_from_slice(tokens);
     }
 
@@ -1043,16 +1195,13 @@ impl NativeProposer {
             if tokens.is_empty() {
                 continue;
             }
-            let active_plain_bytes: usize = self
-                .plain_memos
-                .values()
-                .map(|m| m.features.capacity())
-                .sum();
+            let active_plain_bytes = memo_collection_bytes(self.plain_memos.values());
             let Some(memo) = self.plain_memos.get_mut(&req_id) else {
                 continue;
             };
             let copy_bytes = tokens.len().saturating_mul(row_bytes);
-            let prev_cap = memo.features.capacity();
+            let prev_tail_cap = memo.features.tail.capacity();
+            let next_tail_len = memo.features.tail.len().saturating_add(copy_bytes);
             if !memo_fits_budget_limit(
                 SpeculativeKind::Mtp,
                 memo.tokens.len(),
@@ -1060,8 +1209,8 @@ impl NativeProposer {
                 row_bytes,
                 budget,
             ) || active_plain_bytes
-                .saturating_sub(prev_cap)
-                .saturating_add(memo.features.len().saturating_add(copy_bytes))
+                .saturating_sub(prev_tail_cap)
+                .saturating_add(next_tail_len)
                 > budget
             {
                 self.plain_memos.remove(&req_id);
@@ -1094,7 +1243,7 @@ impl NativeProposer {
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 stage_ptr,
-                                memo.features.as_mut_ptr().add(old_len + off),
+                                memo.features.tail_mut_from(old_len + off).as_mut_ptr(),
                                 take,
                             );
                         }
@@ -1102,11 +1251,11 @@ impl NativeProposer {
                     }
                 } else {
                     check_rc(
-                        // SAFETY: `memo.features[old_len..]` has `copy_bytes` bytes and we
+                        // SAFETY: `memo.features` tail has `copy_bytes` bytes and we
                         // synchronize `stream` before returning.
                         unsafe {
                             ffi::warp34_memcpy_d2h_async(
-                                memo.features.as_mut_ptr().add(old_len).cast(),
+                                memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                                 dev_base as *const std::ffi::c_void,
                                 copy_bytes,
                                 stream.handle,
@@ -1163,7 +1312,7 @@ impl NativeProposer {
                     .filter_map(|s| s.current.as_ref()),
             )
             .find(|m| m.tokens.starts_with(prefix_tokens) && m.features.len() >= need_bytes)
-            .map(|m| m.features[..need_bytes].to_vec())
+            .map(|m| m.features.to_vec_prefix(need_bytes))
     }
 
     /// Imports a shared speculative proposer prefix memo hydrated from [`crate::dp_prefix_pool::SharedDpPrefixPool`].
@@ -1181,7 +1330,7 @@ impl NativeProposer {
             &mut self.memos,
             PrefixMemo {
                 tokens: prefix_tokens.to_vec(),
-                features: features.to_vec(),
+                features: MemoFeatures::from_vec(features.to_vec()),
             },
             self.memo_budget,
         );
@@ -1254,7 +1403,7 @@ impl NativeProposer {
                     // synchronizes before returning to caller.
                     unsafe {
                         ffi::warp34_memcpy_d2h_async(
-                            memo.features[old_len..].as_mut_ptr().cast(),
+                            memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                             feature0_ptr as *const _,
                             len_bytes,
                             t0.stream.handle,
@@ -1287,7 +1436,7 @@ impl NativeProposer {
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     pinned.host_ptr.cast::<u8>(),
-                    memo.features.as_mut_ptr().add(old_len),
+                    memo.features.tail_mut_from(old_len).as_mut_ptr(),
                     len_bytes,
                 );
             }
@@ -1308,7 +1457,7 @@ impl NativeProposer {
     fn replay_dflash_memo_window(
         rs: &mut [DFlash2Rank],
         engine: &Qwen3_5Engine,
-        features: &[u8],
+        features: &MemoFeatures,
         start_tok: usize,
         n: usize,
         row_bytes: usize,
@@ -1328,14 +1477,14 @@ impl NativeProposer {
             let c1 = (c0 + step).min(n);
             let chunk_rows = c1 - c0;
             let skip_sliding = sliding_keep_from > 0 && c1 <= sliding_keep_from;
-            let bytes = &features[c0 * row_bytes..c1 * row_bytes];
+            let bytes = features.slice_range(c0 * row_bytes, c1 * row_bytes);
             let mut ptrs = Vec::with_capacity(engine.tp_size);
             for t in &engine.ranks {
                 let stage = t
                     .tap_aux_bf16
                     .as_ref()
                     .ok_or_else(|| loader_err("missing target feature capture"))?;
-                stage.copy_from_host(bytes, &t.stream)?;
+                stage.copy_from_host(&bytes, &t.stream)?;
                 ptrs.push(stage.addr());
             }
             crate::coordinated::run_tp_closures(
@@ -1360,7 +1509,7 @@ impl NativeProposer {
         memos: &mut Vec<PrefixMemo>,
         tokens: &[i32],
         need_bytes: usize,
-        row_bytes: usize,
+        _row_bytes: usize,
         memo_budget: usize,
     ) -> PrefixMemo {
         let n = tokens.len();
@@ -1374,9 +1523,7 @@ impl NativeProposer {
                 memo.features.truncate(need_bytes);
                 return memo;
             }
-            let mut f = Vec::new();
-            grow_memo_features(&mut f, need_bytes, row_bytes);
-            f.copy_from_slice(&memo.features[..need_bytes]);
+            let f = memo.features.clone_prefix(need_bytes);
             push_mtp_memo_with_budget(memos, memo, memo_budget);
             PrefixMemo {
                 tokens: tokens.to_vec(),
@@ -1385,7 +1532,7 @@ impl NativeProposer {
         } else {
             PrefixMemo {
                 tokens: tokens.to_vec(),
-                features: vec![],
+                features: MemoFeatures::new(),
             }
         }
     }
@@ -1394,7 +1541,7 @@ impl NativeProposer {
     fn replay_dflash_sliding_only_window(
         rs: &mut [DFlash2Rank],
         engine: &Qwen3_5Engine,
-        features: &[u8],
+        features: &MemoFeatures,
         start_tok: usize,
         n: usize,
         row_bytes: usize,
@@ -1411,14 +1558,14 @@ impl NativeProposer {
         for c0 in (start_tok..n).step_by(step) {
             let c1 = (c0 + step).min(n);
             let chunk_rows = c1 - c0;
-            let bytes = &features[c0 * row_bytes..c1 * row_bytes];
+            let bytes = features.slice_range(c0 * row_bytes, c1 * row_bytes);
             let mut ptrs = Vec::with_capacity(engine.tp_size);
             for t in &engine.ranks {
                 let stage = t
                     .tap_aux_bf16
                     .as_ref()
                     .ok_or_else(|| loader_err("missing target feature capture"))?;
-                stage.copy_from_host(bytes, &t.stream)?;
+                stage.copy_from_host(&bytes, &t.stream)?;
                 ptrs.push(stage.addr());
             }
             crate::coordinated::run_tp_closures(
@@ -1451,14 +1598,12 @@ impl NativeProposer {
             .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_dflash_bytes)
             && let Some(donor_memo) = self
                 .mtp_batch_slots
-                .iter()
-                .filter_map(|s| s.current.as_ref())
-                .chain(self.plain_memos.values())
+                .iter_mut()
+                .filter_map(|s| s.current.as_mut())
+                .chain(self.plain_memos.values_mut())
                 .find(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_dflash_bytes)
         {
-            let mut f = Vec::new();
-            grow_memo_features(&mut f, need_dflash_bytes, self.row_bytes);
-            f.copy_from_slice(&donor_memo.features[..need_dflash_bytes]);
+            let f = donor_memo.features.clone_prefix(need_dflash_bytes);
             push_mtp_memo_with_budget(
                 &mut self.memos,
                 PrefixMemo {
@@ -1637,9 +1782,7 @@ impl NativeProposer {
                 memo.features.truncate(need_dflash_bytes);
                 self.current = Some(memo);
             } else {
-                let mut f = Vec::new();
-                grow_memo_features(&mut f, need_dflash_bytes, self.row_bytes);
-                f.copy_from_slice(&memo.features[..need_dflash_bytes]);
+                let f = memo.features.clone_prefix(need_dflash_bytes);
                 push_mtp_memo_with_budget(&mut self.memos, memo, self.memo_budget);
                 self.current = Some(PrefixMemo {
                     tokens: tokens.to_vec(),
@@ -1656,7 +1799,7 @@ impl NativeProposer {
             self.resident_sliding_valid_from = n;
             self.current = Some(PrefixMemo {
                 tokens: tokens.to_vec(),
-                features: vec![],
+                features: MemoFeatures::new(),
             });
         } else {
             return Err(loader_err("missing DFlash2 resident prefix"));
@@ -1673,7 +1816,7 @@ impl NativeProposer {
             self.reset()?;
             self.current = Some(PrefixMemo {
                 tokens: vec![],
-                features: vec![],
+                features: MemoFeatures::new(),
             });
             return Ok(());
         }
@@ -1712,15 +1855,13 @@ impl NativeProposer {
             .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_mtp_bytes)
             && let Some(donor_memo) = self
                 .mtp_batch_slots
-                .iter()
-                .filter_map(|s| s.current.as_ref())
-                .chain(self.plain_memos.values())
+                .iter_mut()
+                .filter_map(|s| s.current.as_mut())
+                .chain(self.plain_memos.values_mut())
                 .find(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_mtp_bytes)
         {
             let n = tokens.len();
-            let mut f = Vec::new();
-            grow_memo_features(&mut f, n * self.row_bytes, self.row_bytes);
-            f.copy_from_slice(&donor_memo.features[..n * self.row_bytes]);
+            let f = donor_memo.features.clone_prefix(n * self.row_bytes);
             push_mtp_memo_with_budget(
                 &mut self.memos,
                 PrefixMemo {
@@ -1748,10 +1889,12 @@ impl NativeProposer {
                     }
                 }
                 Ranks::Mtp(rs) => {
-                    let tail_bytes = &memo.features[(n - 1) * self.row_bytes..n * self.row_bytes];
+                    let tail_bytes = memo
+                        .features
+                        .slice_range((n - 1) * self.row_bytes, n * self.row_bytes);
                     for ((r, t), tail) in rs.iter_mut().zip(&engine.ranks).zip(&self.tail) {
                         r.truncate(n - 1)?;
-                        tail.copy_from_host(tail_bytes, &t.stream)?;
+                        tail.copy_from_host(&tail_bytes, &t.stream)?;
                     }
                 }
             }
@@ -1776,12 +1919,9 @@ impl NativeProposer {
                 let features = if matches!(self.ranks, Ranks::Mtp(_))
                     && memo.features.len() >= n * self.row_bytes
                 {
-                    let mut f = Vec::new();
-                    grow_memo_features(&mut f, n * self.row_bytes, self.row_bytes);
-                    f.copy_from_slice(&memo.features[..n * self.row_bytes]);
-                    f
+                    memo.features.clone_prefix(n * self.row_bytes)
                 } else {
-                    vec![]
+                    MemoFeatures::new()
                 };
                 push_mtp_memo_with_budget(&mut self.memos, memo, self.memo_budget);
                 self.current = Some(PrefixMemo {
@@ -1808,14 +1948,16 @@ impl NativeProposer {
         let result = (|| {
             for start in (start_tok..tokens.len()).step_by(step) {
                 let end = (start + step).min(tokens.len());
-                let bytes = &memo.features[start * self.row_bytes..end * self.row_bytes];
+                let bytes = memo
+                    .features
+                    .slice_range(start * self.row_bytes, end * self.row_bytes);
                 let mut pointers = Vec::with_capacity(engine.tp_size);
                 for t in &engine.ranks {
                     let stage = t
                         .last_final_hidden_f16
                         .as_ref()
                         .ok_or_else(|| loader_err("missing target feature capture"))?;
-                    stage.copy_from_host(bytes, &t.stream)?;
+                    stage.copy_from_host(&bytes, &t.stream)?;
                     pointers.push(stage.addr());
                 }
                 self.ingest(engine, &tokens[start..end], &pointers)?;
@@ -1839,10 +1981,7 @@ impl NativeProposer {
         } else {
             let restored_features = if result.is_ok() {
                 let prefix_bytes = tokens.len() * self.row_bytes;
-                let mut f = Vec::new();
-                grow_memo_features(&mut f, prefix_bytes, self.row_bytes);
-                f.copy_from_slice(&memo.features[..prefix_bytes]);
-                Some(f)
+                Some(memo.features.clone_prefix(prefix_bytes))
             } else {
                 None
             };
@@ -1863,7 +2002,7 @@ impl NativeProposer {
         &mut self,
         engine: &Qwen3_5Engine,
         tokens: &[i32],
-        memo_features: &[u8],
+        memo_features: &MemoFeatures,
     ) -> Result<usize> {
         if let Ranks::Mtp(rs) = &mut self.ranks {
             let self_lcp = self
@@ -1905,11 +2044,11 @@ impl NativeProposer {
                 .take_while(|(a, b)| a == b)
                 .count();
             if reuse_lcp >= 16 {
-                let tail_bytes =
-                    &memo_features[(reuse_lcp - 1) * self.row_bytes..reuse_lcp * self.row_bytes];
+                let tail_bytes = memo_features
+                    .slice_range((reuse_lcp - 1) * self.row_bytes, reuse_lcp * self.row_bytes);
                 for ((r, t), tail) in rs.iter_mut().zip(&engine.ranks).zip(&self.tail) {
                     r.truncate(reuse_lcp - 1)?;
-                    tail.copy_from_host(tail_bytes, &t.stream)?;
+                    tail.copy_from_host(&tail_bytes, &t.stream)?;
                 }
                 self.resident_tokens.truncate(reuse_lcp);
                 self.processed = reuse_lcp;
@@ -2028,7 +2167,10 @@ impl NativeProposer {
                                     // synchronized immediately below before `scratch.reset()`.
                                     unsafe {
                                         ffi::warp34_memcpy_d2h_async(
-                                            memo.features[dst_off..].as_mut_ptr().cast(),
+                                            memo.features
+                                                .tail_mut_from(dst_off)
+                                                .as_mut_ptr()
+                                                .cast(),
                                             ctx_ptr as *const _,
                                             take * row_bytes,
                                             t0.stream.handle,
@@ -2185,7 +2327,7 @@ impl NativeProposer {
                     // rank 0's stream is synchronized before ingest returns below.
                     unsafe {
                         ffi::warp34_memcpy_d2h_async(
-                            memo.features[old_len..].as_mut_ptr().cast(),
+                            memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                             features[0] as *const _,
                             len_bytes,
                             t0.stream.handle,
@@ -2250,7 +2392,10 @@ impl NativeProposer {
                                     // synchronized immediately below.
                                     unsafe {
                                         ffi::warp34_memcpy_d2h_async(
-                                            memo.features[old_len..].as_mut_ptr().cast(),
+                                            memo.features
+                                                .tail_mut_from(old_len)
+                                                .as_mut_ptr()
+                                                .cast(),
                                             ctx_ptr as *const _,
                                             len_bytes,
                                             t0.stream.handle,
@@ -2359,7 +2504,7 @@ impl NativeProposer {
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     pinned.host_ptr.cast::<u8>(),
-                    memo.features.as_mut_ptr().add(old_len),
+                    memo.features.tail_mut_from(old_len).as_mut_ptr(),
                     len_bytes,
                 );
             }
@@ -2614,7 +2759,7 @@ impl NativeProposer {
                             // rank 0's stream is synchronized before ingest_and_propose returns below.
                             unsafe {
                                 ffi::warp34_memcpy_d2h_async(
-                                    memo.features[old_len..].as_mut_ptr().cast(),
+                                    memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                                     features[0] as *const _,
                                     len_bytes,
                                     t0.stream.handle,
@@ -2815,7 +2960,7 @@ impl NativeProposer {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             pinned.host_ptr.cast::<u8>(),
-                            memo.features.as_mut_ptr().add(old_len),
+                            memo.features.tail_mut_from(old_len).as_mut_ptr(),
                             len_bytes,
                         );
                     }
@@ -3016,7 +3161,7 @@ impl NativeProposer {
                     // SAFETY: memo.features[old_len..] spans len_bytes and stays live until sync.
                     unsafe {
                         ffi::warp34_memcpy_d2h_async(
-                            memo.features[old_len..].as_mut_ptr().cast(),
+                            memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                             src as *const _,
                             len_bytes,
                             t0.stream.handle,
@@ -3054,7 +3199,7 @@ impl NativeProposer {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 pinned_ptr.add(pinned_off),
-                                memo.features.as_mut_ptr().add(old_len),
+                                memo.features.tail_mut_from(old_len).as_mut_ptr(),
                                 len_bytes,
                             );
                         }
@@ -3139,7 +3284,7 @@ impl NativeProposer {
                 // SAFETY: memo.features[old_len..] spans len_bytes and stays live until sync.
                 unsafe {
                     ffi::warp34_memcpy_d2h_async(
-                        memo.features[old_len..].as_mut_ptr().cast(),
+                        memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
                         ctx_ptr as *const _,
                         len_bytes,
                         t0.stream.handle,
@@ -4123,8 +4268,9 @@ mod tests {
     #[test]
     fn mtp_memo_growth_bounds_slack_and_deduplicates_prefixes() {
         let row_bytes = 10_240;
-        let mut buf = vec![1u8; 10_000 * row_bytes];
-        buf.shrink_to_fit();
+        let mut raw = vec![1u8; 10_000 * row_bytes];
+        raw.shrink_to_fit();
+        let mut buf = MemoFeatures::from_vec(raw);
         // Appending 128 new SWE tool-observation tokens must grow by at most one 512-row
         // (~5 MiB) chunk rather than doubling a 100 MiB buffer to 200 MiB.
         grow_memo_features(&mut buf, 10_128 * row_bytes, row_bytes);
@@ -4137,7 +4283,7 @@ mod tests {
         );
 
         let mut memos = Vec::new();
-        let mut m1_feat = Vec::new();
+        let mut m1_feat = MemoFeatures::new();
         grow_memo_features(&mut m1_feat, 512, 16);
         let expected_cap = m1_feat.capacity();
         push_mtp_memo(
@@ -4155,7 +4301,7 @@ mod tests {
             &mut memos,
             PrefixMemo {
                 tokens: vec![1, 2, 3, 4, 5],
-                features: vec![7; 1024],
+                features: MemoFeatures::from_vec(vec![7; 1024]),
             },
         );
         assert_eq!(memos.len(), 1);
@@ -4166,7 +4312,7 @@ mod tests {
             &mut memos,
             PrefixMemo {
                 tokens: vec![1, 2, 3, 4, 5],
-                features: vec![],
+                features: MemoFeatures::new(),
             },
         );
         assert_eq!(memos.len(), 1);
@@ -4390,7 +4536,7 @@ mod tests {
         let agent_a_feats = vec![0x5Au8; 4200 * row_bytes];
         let mut memos = vec![PrefixMemo {
             tokens: agent_a_tokens.clone(),
-            features: agent_a_feats.clone(),
+            features: MemoFeatures::from_vec(agent_a_feats.clone()),
         }];
 
         // New Agent B arrives restoring the 4,096-token shared harness (4200 - 4096 = 104 < 256).
@@ -4421,7 +4567,7 @@ mod tests {
         let long_a: Vec<i32> = (0..5150).collect();
         memos = vec![PrefixMemo {
             tokens: long_a.clone(),
-            features: vec![0x3Cu8; 5150 * row_bytes],
+            features: MemoFeatures::from_vec(vec![0x3Cu8; 5150 * row_bytes]),
         }];
         let moved = NativeProposer::clone_aligned_memo_prefix(
             &mut memos,
@@ -4469,5 +4615,59 @@ mod tests {
         let floor_b = dflash_effective_valid_from(2100, repair_start_b, sliding_ring_pages);
         assert_eq!(floor_b, 48);
         assert!(floor_b > 0);
+    }
+
+    #[test]
+    fn memo_features_cow_shares_base_prefix_across_concurrent_agents() {
+        let row_bytes = 1024;
+        let base_rows = 512; // 512 KiB >= PROMOTE_THRESHOLD_BYTES (256 KiB)
+        let base_bytes = base_rows * row_bytes;
+        let mut parent = MemoFeatures::new();
+        parent.grow_append(base_bytes, row_bytes);
+        for (i, b) in parent.tail_mut_from(0).iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        // Cloning 8 concurrent agents promotes `parent` to an Arc base with O(1) sharing.
+        let mut agents: Vec<MemoFeatures> =
+            (0..8).map(|_| parent.clone_prefix(base_bytes)).collect();
+        let parent_ptr = parent.base.as_ref().expect("promoted to Arc").as_ptr();
+        for (idx, a) in agents.iter_mut().enumerate() {
+            assert_eq!(a.base.as_ref().expect("shared Arc").as_ptr(), parent_ptr);
+            assert_eq!(a.len(), base_bytes);
+            assert!(a.capacity() >= base_bytes);
+            // Appending per-agent decode tokens touches only `tail`, never the shared base.
+            let old = a.len();
+            a.grow_append(old + 2 * row_bytes, row_bytes);
+            a.tail_mut_from(old).fill((idx + 1) as u8);
+            assert_eq!(a.base.as_ref().unwrap().as_ptr(), parent_ptr);
+            // Cross-boundary `slice_range` reads base + tail seamlessly.
+            let cross = a.slice_range(base_bytes - 4, base_bytes + 4);
+            assert_eq!(
+                &cross[..4],
+                &parent.slice_range(base_bytes - 4, base_bytes)[..]
+            );
+            assert_eq!(&cross[4..], &[(idx + 1) as u8; 4]);
+            // Truncating back into `base` drops `tail` without cloning `base`.
+            a.truncate(base_bytes - 16);
+            assert_eq!(a.len(), base_bytes - 16);
+            assert!(a.tail.is_empty());
+        }
+        // Collection accounting counts the shared Arc base exactly once across all 8 agents.
+        let mut memos = Vec::new();
+        for (idx, feat) in agents.into_iter().enumerate() {
+            push_mtp_memo_with_budget(
+                &mut memos,
+                PrefixMemo {
+                    tokens: vec![idx as i32; base_rows],
+                    features: feat,
+                },
+                base_bytes * 2,
+            );
+        }
+        assert_eq!(memos.len(), 8);
+        assert_eq!(
+            memo_collection_bytes(memos.iter()),
+            parent.base.as_ref().unwrap().capacity()
+        );
     }
 }

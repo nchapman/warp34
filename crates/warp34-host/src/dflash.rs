@@ -2207,8 +2207,71 @@ impl DFlash2Rank {
         if src_page_start == dst_page_start || pages_to_copy == 0 {
             return Ok(());
         }
+        let step = src_page_start.abs_diff(dst_page_start);
+        // Stage small-step overlapping relocations through idle `t.scratch_arena` in two
+        // bulk D2D copies per layer instead of thousands of tiny `cudaMemcpyAsync` calls.
+        if step < pages_to_copy && pages_to_copy > step.saturating_mul(4) {
+            let (scratch_ptr, scratch_bytes) = t.scratch_arena.remaining_workspace();
+            let max_layer_bytes = self
+                .kv
+                .layers
+                .iter()
+                .map(|layer| {
+                    let k = pages_to_copy * (layer.layout.k_page_stride_bytes as usize);
+                    let v = pages_to_copy * (layer.layout.v_page_stride_bytes as usize);
+                    k.max(v)
+                })
+                .max()
+                .unwrap_or(0);
+            if scratch_ptr != 0 && max_layer_bytes > 0 && max_layer_bytes <= scratch_bytes {
+                t.device.make_current()?;
+                let staged_move =
+                    |buf_addr: u64, stride: usize, label: &'static str| -> Result<()> {
+                        let bytes = pages_to_copy * stride;
+                        let src = buf_addr + (src_page_start * stride) as u64;
+                        let dst = buf_addr + (dst_page_start * stride) as u64;
+                        check_rc(
+                            // SAFETY: `scratch_ptr` has `scratch_bytes >= bytes` on `t.stream`
+                            // and is disjoint from `self.kv` buffers.
+                            unsafe {
+                                ffi::warp34_memcpy_d2d_async(
+                                    scratch_ptr as *mut _,
+                                    src as *const _,
+                                    bytes,
+                                    t.stream.handle,
+                                )
+                            },
+                            label,
+                        )?;
+                        check_rc(
+                            // SAFETY: `dst` spans `bytes` inside the KV buffer and is disjoint from `scratch_ptr`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2d_async(
+                                    dst as *mut _,
+                                    scratch_ptr as *const _,
+                                    bytes,
+                                    t.stream.handle,
+                                )
+                            },
+                            label,
+                        )
+                    };
+                for layer in &self.kv.layers {
+                    staged_move(
+                        layer.k_buf.addr(),
+                        layer.layout.k_page_stride_bytes as usize,
+                        "DFlash2 slot K staged relocate",
+                    )?;
+                    staged_move(
+                        layer.v_buf.addr(),
+                        layer.layout.v_page_stride_bytes as usize,
+                        "DFlash2 slot V staged relocate",
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         if dst_page_start < src_page_start {
-            let step = src_page_start - dst_page_start;
             let mut off = 0;
             while off < pages_to_copy {
                 let chunk = step.min(pages_to_copy - off);
@@ -2221,7 +2284,6 @@ impl DFlash2Rank {
                 off += chunk;
             }
         } else {
-            let step = dst_page_start - src_page_start;
             let mut end = pages_to_copy;
             while end > 0 {
                 let chunk = step.min(end);
