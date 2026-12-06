@@ -2610,6 +2610,8 @@ __global__ void __launch_bounds__(128, 4) qsa_sparse_paged_attn_mma_gqa8_f16_ker
         acc0[nt] = 0.0f;
         acc1[nt] = 0.0f;
     }
+    float m_running = -FLT_MAX;
+    float d_running = 0.0f;
 
     const int total_tiles = (t_total + 15) >> 4;
     const int tiles_per_split =
@@ -2708,8 +2710,8 @@ __global__ void __launch_bounds__(128, 4) qsa_sparse_paged_attn_mma_gqa8_f16_ker
                 m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off, 16));
             }
             const bool active = (sm_h < full_gqa) && (m_tile != -FLT_MAX);
-            const float m_old = active ? smem.loop.m[sm_h] : -FLT_MAX;
-            const float m_new = active ? fmaxf(m_old, m_tile) : -FLT_MAX;
+            const float m_old = m_running;
+            const float m_new = active ? fmaxf(m_old, m_tile) : m_old;
             const float pv = (active && t_valid) ? __expf(sc - m_new) : 0.0f;
             smem.loop.p[sm_h][sm_t] = __float2half(pv);
             float d_tile = pv;
@@ -2717,15 +2719,14 @@ __global__ void __launch_bounds__(128, 4) qsa_sparse_paged_attn_mma_gqa8_f16_ker
             for (int off = 8; off >= 1; off >>= 1) {
                 d_tile += __shfl_xor_sync(0xffffffffu, d_tile, off, 16);
             }
+            const float alpha =
+                active ? ((m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new)) : 1.0f;
+            if (active) {
+                m_running = m_new;
+                d_running = d_running * alpha + d_tile;
+            }
             if (sm_t == 0) {
-                if (active) {
-                    const float alpha = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new);
-                    smem.loop.alpha[sm_h] = alpha;
-                    smem.loop.m[sm_h] = m_new;
-                    smem.loop.d[sm_h] = smem.loop.d[sm_h] * alpha + d_tile;
-                } else {
-                    smem.loop.alpha[sm_h] = 1.0f;
-                }
+                smem.loop.alpha[sm_h] = alpha;
             }
         }
 
@@ -2772,6 +2773,12 @@ __global__ void __launch_bounds__(128, 4) qsa_sparse_paged_attn_mma_gqa8_f16_ker
         }
         __syncthreads();
     }
+
+    if (sm_t == 0) {
+        smem.loop.m[sm_h] = m_running;
+        smem.loop.d[sm_h] = d_running;
+    }
+    __syncthreads();
 
     if (num_splits > 1) {
         if (tid < full_gqa) {
