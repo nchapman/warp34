@@ -2467,6 +2467,390 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_paged_attn_mma_f16_kernel(
     }
 }
 
+// High-occupancy `GQA <= 8` specialization of `qsa_sparse_paged_attn_mma_f16_kernel` (Qwen4-35B:
+// `full_gqa = 8`). Keeps `Q` permanently in 8 registers/thread (freeing `smem.q` completely),
+// halves `acc` registers (`acc[8][2]`), halves `smem` (`21.5 KiB -> 10.8 KiB` for 4 CTAs/SM),
+// hoists 4-token group page lookups once per warp per tile, and runs 128-thread parallel online
+// softmax (1 thread per `(q_head, kv_tok)` with 16-lane butterfly reductions).
+template <bool APPLY_HAD64 = false>
+__global__ void __launch_bounds__(128, 4) qsa_sparse_paged_attn_mma_gqa8_f16_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ gate,
+    warp34_kv_layer_layout kv_layout,
+    const int32_t* __restrict__ selected_phys_blocks,
+    const int32_t* __restrict__ selected_logical_blocks,
+    const int32_t* __restrict__ num_selected_blocks,
+    const int32_t* __restrict__ token_seq_pos,
+    const uint8_t* __restrict__ valid_token_mask,
+    __half* __restrict__ out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_d,
+    float* __restrict__ partial_acc,
+    int num_tokens,
+    int local_q_heads,
+    int select_k_blocks,
+    int num_splits,
+    float sm_scale) {
+    const int tok = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int split_idx = blockIdx.z;
+    if (tok >= num_tokens || kv_head >= kv_layout.local_kv_heads || split_idx >= num_splits) return;
+    const int full_gqa = local_q_heads / kv_layout.local_kv_heads;
+    const int q_head_base = kv_head * full_gqa;
+
+    if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) {
+        if (num_splits > 1) {
+            if (threadIdx.x < full_gqa) {
+                const size_t slot =
+                    ((size_t)tok * local_q_heads + (q_head_base + threadIdx.x)) * num_splits +
+                    split_idx;
+                partial_m[slot] = -FLT_MAX;
+                partial_d[slot] = 0.0f;
+            }
+        } else {
+            for (int h = 0; h < full_gqa; ++h) {
+                __half* dst_head = out + ((size_t)tok * local_q_heads + (q_head_base + h)) * 256;
+                for (int d = threadIdx.x; d < 256; d += blockDim.x) {
+                    dst_head[d] = __float2half(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int k_warp_base = wid * 64;
+    const int n_warp_base = wid * 64;
+
+    union __align__(16) QsaMmaGqa8Smem {
+        __half q_init[8][256];
+        struct {
+            __half kv[16][264];
+            float score_part[4][8][16];
+            __half p[8][16];
+            float m[8];
+            float d[8];
+            float alpha[8];
+            uint8_t valid[16];
+        } loop;
+        float out_f32[8][260];
+    };
+    __shared__ QsaMmaGqa8Smem smem;
+
+    // Load & WHT-256 Q[0..full_gqa-1] into `smem.q_init`, then hoist into 8 registers/thread.
+    for (int h = wid; h < 8; h += 4) {
+        if (h < full_gqa) {
+            const int q_head = q_head_base + h;
+            const __half* q_head_ptr = q + ((size_t)tok * local_q_heads + q_head) * 256;
+            float q_reg[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int col = lane + 32 * j;
+                q_reg[j] = __half2float(q_head_ptr[col]);
+                if (kv_layout.k_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+                    q_reg[j] *= kTq4Signs256[col];
+                }
+            }
+            if (kv_layout.k_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+                qsa_wht256_warp(q_reg, lane);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                smem.q_init[h][lane + 32 * j] = __float2half(q_reg[j]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                smem.q_init[h][lane + 32 * j] = __float2half(0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t qa0[4], qa2[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int k0 = k_warp_base + ks * 16;
+        qa0[ks] = *reinterpret_cast<const uint32_t*>(&smem.q_init[g][k0 + t4 * 2]);
+        qa2[ks] = *reinterpret_cast<const uint32_t*>(&smem.q_init[g][k0 + t4 * 2 + 8]);
+    }
+    __syncthreads();
+
+    if (tid < 8) {
+        smem.loop.m[tid] = -FLT_MAX;
+        smem.loop.d[tid] = 0.0f;
+        smem.loop.alpha[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    const int n_sel = num_selected_blocks[tok];
+    const int seq_pos = token_seq_pos[tok];
+    const int t_total = n_sel * 4;
+    const int groups_per_page = kv_layout.block_size >> 2;
+    const bool gpp_pow2 = (groups_per_page > 0) && ((groups_per_page & (groups_per_page - 1)) == 0);
+    const int gpp_shift = gpp_pow2 ? (__ffs(groups_per_page) - 1) : 0;
+    const int gpp_mask = groups_per_page - 1;
+    const float tq4_lut = kTq4D256Centroids[lane & 15];
+
+    const int32_t* tok_phys = selected_phys_blocks + (size_t)tok * select_k_blocks;
+    const int32_t* tok_log = selected_logical_blocks + (size_t)tok * select_k_blocks;
+    const uint8_t* k_base = reinterpret_cast<const uint8_t*>((uintptr_t)kv_layout.k_base) +
+                            (size_t)kv_head * kv_layout.k_head_stride_bytes;
+    const uint8_t* v_base = reinterpret_cast<const uint8_t*>((uintptr_t)kv_layout.v_base) +
+                            (size_t)kv_head * kv_layout.v_head_stride_bytes;
+
+    // Only rows 0..7 are active (`acc[nt][0..1]`), halving accumulator register pressure.
+    float acc0[8], acc1[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        acc0[nt] = 0.0f;
+        acc1[nt] = 0.0f;
+    }
+
+    const int total_tiles = (t_total + 15) >> 4;
+    const int tiles_per_split =
+        (num_splits > 1) ? ((total_tiles + num_splits - 1) / num_splits) : total_tiles;
+    const int t_start = (num_splits > 1) ? (split_idx * tiles_per_split * 16) : 0;
+    const int t_end_raw = t_start + tiles_per_split * 16;
+    const int t_end = (t_end_raw < t_total) ? t_end_raw : t_total;
+
+    const int sm_h = tid >> 4;   // 0..7 (for 128-thread parallel online softmax)
+    const int sm_t = tid & 15;   // 0..15
+
+    for (int tile_t = t_start; tile_t < t_end; tile_t += 16) {
+        // 1. Hoist 4-token group page lookup ONCE per warp, then dequantize 4 K tokens.
+        const int grp_idx = (tile_t >> 2) + wid;
+        const bool grp_in_range = (grp_idx < n_sel);
+        const int32_t phys_grp = grp_in_range ? tok_phys[grp_idx] : -1;
+        const int32_t log_grp = grp_in_range ? tok_log[grp_idx] : 0;
+        const bool grp_valid = (phys_grp >= 0);
+        const int32_t phys_page =
+            grp_valid ? (gpp_pow2 ? (phys_grp >> gpp_shift) : (phys_grp / groups_per_page)) : 0;
+        const int page_off_base =
+            grp_valid ? ((gpp_pow2 ? (phys_grp & gpp_mask) : (phys_grp % groups_per_page)) * 4) : 0;
+        const int kv_pos_base = log_grp * 4;
+        const uint8_t* k_page_ptr =
+            k_base + (size_t)phys_page * kv_layout.k_page_stride_bytes +
+            (size_t)page_off_base * kv_layout.k_token_stride_bytes;
+        const uint8_t* v_page_ptr =
+            v_base + (size_t)phys_page * kv_layout.v_page_stride_bytes +
+            (size_t)page_off_base * kv_layout.v_token_stride_bytes;
+
+        uint32_t valid_mask = 0u;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int local_t = wid * 4 + s;
+            const bool ok = grp_valid && (kv_pos_base + s <= seq_pos);
+            if (ok) valid_mask |= (1u << s);
+            if (lane == 0) {
+                smem.loop.valid[local_t] = ok ? 1u : 0u;
+            }
+            if (ok) {
+                qsa_dequant_kv_row_to_smem_warp(
+                    k_page_ptr + (size_t)s * kv_layout.k_token_stride_bytes,
+                    smem.loop.kv[local_t],
+                    kv_layout.k_format,
+                    tq4_lut,
+                    lane);
+            } else {
+                *reinterpret_cast<uint4*>(smem.loop.kv[local_t] + lane * 8) =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 2. Q @ K^T (8x64 @ 64x16 per warp) from register-resident Q (`qa0`, `qa2`).
+        float s0_0 = 0.0f, s0_1 = 0.0f, dmy0 = 0.0f, dmy1 = 0.0f;
+        float s1_0 = 0.0f, s1_1 = 0.0f, dmy2 = 0.0f, dmy3 = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = k_warp_base + ks * 16;
+            const uint32_t b0_0 =
+                *reinterpret_cast<const uint32_t*>(&smem.loop.kv[g][k0 + t4 * 2]);
+            const uint32_t b1_0 =
+                *reinterpret_cast<const uint32_t*>(&smem.loop.kv[g][k0 + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f32_f16(
+                s0_0, s0_1, dmy0, dmy1, qa0[ks], 0u, qa2[ks], 0u, b0_0, b1_0,
+                s0_0, s0_1, dmy0, dmy1);
+
+            const uint32_t b0_1 =
+                *reinterpret_cast<const uint32_t*>(&smem.loop.kv[g + 8][k0 + t4 * 2]);
+            const uint32_t b1_1 =
+                *reinterpret_cast<const uint32_t*>(&smem.loop.kv[g + 8][k0 + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f32_f16(
+                s1_0, s1_1, dmy2, dmy3, qa0[ks], 0u, qa2[ks], 0u, b0_1, b1_1,
+                s1_0, s1_1, dmy2, dmy3);
+        }
+
+        smem.loop.score_part[wid][g][t4 * 2] = s0_0;
+        smem.loop.score_part[wid][g][t4 * 2 + 1] = s0_1;
+        smem.loop.score_part[wid][g][8 + t4 * 2] = s1_0;
+        smem.loop.score_part[wid][g][8 + t4 * 2 + 1] = s1_1;
+        __syncthreads();
+
+        // 3. 128-thread parallel online softmax (1 thread per `(sm_h, sm_t)`).
+        {
+            const bool t_valid = (sm_h < full_gqa) && (smem.loop.valid[sm_t] != 0);
+            const float sc = t_valid
+                                 ? (smem.loop.score_part[0][sm_h][sm_t] +
+                                    smem.loop.score_part[1][sm_h][sm_t] +
+                                    smem.loop.score_part[2][sm_h][sm_t] +
+                                    smem.loop.score_part[3][sm_h][sm_t]) *
+                                       sm_scale
+                                 : -FLT_MAX;
+            float m_tile = sc;
+#pragma unroll
+            for (int off = 8; off >= 1; off >>= 1) {
+                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off, 16));
+            }
+            const bool active = (sm_h < full_gqa) && (m_tile != -FLT_MAX);
+            const float m_old = active ? smem.loop.m[sm_h] : -FLT_MAX;
+            const float m_new = active ? fmaxf(m_old, m_tile) : -FLT_MAX;
+            const float pv = (active && t_valid) ? __expf(sc - m_new) : 0.0f;
+            smem.loop.p[sm_h][sm_t] = __float2half(pv);
+            float d_tile = pv;
+#pragma unroll
+            for (int off = 8; off >= 1; off >>= 1) {
+                d_tile += __shfl_xor_sync(0xffffffffu, d_tile, off, 16);
+            }
+            if (sm_t == 0) {
+                if (active) {
+                    const float alpha = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new);
+                    smem.loop.alpha[sm_h] = alpha;
+                    smem.loop.m[sm_h] = m_new;
+                    smem.loop.d[sm_h] = smem.loop.d[sm_h] * alpha + d_tile;
+                } else {
+                    smem.loop.alpha[sm_h] = 1.0f;
+                }
+            }
+        }
+
+        // 4. Dequantize the same 4 V tokens per warp using the hoisted `v_page_ptr` & `valid_mask`.
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int local_t = wid * 4 + s;
+            if ((valid_mask & (1u << s)) != 0u) {
+                qsa_dequant_kv_row_to_smem_warp(
+                    v_page_ptr + (size_t)s * kv_layout.v_token_stride_bytes,
+                    smem.loop.kv[local_t],
+                    kv_layout.v_format,
+                    tq4_lut,
+                    lane);
+            } else {
+                *reinterpret_cast<uint4*>(smem.loop.kv[local_t] + lane * 8) =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 5. Rescale `acc` by `alpha` and accumulate `P @ V` (`8x16 @ 16x64` per warp).
+        const float alpha_lo = smem.loop.alpha[g];
+        const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&smem.loop.p[g][t4 * 2]);
+        const uint32_t p2 = *reinterpret_cast<const uint32_t*>(&smem.loop.p[g][t4 * 2 + 8]);
+
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c_col = n_warp_base + nt * 8 + g;
+            const __half2 vb0 =
+                __halves2half2(smem.loop.kv[t4 * 2][c_col], smem.loop.kv[t4 * 2 + 1][c_col]);
+            const __half2 vb1 = __halves2half2(
+                smem.loop.kv[t4 * 2 + 8][c_col], smem.loop.kv[t4 * 2 + 9][c_col]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&vb0);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&vb1);
+
+            acc0[nt] *= alpha_lo;
+            acc1[nt] *= alpha_lo;
+            float dmy_hi0 = 0.0f, dmy_hi1 = 0.0f;
+            qsa_mma_m16n8k16_f32_f16(
+                acc0[nt], acc1[nt], dmy_hi0, dmy_hi1,
+                p0, 0u, p2, 0u, b0, b1,
+                acc0[nt], acc1[nt], dmy_hi0, dmy_hi1);
+        }
+        __syncthreads();
+    }
+
+    if (num_splits > 1) {
+        if (tid < full_gqa) {
+            const size_t slot =
+                ((size_t)tok * local_q_heads + (q_head_base + tid)) * num_splits + split_idx;
+            partial_m[slot] = smem.loop.m[tid];
+            partial_d[slot] = smem.loop.d[tid];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c0 = n_warp_base + nt * 8 + t4 * 2;
+            smem.out_f32[g][c0] = acc0[nt];
+            smem.out_f32[g][c0 + 1] = acc1[nt];
+        }
+        __syncthreads();
+
+        for (int h = wid; h < full_gqa; h += 4) {
+            const size_t slot =
+                ((size_t)tok * local_q_heads + (q_head_base + h)) * num_splits + split_idx;
+            float* dst_acc = partial_acc + slot * 256;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int col = lane + 32 * j;
+                dst_acc[col] = smem.out_f32[h][col];
+            }
+        }
+        return;
+    }
+
+    const float inv_d_lo = (smem.loop.d[g] > 0.0f) ? (1.0f / smem.loop.d[g]) : 0.0f;
+    __syncthreads();
+
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int c0 = n_warp_base + nt * 8 + t4 * 2;
+        smem.out_f32[g][c0] = acc0[nt] * inv_d_lo;
+        smem.out_f32[g][c0 + 1] = acc1[nt] * inv_d_lo;
+    }
+    __syncthreads();
+
+    for (int h = wid; h < full_gqa; h += 4) {
+        const int q_head = q_head_base + h;
+        float out_v[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out_v[j] = smem.out_f32[h][lane + 32 * j];
+        }
+        if (kv_layout.v_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+            qsa_wht256_warp(out_v, lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out_v[j] *= kTq4Signs256[lane + 32 * j];
+            }
+        }
+        const __half* gate_head = (gate != nullptr)
+            ? (gate + ((size_t)tok * local_q_heads + q_head) * 256)
+            : nullptr;
+        __half* dst_head = out + ((size_t)tok * local_q_heads + q_head) * 256;
+        __half* s_head =
+            APPLY_HAD64 ? reinterpret_cast<__half*>(smem.out_f32[h]) : dst_head;
+        if constexpr (APPLY_HAD64) {
+            __syncwarp();
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + 32 * j;
+            float val = out_v[j];
+            if (gate_head != nullptr) {
+                const float gv = __half2float(gate_head[col]);
+                val *= (1.0f / (1.0f + expf(-gv)));
+            }
+            s_head[col] = __float2half(val);
+        }
+        qsa_store_head256_warp<APPLY_HAD64>(dst_head, s_head, lane);
+    }
+}
+
 // 1-warp Split-K reduction kernel for `qsa_sparse_paged_attn_gqa_f16_kernel` (`num_splits` in 2..=32).
 // Grid: (num_tokens, local_q_heads), Block: 32.
 template <bool APPLY_HAD64 = false>
@@ -2925,24 +3309,45 @@ static int launch_qsa_sparse_paged_attn_f16(
              kv_layout->v_format == WARP34_KV_FORMAT_FP16);
         if (mma_kv_supported && mma_full_gqa >= 4 && mma_full_gqa <= 16) {
             dim3 mma_grid(num_tokens, kv_layout->local_kv_heads, num_splits);
-            qsa_sparse_paged_attn_mma_f16_kernel<APPLY_HAD64><<<mma_grid, 128, 0, stream>>>(
-                static_cast<const __half*>(q),
-                static_cast<const __half*>(gate),
-                *kv_layout,
-                selected_phys_blocks,
-                selected_logical_blocks,
-                num_selected_blocks,
-                token_seq_pos,
-                valid_token_mask,
-                static_cast<__half*>(out),
-                partial_m,
-                partial_d,
-                partial_acc,
-                num_tokens,
-                local_q_heads,
-                select_k_blocks,
-                num_splits,
-                sm_scale);
+            if (mma_full_gqa <= 8) {
+                qsa_sparse_paged_attn_mma_gqa8_f16_kernel<APPLY_HAD64><<<mma_grid, 128, 0, stream>>>(
+                    static_cast<const __half*>(q),
+                    static_cast<const __half*>(gate),
+                    *kv_layout,
+                    selected_phys_blocks,
+                    selected_logical_blocks,
+                    num_selected_blocks,
+                    token_seq_pos,
+                    valid_token_mask,
+                    static_cast<__half*>(out),
+                    partial_m,
+                    partial_d,
+                    partial_acc,
+                    num_tokens,
+                    local_q_heads,
+                    select_k_blocks,
+                    num_splits,
+                    sm_scale);
+            } else {
+                qsa_sparse_paged_attn_mma_f16_kernel<APPLY_HAD64><<<mma_grid, 128, 0, stream>>>(
+                    static_cast<const __half*>(q),
+                    static_cast<const __half*>(gate),
+                    *kv_layout,
+                    selected_phys_blocks,
+                    selected_logical_blocks,
+                    num_selected_blocks,
+                    token_seq_pos,
+                    valid_token_mask,
+                    static_cast<__half*>(out),
+                    partial_m,
+                    partial_d,
+                    partial_acc,
+                    num_tokens,
+                    local_q_heads,
+                    select_k_blocks,
+                    num_splits,
+                    sm_scale);
+            }
             if (num_splits > 1) {
                 dim3 merge_grid(num_tokens, local_q_heads);
                 qsa_sparse_paged_attn_merge_f16_kernel<APPLY_HAD64><<<merge_grid, 32, 0, stream>>>(
