@@ -237,6 +237,40 @@ pub fn hc_mix_streams_hadamard_f16(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn hc_up_mix_streams_hadamard_f16(
+    ex: &Warp34Exec,
+    residual_in: u64,
+    x_low_in: u64,
+    up_weight: u64,
+    mixed_out: u64,
+    had64_out: u64,
+    valid_token_mask: u64,
+    num_tokens: usize,
+    hc_count: usize,
+    hidden_size: usize,
+    low_dim: usize,
+) -> Result<()> {
+    // SAFETY: caller ensures device pointers match `[num_tokens, hc_count, hidden_size]`,
+    // `[num_tokens, low_dim]`, `[hc_count * hidden_size, low_dim]`, and `[num_tokens, hidden_size]`.
+    let rc = unsafe {
+        ffi::warp34_hc_up_mix_streams_hadamard_f16(
+            ex,
+            residual_in as *const c_void,
+            x_low_in as *const c_void,
+            up_weight as *const c_void,
+            mixed_out as *mut c_void,
+            had64_out as *mut c_void,
+            valid_token_mask as *const u8,
+            num_tokens as i32,
+            hc_count as i32,
+            hidden_size as i32,
+            low_dim as i32,
+        )
+    };
+    check(rc, "warp34_hc_up_mix_streams_hadamard_f16")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn hc_combine_f16(
     ex: &Warp34Exec,
     residual_in: u64,

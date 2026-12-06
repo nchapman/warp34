@@ -382,6 +382,35 @@ impl HcBlockWeights {
             low_dim,
             hc_count,
         )?;
+        // Fused `hc_up_proj + hc_mix_streams_hadamard` runs 1 token per `blockIdx.y`,
+        // preserving 0-ULP batch invariance across `M = 1` decode and `M = 2..16` speculative verify
+        // while eliminating the cuBLAS launch and `[M, hc_count * hidden_size]` HBM round-trip.
+        if num_tokens <= SMALL_N_GEMM_DECODE_MAX_M
+            && low_dim <= 512
+            && low_dim.is_multiple_of(8)
+            && h_dim.is_multiple_of(64)
+            && let LinearProj::DenseF16 {
+                weight_ptr: up_w_ptr,
+                size_n: up_n,
+                size_k: up_k,
+            } = self.input_mix_weight_up
+            && up_n == hc_count * h_dim
+            && up_k == low_dim
+        {
+            return crate::ple::gpu_ops::hc_up_mix_streams_hadamard_f16(
+                ex,
+                ple_buf_a,
+                hc_down_buf,
+                up_w_ptr,
+                out_mixed_buf,
+                out_had64_buf,
+                0,
+                num_tokens,
+                hc_count,
+                h_dim,
+                low_dim,
+            );
+        }
         self.input_mix_weight_up.forward(
             ex,
             cublas,

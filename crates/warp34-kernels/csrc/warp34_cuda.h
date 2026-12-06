@@ -860,6 +860,11 @@ int warp34_hc_mix_streams_hadamard_f16(const warp34_exec* ex, const void* residu
                                     const void* up_raw_in, void* mixed_out, void* had64_out,
                                     const uint8_t* valid_token_mask, int num_tokens,
                                     int hc_count, int hidden_size);
+int warp34_hc_up_mix_streams_hadamard_f16(const warp34_exec* ex, const void* residual_in,
+                                       const void* x_low_in, const void* up_weight,
+                                       void* mixed_out, void* had64_out,
+                                       const uint8_t* valid_token_mask, int num_tokens,
+                                       int hc_count, int hidden_size, int low_dim);
 int warp34_hc_combine_f16(const warp34_exec* ex, const void* residual_in, const void* block_out,
                        const float* inject_weights, const void* ple_delta,
                        void* residual_out, const uint8_t* valid_token_mask,

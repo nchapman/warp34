@@ -505,6 +505,12 @@ impl Qwen3_5MtpRank {
             && self.tiered_moe.is_none()
     }
 
+    /// Single-request `propose()` supports CUDA Graph capture on every resident MTP rank
+    /// (including Qwen4 HC + QSA), while `supports_cuda_graph()` guards the batched graph path.
+    pub fn supports_single_propose_cuda_graph(&self) -> bool {
+        self.tiered_moe.is_none()
+    }
+
     #[allow(clippy::cognitive_complexity)]
     pub fn load(target: &Qwen3_5ModelRank, dir: &Path, capacity: usize) -> Result<Self> {
         let c = &target.cfg;
@@ -1122,7 +1128,7 @@ impl Qwen3_5MtpRank {
         let slot_page_offsets =
             Self::uniform_slot_page_offsets(all_pages.len(), active_batch_slots);
         Ok(Self {
-            use_cuda_graph: !uses_hc && !is_tiered_moe_mtp && qsa.is_none(),
+            use_cuda_graph: !is_tiered_moe_mtp,
             target_embedding: target.embed_tokens_ptr,
             hidden_size: mtp_row_elems,
             capacity,

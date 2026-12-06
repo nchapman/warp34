@@ -2165,3 +2165,111 @@ fn test_qsa_indexer_ring_cache_update_bit_exact_parity() {
         "per-state-slot QSA ring update must be 0-ULP bit-exact with legacy per-page update"
     );
 }
+
+#[test]
+fn test_hc_up_mix_streams_hadamard_parity() {
+    use warp34_host::cuda::{
+        CublasHandle, CudaDevice, CudaStream, DeviceBuffer, f16_to_f32, f32_to_f16,
+    };
+    use warp34_host::ple::gpu_ops::{hc_mix_streams_hadamard_f16, hc_up_mix_streams_hadamard_f16};
+
+    let dev = CudaDevice::set_current(0).expect("CUDA device 0");
+    let stream = CudaStream::new(dev.device_id).expect("stream");
+    let cublas = CublasHandle::new(&stream).expect("cublas");
+    let ex = stream.exec(0, 0);
+
+    let hc_count = 4usize;
+    let hidden_size = 256usize;
+    let low_dim = 256usize;
+    let out_dim = hc_count * hidden_size;
+
+    let upload_u16 = |slice: &[u16]| -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(dev.device_id, core::mem::size_of_val(slice)).unwrap();
+        buf.copy_from_host(slice, &stream).unwrap();
+        buf
+    };
+
+    let w_host: Vec<u16> = (0..out_dim * low_dim)
+        .map(|i| f32_to_f16((((i * 29 + 7) % 101) as f32 - 50.0) * 0.004))
+        .collect();
+    let w_dev = upload_u16(&w_host);
+
+    for m in [1usize, 4, 7] {
+        let res_host: Vec<u16> = (0..m * out_dim)
+            .map(|i| f32_to_f16((((i * 19 + 3) % 89) as f32 - 44.0) * 0.02))
+            .collect();
+        let x_host: Vec<u16> = (0..m * low_dim)
+            .map(|i| f32_to_f16((((i * 31 + 11) % 73) as f32 - 36.0) * 0.02))
+            .collect();
+        let res_dev = upload_u16(&res_host);
+        let x_dev = upload_u16(&x_host);
+
+        let up_ref_dev = DeviceBuffer::alloc(dev.device_id, m * out_dim * 2).unwrap();
+        let mixed_ref_dev = DeviceBuffer::alloc(dev.device_id, m * hidden_size * 2).unwrap();
+        let had_ref_dev = DeviceBuffer::alloc(dev.device_id, m * hidden_size * 2).unwrap();
+        let mixed_fused_dev = DeviceBuffer::alloc(dev.device_id, m * hidden_size * 2).unwrap();
+        let had_fused_dev = DeviceBuffer::alloc(dev.device_id, m * hidden_size * 2).unwrap();
+
+        cublas
+            .gemm_f16(
+                x_dev.addr(),
+                w_dev.addr(),
+                up_ref_dev.addr(),
+                m as i32,
+                out_dim as i32,
+                low_dim as i32,
+            )
+            .unwrap();
+        hc_mix_streams_hadamard_f16(
+            &ex,
+            res_dev.addr(),
+            up_ref_dev.addr(),
+            mixed_ref_dev.addr(),
+            had_ref_dev.addr(),
+            0,
+            m,
+            hc_count,
+            hidden_size,
+        )
+        .unwrap();
+        hc_up_mix_streams_hadamard_f16(
+            &ex,
+            res_dev.addr(),
+            x_dev.addr(),
+            w_dev.addr(),
+            mixed_fused_dev.addr(),
+            had_fused_dev.addr(),
+            0,
+            m,
+            hc_count,
+            hidden_size,
+            low_dim,
+        )
+        .unwrap();
+
+        let mut mixed_ref = vec![0u16; m * hidden_size];
+        let mut mixed_fused = vec![0u16; m * hidden_size];
+        let mut had_ref = vec![0u16; m * hidden_size];
+        let mut had_fused = vec![0u16; m * hidden_size];
+        mixed_ref_dev.copy_to_host(&mut mixed_ref, &stream).unwrap();
+        mixed_fused_dev
+            .copy_to_host(&mut mixed_fused, &stream)
+            .unwrap();
+        had_ref_dev.copy_to_host(&mut had_ref, &stream).unwrap();
+        had_fused_dev.copy_to_host(&mut had_fused, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        let max_diff = |a: &[u16], b: &[u16]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (f16_to_f32(x) - f16_to_f32(y)).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let dm = max_diff(&mixed_ref, &mixed_fused);
+        let dh = max_diff(&had_ref, &had_fused);
+        assert!(
+            dm <= 2e-3 && dh <= 4e-3,
+            "fused hc_up_mix_streams_hadamard mismatch for M={m}: mixed={dm} had={dh}"
+        );
+    }
+}

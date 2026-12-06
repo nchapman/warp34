@@ -413,6 +413,19 @@ unsafe extern "C" {
         hc_count: i32,
         hidden_size: i32,
     ) -> i32;
+    pub fn warp34_hc_up_mix_streams_hadamard_f16(
+        ex: *const Warp34Exec,
+        residual_in: *const c_void,
+        x_low_in: *const c_void,
+        up_weight: *const c_void,
+        mixed_out: *mut c_void,
+        had64_out: *mut c_void,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        hc_count: i32,
+        hidden_size: i32,
+        low_dim: i32,
+    ) -> i32;
 
     pub fn warp34_hc_combine_f16(
         ex: *const Warp34Exec,

@@ -9,8 +9,12 @@ use crate::model::{
 use super::{MtpInputFusion, Qwen3_5MtpRank};
 
 impl Qwen3_5MtpRank {
+    fn propose_graph_long_ctx(&self, k: usize) -> bool {
+        self.qsa.is_none() && (self.len + k > 1024)
+    }
+
     pub fn has_propose_graph(&self, k: usize) -> bool {
-        let long_ctx = self.len + k > 1024;
+        let long_ctx = self.propose_graph_long_ctx(k);
         let idx = if self.batch_mode { self.active_slot } else { 0 };
         self.graph_io.propose_graphs[idx]
             .as_ref()
@@ -607,12 +611,63 @@ impl Qwen3_5MtpRank {
         if self.has_propose_graph(k) {
             return Ok(());
         }
-        let long_ctx = self.len + k > 1024;
+        let long_ctx = self.propose_graph_long_ctx(k);
         target.device.make_current()?;
         target.stream.synchronize()?;
-        let graph = CudaGraph::capture(&target.stream, || {
-            self.enqueue_propose_steps(target, k, long_ctx, tp2)
-        })?;
+        let graph = if self.supports_cuda_graph() {
+            CudaGraph::capture(&target.stream, || {
+                self.enqueue_propose_steps(target, k, long_ctx, tp2)
+            })?
+        } else {
+            let saved_len = self.len;
+            let saved_batch_hidden_rows = self.batch_hidden_rows;
+            let meta_base = self.graph_io.meta_dev.addr();
+            let out_ids_base = self.graph_io.out_ids_dev.addr();
+            let cap_max_seq_len = if self.qsa.is_some() || long_ctx {
+                self.capacity
+            } else {
+                self.capacity.min(1024)
+            };
+            let cap_res = CudaGraph::capture(&target.stream, || {
+                for step in 0..k {
+                    if let Some(qsa_ws) = &mut self.qsa {
+                        qsa_ws.skip_topk = false;
+                    }
+                    let token_ids_ptr = if step == 0 {
+                        meta_base
+                    } else {
+                        out_ids_base + ((step - 1) * 4) as u64
+                    };
+                    let positions_ptr = meta_base + ((1 + 3 * step) * 4) as u64;
+                    let slot_ptr = meta_base + ((2 + 3 * step) * 4) as u64;
+                    let after_ptr = meta_base + ((3 + 3 * step) * 4) as u64;
+                    let qs_ptr = meta_base + 40;
+                    let out_id_ptr = out_ids_base + (step * 4) as u64;
+                    self.forward_inner_with_device_step(
+                        target,
+                        &[],
+                        self.hidden.addr(),
+                        tp2,
+                        true,
+                        false,
+                        false,
+                        Some((
+                            token_ids_ptr,
+                            positions_ptr,
+                            slot_ptr,
+                            qs_ptr,
+                            after_ptr,
+                            out_id_ptr,
+                        )),
+                        Some(cap_max_seq_len),
+                    )?;
+                }
+                Ok(())
+            });
+            self.len = saved_len;
+            self.batch_hidden_rows = saved_batch_hidden_rows;
+            cap_res?
+        };
         let idx = if self.batch_mode { self.active_slot } else { 0 };
         self.graph_io.propose_graphs[idx] = Some((k, long_ctx, graph));
         Ok(())
@@ -658,7 +713,7 @@ impl Qwen3_5MtpRank {
     }
 
     pub fn replay_propose_graph_async(&self, target: &Qwen3_5ModelRank, k: usize) -> Result<()> {
-        let long_ctx = self.len + k > 1024;
+        let long_ctx = self.propose_graph_long_ctx(k);
         target.device.make_current()?;
         let idx = if self.batch_mode { self.active_slot } else { 0 };
         let (_, _, graph) = self.graph_io.propose_graphs[idx]
@@ -710,7 +765,7 @@ impl Qwen3_5MtpRank {
             return Err(loader_err("invalid MTP proposal state or k"));
         }
         self.validate_propose_args(target, anchor, target_hidden, k, Some(tp2.is_some()))?;
-        if self.use_cuda_graph && self.supports_cuda_graph() {
+        if self.use_cuda_graph && self.supports_single_propose_cuda_graph() {
             self.ensure_propose_graph(target, k, tp2)?;
             self.launch_propose_graph_async(target, anchor, target_hidden, k)?;
             return self.collect_propose_host(target, k);
@@ -750,6 +805,7 @@ impl Qwen3_5MtpRank {
                     after_ptr,
                     out_id_ptr,
                 )),
+                None,
             );
             if let Some(qsa_ws) = &mut self.qsa {
                 qsa_ws.skip_topk = false;
@@ -861,6 +917,7 @@ impl Qwen3_5MtpRank {
             sync_stream,
             kv_only,
             None,
+            None,
         )
     }
 
@@ -875,6 +932,7 @@ impl Qwen3_5MtpRank {
         sync_stream: bool,
         kv_only: bool,
         device_step_io: Option<(u64, u64, u64, u64, u64, u64)>,
+        max_seq_len_override: Option<usize>,
     ) -> Result<Option<i32>> {
         let t = target;
         if t.embed_tokens_ptr != self.target_embedding {
@@ -1093,7 +1151,7 @@ impl Qwen3_5MtpRank {
             total_tokens: num_tokens as i32,
             max_blocks_per_req: self.pages.len() as i32,
             max_q_len: num_tokens as i32,
-            max_seq_len: (self.len + num_tokens) as i32,
+            max_seq_len: max_seq_len_override.unwrap_or(self.len + num_tokens) as i32,
             mask_mode: WARP34_ATTN_MASK_CAUSAL,
             sliding_window: 0,
             sm_scale: (head_dim as f32).powf(-0.5),

@@ -307,6 +307,137 @@ __global__ void hc_mix_streams_hadamard_f16_kernel(
     }
 }
 
+// Fused HC up-projection (`[M, low_dim] x [hc_count * hidden_size, low_dim]^T`) +
+// stream sigmoid mixing + optional H_64 block-Hadamard transform for decode / verify (`M <= 16`).
+// Grid: `(hidden_size / 64, num_tokens)`, Block: `512` (16 warps, 4 cols/warp).
+// One token per `blockIdx.y` guarantees 0-ULP batch invariance between `M = 1` decode and
+// `M = 2..16` speculative verify, keeps register usage minimal, and saturates all SMs at `M >= 3`
+// (`32 * M` CTAs, with `up_weight` reused in L2 across `blockIdx.y`).
+__global__ void hc_up_mix_streams_hadamard_f16_kernel(
+    const __half* __restrict__ residual_in,
+    const __half* __restrict__ x_low_in,
+    const __half* __restrict__ up_weight,
+    __half* __restrict__ mixed_out,
+    __half* __restrict__ had64_out,
+    const uint8_t* __restrict__ valid_token_mask,
+    int num_tokens,
+    int hc_count,
+    int hidden_size,
+    int low_dim) {
+    const int d_base = (int)blockIdx.x * 64;
+    const int tok = (int)blockIdx.y;
+    if (d_base >= hidden_size || tok >= num_tokens) return;
+
+    const bool valid = (valid_token_mask == nullptr || valid_token_mask[tok] != 0);
+    __shared__ __half s_mixed[64];
+
+    const int wid = (int)threadIdx.x >> 5;   // 0..15
+    const int lane = (int)threadIdx.x & 31;  // 0..31
+    const float inv_hc = 1.0f / (float)hc_count;
+    const int c_start = wid * 4;             // 4 columns per warp -> 64 columns per CTA
+
+    if (!valid) {
+        if ((int)threadIdx.x < 64) {
+            s_mixed[threadIdx.x] = __float2half(0.0f);
+        }
+    } else if (low_dim == 256) {
+        // Fast path: 32 lanes x 8 halves = 256 = full `low_dim` held in registers.
+        const int k = lane * 8;
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_low_in + (size_t)tok * 256 + k);
+        const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+        float2 xf[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            xf[q] = __half22float2(xh[q]);
+        }
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = c_start + j;
+            const int d = d_base + c;
+            float mix_acc = 0.0f;
+            for (int s = 0; s < hc_count; ++s) {
+                const __half* w_row =
+                    up_weight + (size_t)((size_t)s * hidden_size + d) * 256 + k;
+                const uint4 wv = *reinterpret_cast<const uint4*>(w_row);
+                const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+                float dot = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float2 wf = __half22float2(wh[q]);
+                    dot = fmaf(wf.x, xf[q].x, fmaf(wf.y, xf[q].y, dot));
+                }
+                dot = hc_warp_reduce_sum(dot);
+                if (lane == 0) {
+                    const size_t idx =
+                        (size_t)tok * hc_count * hidden_size + (size_t)s * hidden_size + d;
+                    const float u = __half2float(__float2half(dot));
+                    const float gate = inv_hc / (1.0f + expf(-u));
+                    mix_acc += gate * __half2float(residual_in[idx]);
+                }
+            }
+            if (lane == 0) {
+                s_mixed[c] = __float2half(mix_acc);
+            }
+        }
+    } else {
+        __shared__ __half s_x[512];
+        for (int k = (int)threadIdx.x * 8; k < low_dim; k += (int)blockDim.x * 8) {
+            *reinterpret_cast<uint4*>(&s_x[k]) =
+                *reinterpret_cast<const uint4*>(x_low_in + (size_t)tok * low_dim + k);
+        }
+        __syncthreads();
+
+        for (int j = 0; j < 4; ++j) {
+            const int c = c_start + j;
+            const int d = d_base + c;
+            float mix_acc = 0.0f;
+            for (int s = 0; s < hc_count; ++s) {
+                const __half* w_row =
+                    up_weight + (size_t)((size_t)s * hidden_size + d) * low_dim;
+                float dot = 0.0f;
+                for (int k = lane * 8; k < low_dim; k += 256) {
+                    const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+                    const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_x[k]);
+                    const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 wf = __half22float2(wh[q]);
+                        const float2 xf = __half22float2(xh[q]);
+                        dot = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot));
+                    }
+                }
+                dot = hc_warp_reduce_sum(dot);
+                if (lane == 0) {
+                    const size_t idx =
+                        (size_t)tok * hc_count * hidden_size + (size_t)s * hidden_size + d;
+                    const float u = __half2float(__float2half(dot));
+                    const float gate = inv_hc / (1.0f + expf(-u));
+                    mix_acc += gate * __half2float(residual_in[idx]);
+                }
+            }
+            if (lane == 0) {
+                s_mixed[c] = __float2half(mix_acc);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Warp 0 (lanes 0..15, 4 elements/lane = 64 elements) writes mixed_out and optional H_64-rotated had64_out.
+    if (wid == 0 && lane < 16) {
+        const int col0 = d_base + lane * 4;
+        const uint2 v = *reinterpret_cast<const uint2*>(&s_mixed[lane * 4]);
+        if (mixed_out != nullptr) {
+            *reinterpret_cast<uint2*>(mixed_out + (size_t)tok * hidden_size + col0) = v;
+        }
+        if (had64_out != nullptr) {
+            *reinterpret_cast<uint2*>(had64_out + (size_t)tok * hidden_size + col0) =
+                hadamard64_vec4_f16(v);
+        }
+    }
+}
+
 // Combines block output [num_tokens, hidden_size] (and optional PLE delta [num_tokens, hc_count, hidden_size])
 // back into the hc_count-stream residual state [num_tokens, hc_count, hidden_size]:
 //   residual_out[tok, s, d] = residual_in[tok, s, d] + inject_w[tok, s] * block_out[tok, d] (+ ple_delta[tok, s, d])
@@ -740,6 +871,40 @@ int warp34_hc_mix_streams_hadamard_f16(
         num_tokens,
         hc_count,
         hidden_size);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+int warp34_hc_up_mix_streams_hadamard_f16(
+    const warp34_exec* ex,
+    const void* residual_in,
+    const void* x_low_in,
+    const void* up_weight,
+    void* mixed_out,
+    void* had64_out,
+    const uint8_t* valid_token_mask,
+    int num_tokens,
+    int hc_count,
+    int hidden_size,
+    int low_dim) {
+    if (!ex || !residual_in || !x_low_in || !up_weight || num_tokens < 0 || hc_count <= 0 ||
+        hidden_size <= 0 || low_dim <= 0 || hc_count > 8 || low_dim > 512 || (low_dim & 7) != 0 ||
+        (hidden_size & 63) != 0) {
+        return -1;
+    }
+    if (num_tokens == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(ex->stream);
+    const dim3 grid((unsigned)(hidden_size / 64), (unsigned)num_tokens);
+    warp34::hc_up_mix_streams_hadamard_f16_kernel<<<grid, 512, 0, stream>>>(
+        static_cast<const __half*>(residual_in),
+        static_cast<const __half*>(x_low_in),
+        static_cast<const __half*>(up_weight),
+        static_cast<__half*>(mixed_out),
+        static_cast<__half*>(had64_out),
+        valid_token_mask,
+        num_tokens,
+        hc_count,
+        hidden_size,
+        low_dim);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 

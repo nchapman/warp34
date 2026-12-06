@@ -537,6 +537,22 @@ pub(super) fn warmup_vision_moe_and_qwen4(
         "warmup warp34_hc_mix_streams_hadamard_f16"
     )?;
     warmup_ffi!(
+        ffi::warp34_hc_up_mix_streams_hadamard_f16(
+            ex,
+            buf_a as *const c_void,
+            buf_b as *const c_void,
+            buf_c as *const c_void,
+            buf_d as *mut c_void,
+            buf_d as *mut c_void,
+            core::ptr::null(),
+            1,
+            4,
+            64,
+            64,
+        ),
+        "warmup warp34_hc_up_mix_streams_hadamard_f16"
+    )?;
+    warmup_ffi!(
         ffi::warp34_hc_combine_f16(
             ex,
             buf_a as *const c_void,

@@ -302,7 +302,7 @@ impl NativeProposer {
                         .iter()
                         .map(|t| {
                             let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
-                            r.use_cuda_graph = use_graph && r.supports_cuda_graph();
+                            r.use_cuda_graph = use_graph && r.supports_single_propose_cuda_graph();
                             Ok(r)
                         })
                         .collect::<Result<Vec<_>>>()?
@@ -314,7 +314,8 @@ impl NativeProposer {
                             .map(|t| {
                                 s.spawn(move || {
                                     let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
-                                    r.use_cuda_graph = use_graph && r.supports_cuda_graph();
+                                    r.use_cuda_graph =
+                                        use_graph && r.supports_single_propose_cuda_graph();
                                     Ok(r)
                                 })
                             })
@@ -2626,9 +2627,12 @@ impl NativeProposer {
                 }
                 let use_graph = engine.use_cuda_graph;
                 for r in rs.iter_mut() {
-                    r.use_cuda_graph = use_graph && r.supports_cuda_graph();
+                    r.use_cuda_graph = use_graph && r.supports_single_propose_cuda_graph();
                 }
-                let mtp_graph = use_graph && rs.iter().all(Qwen3_5MtpRank::supports_cuda_graph);
+                let mtp_graph = use_graph
+                    && rs
+                        .iter()
+                        .all(Qwen3_5MtpRank::supports_single_propose_cuda_graph);
                 let row_bytes = self.row_bytes;
                 let before = self.processed;
                 let comm = engine.tp2_comm.as_deref();
@@ -2832,9 +2836,10 @@ impl NativeProposer {
         match &mut self.ranks {
             Ranks::Mtp(rs) => {
                 for r in rs.iter_mut() {
-                    r.use_cuda_graph = use_graph && r.supports_cuda_graph();
+                    r.use_cuda_graph = use_graph && r.supports_single_propose_cuda_graph();
                 }
-                let mtp_graph = use_graph && rs.iter().all(|r| r.supports_cuda_graph());
+                let mtp_graph =
+                    use_graph && rs.iter().all(|r| r.supports_single_propose_cuda_graph());
                 let outputs = if mtp_graph {
                     use crate::coordinated::{ReplayPhase, replay_ranks};
                     let replay_res = replay_ranks(rs.len(), |phase, rank| {
