@@ -112,6 +112,7 @@ impl FullAttentionLayerWeights {
         skip_topk: bool,
         fuse_o_h64: bool,
         cache_ord: usize,
+        update_cache_only: bool,
     ) -> Result<()> {
         let kv_bufs = &kv_pool.layers[cache_ord];
         qsa_idx.index_qk_proj.forward(
@@ -167,6 +168,9 @@ impl FullAttentionLayerWeights {
             cfg.mrope_section[1],
             pos_plane_stride as usize,
         )?;
+        if update_cache_only {
+            return Ok(());
+        }
         let select_k_blocks =
             (cfg.indexer_budget / cfg.indexer_compress_ratio.max(1)).clamp(1, 512) + 1;
         if !skip_topk {

@@ -1534,6 +1534,9 @@ impl Qwen3_5ModelRank {
                     && !fuse_o_h512
                     && fa.qsa_indexer.is_none()
                     && fa.o_proj.can_fuse_h1024_from_producer();
+                let qsa_dense_prefill = fa.qsa_indexer.is_some()
+                    && rows > 16
+                    && (attn.max_seq_len as usize) <= self.cfg.indexer_budget;
                 if let Some(indexer) = &fa.qsa_indexer {
                     let qsa_raw_k_state = self
                         .state_pool
@@ -1565,8 +1568,10 @@ impl Qwen3_5ModelRank {
                         false,
                         fuse_o_h64,
                         cache_ord,
+                        qsa_dense_prefill,
                     )?;
-                } else {
+                }
+                if fa.qsa_indexer.is_none() || qsa_dense_prefill {
                     check_rc(
                         // SAFETY: Q/output are local-Q-sized rows; KV writes precede attention on this stream.
                         unsafe {
