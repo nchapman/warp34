@@ -66,10 +66,11 @@ impl Lane {
 /// immediate in-flight observation check instead of waiting for `reassess_interval`.
 pub const LONG_THINKING_CHARS: usize = 16_000;
 
-/// Minimum thinking-trace length (~500 tokens) required for `budget_exhausted` alone to trigger an
-/// immediate in-flight audit, so callers with very small `max_tokens` or tiny thinking budgets do
-/// not fire an audit on every turn.
-pub const MIN_EXHAUSTED_THINKING_CHARS: usize = 2_000;
+/// Minimum thinking-trace length (~2,000 tokens; ~p88 on real coding-agent traces) required for
+/// `budget_exhausted` alone to trigger an immediate in-flight audit, so callers with small
+/// `max_tokens` or tight thinking budgets (`512`–`1,024` tokens) do not spam audits on normal
+/// turns.
+pub const MIN_EXHAUSTED_THINKING_CHARS: usize = 8_000;
 
 /// Factual observation about the previous assistant turn's thinking trace.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
