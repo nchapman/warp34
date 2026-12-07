@@ -66,6 +66,11 @@ impl Lane {
 /// immediate in-flight observation check instead of waiting for `reassess_interval`.
 pub const LONG_THINKING_CHARS: usize = 16_000;
 
+/// Minimum thinking-trace length (~500 tokens) required for `budget_exhausted` alone to trigger an
+/// immediate in-flight audit, so callers with very small `max_tokens` or tiny thinking budgets do
+/// not fire an audit on every turn.
+pub const MIN_EXHAUSTED_THINKING_CHARS: usize = 2_000;
+
 /// Factual observation about the previous assistant turn's thinking trace.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingObservation {
@@ -74,10 +79,11 @@ pub struct ThinkingObservation {
 }
 
 impl ThinkingObservation {
-    /// Whether the previous assistant turn produced a noticeably long thinking trace or hit its
-    /// thinking budget — enough to trigger an immediate in-flight observation check.
+    /// Whether the previous assistant turn produced a noticeably long thinking trace or hit a
+    /// non-trivial thinking budget — enough to trigger an immediate in-flight observation check.
     pub fn is_long(&self) -> bool {
-        self.budget_exhausted || self.reasoning_chars >= LONG_THINKING_CHARS
+        self.reasoning_chars >= LONG_THINKING_CHARS
+            || (self.budget_exhausted && self.reasoning_chars >= MIN_EXHAUSTED_THINKING_CHARS)
     }
 
     /// Combine a client-visible thinking length with the server's recorded local turn observation.
@@ -940,5 +946,36 @@ mod tests {
         let ctx = req["context"].as_str().unwrap();
         assert!(ctx.ends_with('…'));
         assert!(ctx.chars().count() <= TASK_CONTEXT_CHARS + 2);
+    }
+
+    #[test]
+    fn thinking_observation_requires_minimum_length_for_budget_exhausted() {
+        // Tiny budgets (e.g. small max_tokens) must not fire an audit on every turn.
+        let tiny = ThinkingObservation {
+            reasoning_chars: 256,
+            budget_exhausted: true,
+        };
+        assert!(!tiny.is_long());
+        assert!(tiny.note().is_none());
+
+        // Exhausting a non-trivial thinking budget triggers immediately.
+        let substantial = ThinkingObservation {
+            reasoning_chars: MIN_EXHAUSTED_THINKING_CHARS,
+            budget_exhausted: true,
+        };
+        assert!(substantial.is_long());
+        assert!(
+            substantial
+                .note()
+                .unwrap()
+                .contains("hit its thinking limit")
+        );
+
+        // Long thinking triggers unconditionally even without hitting a budget.
+        let long = ThinkingObservation {
+            reasoning_chars: LONG_THINKING_CHARS,
+            budget_exhausted: false,
+        };
+        assert!(long.is_long());
     }
 }
