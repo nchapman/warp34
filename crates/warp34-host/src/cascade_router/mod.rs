@@ -22,8 +22,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cascade::{
-    CascadeInput, IntakeAssessor, Lane, ReassessAssessor, build_escalate_block,
-    build_intake_request, decide_cascade, is_affirmation, is_trivial_acknowledgment,
+    CascadeInput, ContextAssessor, IntakeAssessor, Lane, ThinkingObservation,
+    build_context_observe_prompt, build_escalate_block, build_intake_request, decide_cascade,
+    is_affirmation, is_trivial_acknowledgment, latest_assistant_thinking_chars,
     parse_intake_assessment,
 };
 use input::{
@@ -275,6 +276,16 @@ impl<V> SessionHoldMap<V> {
         self.map.get(key)
     }
 
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key);
+        if removed.is_some()
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
+            self.order.remove(pos);
+        }
+        removed
+    }
+
     fn insert(&mut self, key: String, value: V) {
         if self.map.insert(key.clone(), value).is_some() {
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
@@ -298,17 +309,22 @@ pub struct CascadeRouter {
     empty_candidates: Arc<[CloudCandidate]>,
     local_base_effort: String,
     session_holds: Mutex<SessionHoldMap<HeldTarget>>,
-    /// Per-session count of held-local tool-loop turns since the last difficulty re-assessment.
+    /// Per-session count of held-local tool-loop turns since the last observation check.
     reassess_counters: Mutex<SessionHoldMap<u32>>,
+    /// Server-recorded thinking trace observation from the most recent completed local turn per
+    /// session (captures long traces and thinking-budget exhaustion even if the client strips
+    /// reasoning blocks from subsequent requests).
+    last_local_thinking: Mutex<SessionHoldMap<ThinkingObservation>>,
     proxy: Option<UpstreamProxy>,
     metrics: Arc<RouterMetrics>,
     reassess_interval: usize,
     escalate_block: String,
-    /// Server-supplied in-process decision-readout closure (attached after the server state
-    /// exists). `RwLock` because `route_*` takes `&self`.
+    /// Server-supplied in-process `/v1/decisions` fallback assessor (used for non-Chat ingress
+    /// where the request body is not an OpenAI Chat `messages` array).
     intake_assessor: RwLock<Option<IntakeAssessor>>,
-    /// Server-supplied generation-based difficulty re-assessor (rides the warm conversation KV).
-    reassess_assessor: RwLock<Option<ReassessAssessor>>,
+    /// Server-supplied full-context observation assessor (rides the warm conversation KV cache
+    /// on OpenAI Chat ingress for both mid-chat user turns and in-flight tool-loop checks).
+    context_assessor: RwLock<Option<ContextAssessor>>,
 }
 
 fn proto_index(protocol: ApiProtocol) -> usize {
@@ -423,12 +439,13 @@ impl CascadeRouter {
             local_base_effort,
             session_holds: Mutex::new(SessionHoldMap::default()),
             reassess_counters: Mutex::new(SessionHoldMap::default()),
+            last_local_thinking: Mutex::new(SessionHoldMap::default()),
             proxy,
             metrics: Arc::new(RouterMetrics::default()),
             reassess_interval: cfg.reassess_interval,
             escalate_block: build_escalate_block(&cfg.escalate_rules),
             intake_assessor: RwLock::new(None),
-            reassess_assessor: RwLock::new(None),
+            context_assessor: RwLock::new(None),
         })
     }
 
@@ -440,11 +457,35 @@ impl CascadeRouter {
         }
     }
 
-    /// Attach the generation-based difficulty re-assessor (rides the normal local generation engine
-    /// over the warm conversation prefix with a LOCAL/CLOUD output grammar).
-    pub fn set_reassess_assessor(&self, assessor: ReassessAssessor) {
-        if let Ok(mut guard) = self.reassess_assessor.write() {
+    /// Attach the full-context observation assessor (rides the normal local generation engine over
+    /// the warm conversation prefix with a LOCAL/CLOUD output grammar, used for both mid-chat user
+    /// turns and in-flight tool-loop checks on Chat ingress).
+    pub fn set_context_assessor(&self, assessor: ContextAssessor) {
+        if let Ok(mut guard) = self.context_assessor.write() {
             *guard = Some(assessor);
+        }
+    }
+
+    /// Record the thinking-trace observation from a completed local turn for `session_key` so the
+    /// next turn can immediately observe long thinking traces or thinking-budget exhaustion even
+    /// if the client strips `reasoning_content` from message history.
+    pub fn record_local_thinking(
+        &self,
+        session_key: &str,
+        reasoning_chars: usize,
+        budget_exhausted: bool,
+    ) {
+        if session_key.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.last_local_thinking.lock() {
+            map.insert(
+                session_key.to_string(),
+                ThinkingObservation {
+                    reasoning_chars,
+                    budget_exhausted,
+                },
+            );
         }
     }
 
@@ -553,46 +594,103 @@ impl CascadeRouter {
             && !canonical.has_images
             && is_trivial_acknowledgment(&task_text)
             && (!cloud_held || !is_affirmation(&task_text));
+        // Combine client-visible thinking length in the latest assistant block with any
+        // server-recorded thinking observation from the previous completed local turn.
+        let recorded_thinking = resolved_session_key
+            .as_deref()
+            .and_then(|key| {
+                self.last_local_thinking
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(key).copied())
+            })
+            .unwrap_or_default();
+        let thinking_obs = ThinkingObservation {
+            reasoning_chars: latest_assistant_thinking_chars(&canonical.blocks),
+            budget_exhausted: false,
+        }
+        .merge(recorded_thinking);
+
         let (intake_tier, intake_confidence) = if trivial_local {
             (Some(Lane::Local), None)
-        } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage) {
-            let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
-            match assessor {
-                Some(assessor) => {
-                    match assessor(build_intake_request(
-                        &task_text,
-                        prior_assistant.as_deref(),
-                        &self.escalate_block,
-                    ))
-                    .await
-                    {
-                        Ok(resp) => match parse_intake_assessment(&resp) {
+        } else if matches!(event, TurnEvent::TaskStart) && self.escalate_block.is_empty() {
+            // Purely observational: on turn 0 with no prior assistant turns and no user
+            // escalation rules, there is no current-state struggle/frustration to observe yet.
+            (Some(Lane::Local), None)
+        } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage)
+            && !cloud_candidates.is_empty()
+        {
+            // Prefer the full-context warm-KV assessor on OpenAI Chat ingress so mid-chat user
+            // turns see the entire live conversation (and warm the radix KV cache for local
+            // replies); fall back to `/v1/decisions` on non-Chat ingress.
+            let context_assessor = if matches!(protocol, ApiProtocol::OpenAiChat) {
+                self.context_assessor.read().ok().and_then(|g| g.clone())
+            } else {
+                None
+            };
+            if let Some(assessor) = context_assessor {
+                let prompt =
+                    build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
+                match assessor(body.clone(), prompt, resolved_session_key.clone()).await {
+                    Ok(resp) => {
+                        if let Some(key) = resolved_session_key.as_deref()
+                            && let Ok(mut map) = self.last_local_thinking.lock()
+                        {
+                            map.remove(key);
+                        }
+                        match parse_intake_assessment(&resp) {
                             Some((tier, confidence)) => (Some(tier), Some(confidence)),
                             None => (None, None),
-                        },
-                        Err(e) => {
-                            eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
-                            (None, None)
                         }
                     }
+                    Err(e) => {
+                        eprintln!("[warp34-cascade] user-turn observation fallback to local: {e}");
+                        (None, None)
+                    }
                 }
-                None => (None, None),
+            } else {
+                let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
+                match assessor {
+                    Some(assessor) => {
+                        match assessor(build_intake_request(
+                            &task_text,
+                            prior_assistant.as_deref(),
+                            &self.escalate_block,
+                        ))
+                        .await
+                        {
+                            Ok(resp) => match parse_intake_assessment(&resp) {
+                                Some((tier, confidence)) => (Some(tier), Some(confidence)),
+                                None => (None, None),
+                            },
+                            Err(e) => {
+                                eprintln!(
+                                    "[warp34-cascade] intake assessor fallback to local: {e}"
+                                );
+                                (None, None)
+                            }
+                        }
+                    }
+                    None => (None, None),
+                }
             }
         } else {
             (None, None)
         };
-        // Periodic difficulty re-assessment (Chat ingress only — the review rides the OpenAI-chat
-        // body over its warm KV cache): while held-local, every `reassess_interval` tool-loop
-        // turns re-assess the conversation over its warm KV cache and upgrade to cloud if the
-        // trajectory shows repeated failure / no forward progress (upgrade-only, evidence-based —
-        // not task complexity). The count resets on each task boundary and after each re-assessment.
-        // The counter lock is released before the assessor await.
+        // In-flight observation check (Chat ingress only — rides the OpenAI-chat body over its
+        // warm KV cache): while held-local, fires immediately whenever the previous assistant turn
+        // produced an abnormally long thinking trace or hit its thinking limit, and otherwise
+        // periodically every `reassess_interval` tool-loop turns. Upgrade-only, purely
+        // observational. The counter resets on each user turn and after each check.
         let mut reassess_tier = None;
         if self.reassess_interval > 0
             && matches!(protocol, ApiProtocol::OpenAiChat)
             && !cloud_candidates.is_empty()
             && let Some(key) = resolved_session_key.as_deref()
         {
+            let long_thinking_due = matches!(event, TurnEvent::ToolResult)
+                && matches!(held_target, Some(HeldTarget::Local))
+                && thinking_obs.is_long();
             let due = if let Ok(mut counters) = self.reassess_counters.lock() {
                 match event {
                     TurnEvent::TaskStart | TurnEvent::UserMessage => {
@@ -600,25 +698,35 @@ impl CascadeRouter {
                         false
                     }
                     TurnEvent::ToolResult if matches!(held_target, Some(HeldTarget::Local)) => {
-                        let n = counters.get(key).copied().unwrap_or(0) + 1;
-                        if n as usize >= self.reassess_interval {
+                        if long_thinking_due {
                             counters.insert(key.to_string(), 0);
                             true
                         } else {
-                            counters.insert(key.to_string(), n);
-                            false
+                            let n = counters.get(key).copied().unwrap_or(0) + 1;
+                            if n as usize >= self.reassess_interval {
+                                counters.insert(key.to_string(), 0);
+                                true
+                            } else {
+                                counters.insert(key.to_string(), n);
+                                false
+                            }
                         }
                     }
                     _ => false,
                 }
             } else {
-                false
+                long_thinking_due
             };
             if due {
-                let assessor = self.reassess_assessor.read().ok().and_then(|g| g.clone());
+                let assessor = self.context_assessor.read().ok().and_then(|g| g.clone());
                 if let Some(assessor) = assessor {
-                    match assessor(body.clone(), resolved_session_key.clone()).await {
+                    let prompt =
+                        build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
+                    match assessor(body.clone(), prompt, resolved_session_key.clone()).await {
                         Ok(resp) => {
+                            if let Ok(mut map) = self.last_local_thinking.lock() {
+                                map.remove(key);
+                            }
                             reassess_tier = parse_intake_assessment(&resp).map(|(lane, _)| lane);
                         }
                         Err(e) => {
@@ -749,8 +857,8 @@ mod tests {
             price_override: None,
             capabilities: ModelCapabilities::default(),
         }]);
-        // The re-assessor always reports the task has proven harder than thought (CLOUD).
-        router.set_reassess_assessor(Arc::new(|_body, _session| {
+        // The context assessor always reports demonstrated struggle (CLOUD).
+        router.set_context_assessor(Arc::new(|_body, _prompt, _session| {
             Box::pin(async {
                 Ok(
                     serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD",
@@ -844,7 +952,7 @@ mod tests {
             price_override: None,
             capabilities: ModelCapabilities::default(),
         }]);
-        router.set_reassess_assessor(Arc::new(|_body, _session| {
+        router.set_context_assessor(Arc::new(|_body, _prompt, _session| {
             Box::pin(async {
                 Ok(serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD"}}}))
             }) as crate::cascade_router::cascade::IntakeFuture
@@ -1021,5 +1129,227 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(d.basis, RoutingBasis::CascadeTrivialLocal);
+    }
+
+    #[tokio::test]
+    async fn user_turn_uses_full_context_assessor_and_task_start_without_rules_stays_local() {
+        use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut router = CascadeRouter::load(CascadeRouterConfig {
+            cloud_model: None,
+            local_base_effort: "high".to_string(),
+            offline: true,
+            reassess_interval: 10,
+            escalate_rules: vec![],
+        })
+        .unwrap();
+        router.cloud_candidates_by_proto[0] = Arc::from(vec![CloudCandidate {
+            tier_label: "standard",
+            name: "cloud".to_string(),
+            wire: "cloud".to_string(),
+            endpoint: ProviderEndpoint {
+                provider_id: "test".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                dialect: WireDialect::OpenAiChatCompat,
+                api_key: None,
+                env_hint: "TEST".to_string(),
+            },
+            fallback_endpoint: None,
+            price_override: None,
+            capabilities: ModelCapabilities::default(),
+        }]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_prompt = Arc::new(Mutex::new(String::new()));
+        let calls_c = Arc::clone(&calls);
+        let seen_c = Arc::clone(&seen_prompt);
+        router.set_context_assessor(Arc::new(move |body, prompt, _session| {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            *seen_c.lock().unwrap() = prompt;
+            assert!(body.get("messages").is_some());
+            Box::pin(async {
+                Ok(serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD"}}}))
+            }) as crate::cascade_router::cascade::IntakeFuture
+        }));
+
+        // TaskStart with no escalation rules: nothing to observe yet -> LOCAL with 0 assessor calls.
+        let start = SerializedCascadeInput {
+            blocks: vec![input::CascadeRoleBlock {
+                role: "user".to_string(),
+                content: "build a new multi-room speaker grouping feature".to_string(),
+            }],
+            last_role: "user".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 1,
+            event: TurnEvent::TaskStart,
+        };
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                start,
+                &serde_json::json!({"messages": [{"role": "user", "content": "build it"}]}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(d.target, RouteTarget::Local));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Mid-chat UserMessage (e.g. frustrated user): rides the full-context assessor -> CLOUD.
+        let mid_chat = SerializedCascadeInput {
+            blocks: vec![
+                input::CascadeRoleBlock {
+                    role: "user".to_string(),
+                    content: "start an endpoint on xfold".to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "assistant".to_string(),
+                    content: "trying script again".to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "user".to_string(),
+                    content: "bro this is out of hand. you're killing me.".to_string(),
+                },
+            ],
+            last_role: "user".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 3,
+            event: TurnEvent::UserMessage,
+        };
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                mid_chat,
+                &serde_json::json!({"messages": [{"role": "user", "content": "bro this is out of hand"}]}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(d.target, RouteTarget::Cloud(_)));
+        assert_eq!(d.basis, RoutingBasis::CascadeIntakeCloud);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(seen_prompt.lock().unwrap().contains("frustrated"));
+    }
+
+    #[tokio::test]
+    async fn long_thinking_trace_triggers_immediate_inflight_audit() {
+        use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
+
+        let mut router = CascadeRouter::load(CascadeRouterConfig {
+            cloud_model: None,
+            local_base_effort: "high".to_string(),
+            offline: true,
+            reassess_interval: 10,
+            escalate_rules: vec![],
+        })
+        .unwrap();
+        router.cloud_candidates_by_proto[0] = Arc::from(vec![CloudCandidate {
+            tier_label: "standard",
+            name: "cloud".to_string(),
+            wire: "cloud".to_string(),
+            endpoint: ProviderEndpoint {
+                provider_id: "test".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                dialect: WireDialect::OpenAiChatCompat,
+                api_key: None,
+                env_hint: "TEST".to_string(),
+            },
+            fallback_endpoint: None,
+            price_override: None,
+            capabilities: ModelCapabilities::default(),
+        }]);
+        router
+            .session_holds
+            .lock()
+            .unwrap()
+            .insert("sess".to_string(), HeldTarget::Local);
+
+        let seen_prompt = Arc::new(Mutex::new(String::new()));
+        let seen_c = Arc::clone(&seen_prompt);
+        router.set_context_assessor(Arc::new(move |_body, prompt, _session| {
+            *seen_c.lock().unwrap() = prompt;
+            Box::pin(async {
+                Ok(serde_json::json!({"answers": {"tier": {"type": "choice", "choice": "CLOUD"}}}))
+            }) as crate::cascade_router::cascade::IntakeFuture
+        }));
+
+        // Server observed the previous local turn hit its thinking budget (even if client strips
+        // reasoning_content from the next request). Must audit immediately on turn 1 (< 10).
+        router.record_local_thinking("sess", 42_000, true);
+        let tool_turn = SerializedCascadeInput {
+            blocks: vec![
+                input::CascadeRoleBlock {
+                    role: "assistant".to_string(),
+                    content: r#"[{"type":"text","text":"running tool"}]"#.to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "tool".to_string(),
+                    content: "ok".to_string(),
+                },
+            ],
+            last_role: "tool".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 2,
+            event: TurnEvent::ToolResult,
+        };
+        let d = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                tool_turn,
+                &serde_json::json!({"messages": []}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(d.target, RouteTarget::Cloud(_)));
+        assert_eq!(d.basis, RoutingBasis::CascadeReassessCloud);
+        let prompt = seen_prompt.lock().unwrap().clone();
+        assert!(prompt.contains("42000 chars"));
+        assert!(prompt.contains("hit its thinking limit"));
+
+        // `reassess_interval = 0` must still disable in-flight observation checks even on long
+        // thinking traces (honoring `--router-reassess 0` as the kill switch).
+        router.reassess_interval = 0;
+        router.record_local_thinking("sess", 80_000, true);
+        let tool_turn2 = SerializedCascadeInput {
+            blocks: vec![
+                input::CascadeRoleBlock {
+                    role: "assistant".to_string(),
+                    content: r#"[{"type":"text","text":"running tool"}]"#.to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "tool".to_string(),
+                    content: "ok".to_string(),
+                },
+            ],
+            last_role: "tool".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 3,
+            event: TurnEvent::ToolResult,
+        };
+        let d2 = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                tool_turn2,
+                &serde_json::json!({"messages": []}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(d2.target, RouteTarget::Local));
+        assert_eq!(d2.basis, RoutingBasis::SessionHeld);
     }
 }

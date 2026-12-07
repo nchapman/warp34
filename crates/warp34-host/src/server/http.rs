@@ -515,21 +515,23 @@ impl OpenAiServerState {
             })
         });
         router.set_intake_assessor(assessor);
-        // Generation-based difficulty re-assessor: appends the review question to the warm
+        // Full-context observation assessor: appends the observation prompt to the warm
         // conversation and reads a grammar-constrained LOCAL/CLOUD answer (radix KV reuse).
-        let weak_reassess = Arc::downgrade(self);
-        let reassess: crate::cascade_router::cascade::ReassessAssessor =
-            Arc::new(move |body, session_key| {
-                let weak = weak_reassess.clone();
+        // Used for both mid-chat user turns and in-flight tool-loop checks on OpenAI Chat ingress.
+        let weak_context = Arc::downgrade(self);
+        let context_assessor: crate::cascade_router::cascade::ContextAssessor =
+            Arc::new(move |body, prompt, session_key| {
+                let weak = weak_context.clone();
                 Box::pin(async move {
                     let s = weak
                         .upgrade()
                         .ok_or_else(|| "server state dropped".to_string())?;
-                    let label = run_reassess_generation(&s, &body, session_key.as_deref()).await?;
+                    let label =
+                        run_context_assessment(&s, &body, &prompt, session_key.as_deref()).await?;
                     Ok(json!({"answers": {"tier": {"type": "choice", "choice": label}}}))
                 })
             });
-        router.set_reassess_assessor(reassess);
+        router.set_context_assessor(context_assessor);
     }
 
     pub fn resolve_request_lora(
@@ -2058,6 +2060,11 @@ async fn generate(
     );
     let stream = prepared.stream;
     let include_usage = prepared.include_usage;
+    let router_session_key = cascade_decision.as_ref().and_then(|_| {
+        affinity
+            .pin_session_key
+            .or(affinity.record_after_select_key)
+    });
     let output = output_stream(
         s,
         generation,
@@ -2069,6 +2076,7 @@ async fn generate(
         id,
         log,
         admission,
+        router_session_key,
     );
     if stream {
         let events = async_stream::stream! {
@@ -2124,16 +2132,18 @@ async fn generate(
     }
 }
 
-/// Difficulty re-assessment that rides the normal local generation engine over the warm conversation
-/// prefix (radix KV reuse). Appends the high-signal review question to the chat messages and forces
-/// the answer to LOCAL/CLOUD via a choice grammar, so only the question + answer prefill/decode —
-/// the conversation is already cached. Returns the generated label (uppercased, trimmed).
-async fn run_reassess_generation(
+/// Full-context observation check that rides the normal local generation engine over the warm
+/// conversation prefix (radix KV reuse). Appends `prompt` as a user turn to the chat messages and
+/// forces the answer to LOCAL/CLOUD via a choice grammar, so only the new turn + prompt + answer
+/// prefill/decode — the prior conversation is already cached (and any new user message is warmed
+/// in the radix cache for the local reply that follows). Returns the generated label.
+async fn run_context_assessment(
     s: &Arc<OpenAiServerState>,
     body: &Value,
+    prompt: &str,
     session_key: Option<&str>,
 ) -> Result<String, String> {
-    // Ride the warm conversation KV cache: the review reuses the client's exact messages and every
+    // Ride the warm conversation KV cache: the audit reuses the client's exact messages and every
     // field that renders into the prompt so the prefix matches the served conversation. The Qwen4
     // template emits the reasoning effort in a leading system turn ("Reasoning effort is set to
     // <effort>.") and renders the tool definitions into a `# Tools` system section, so overriding
@@ -2153,7 +2163,7 @@ async fn run_reassess_generation(
         .ok_or_else(|| "reassess: no chat messages to re-assess".to_string())?;
     messages.push(json!({
         "role": "user",
-        "content": crate::cascade_router::cascade::REASSESS_PROMPT,
+        "content": prompt,
     }));
     for k in [
         "response_format",
@@ -2243,6 +2253,7 @@ async fn run_reassess_generation(
         id,
         log,
         admission,
+        None,
     ));
     while let Some(item) = output.next().await {
         match item {
@@ -2396,6 +2407,7 @@ fn output_stream(
     id: String,
     mut log: TurnLog,
     admission: OwnedSemaphorePermit,
+    router_session_key: Option<String>,
 ) -> impl Stream<Item = Output> + Send {
     async_stream::stream! {
         let _admission = admission;
@@ -2406,6 +2418,7 @@ fn output_stream(
         let mut text = String::new();
         let mut count = 0;
         let mut cached = 0;
+        let mut thinking_budget_hit = false;
         let mut done = false;
         let mut stopped = false;
         let mut logs = Vec::new();
@@ -2478,7 +2491,10 @@ fn output_stream(
                     if matched { stopped = true; done = true; break; }
                 }
                 GenerationEvent::Finished { cached_tokens, thinking_budget_exhausted, .. } => {
-                    if thinking_budget_exhausted { log.mark_thinking_budget_exhausted(); }
+                    if thinking_budget_exhausted {
+                        thinking_budget_hit = true;
+                        log.mark_thinking_budget_exhausted();
+                    }
                     cached = cached_tokens; done = true; break;
                 }
                 GenerationEvent::Error(err) => { log.finish("error", false); yield Output::Error(err); return; }
@@ -2498,12 +2514,17 @@ fn output_stream(
         let delta = delta_value(tail,&mut tool_index);
         if chat && delta.as_object().is_some_and(|o| !o.is_empty()) { yield Output::Delta(chunk(delta,Value::Null)); }
         if chat {
-            let reasoning_override = turn
+            let reasoning_chars = turn
                 .reasoning_content
                 .as_deref()
-                .is_none_or(str::is_empty)
-                .then_some(0);
+                .map_or(0, |r| r.chars().count());
+            let reasoning_override = (reasoning_chars == 0).then_some(0);
             log.set_turn_outcome(reasoning_override, turn.tool_calls.len());
+            if let Some(ref key) = router_session_key
+                && let Some(ref router) = s.cascade_router
+            {
+                router.record_local_thinking(key, reasoning_chars, thinking_budget_hit);
+            }
         }
         let finish = if chat && !turn.tool_calls.is_empty() { "tool_calls" } else if !stopped && (count >= params.max_tokens || hit_limit) { "length" } else { "stop" };
         let lp = if !params.logprobs { Value::Null } else if chat { json!({"content":logs}) } else { super::completion_logprobs(&logs, &mut 0) };

@@ -1,14 +1,14 @@
-//! Cascade router decision core: intake capability lane + periodic difficulty re-assessment.
+//! Cascade router decision core: observation-based routing over the live conversation context.
 //!
-//! One assessor (the loaded workhorse's in-process decision readout), two prompts:
-//! - **Intake** (`TurnEvent::TaskStart` / `UserMessage`): the workhorse self-assesses the task
-//!   via its own `/v1/decisions` readout into a routing lane `LOCAL` / `CLOUD`. No extra model,
-//!   no HTTP. User escalation rules (natural-language one-liners) are appended to the readout so
-//!   a specific use case ("send all CUDA coding to cloud") just works.
-//! - **Re-assessment** (every N held-local tool-loop turns): the same assessor re-reads a recent
-//!   trajectory window and asks whether the task has proven harder than initially thought;
-//!   `CLOUD` escalates (upgrade-only). This replaces the retired lexical struggle scorer, which
-//!   was domain-fragile (out-of-domain vocabulary read as struggle).
+//! One assessor (the loaded workhorse riding the warm conversation KV cache on Chat ingress, with
+//! an in-process `/v1/decisions` fallback for non-Chat ingress), purely observational — judging
+//! what is already happening in the conversation rather than trying to predict task outcomes:
+//! - **User turns (`TurnEvent::UserMessage`, and `TaskStart` when escalation rules exist)**:
+//!   observes the full warm conversation for user frustration/pushback, excessively long or
+//!   stalled thinking traces, stalled progress, or matching user escalation rules.
+//! - **In-flight tool turns (`TurnEvent::ToolResult`)**: fires periodically every N held-local
+//!   turns AND immediately whenever the previous assistant turn produced a very long thinking
+//!   trace or hit its thinking limit, upgrading to cloud on demonstrated struggle (upgrade-only).
 //!
 //! Sticky session holds and no-downgrade-until-turn-complete are preserved by the caller
 //! (`CascadeRouter::commit_session_hold`). PII pinning was dropped with the PII head; cloud
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::input::TurnEvent;
+use super::input::{CascadeRoleBlock, TurnEvent};
 use super::policy::{
     CloudCandidate, CloudRouteTarget, HeldTarget, RouteTarget, RoutingBasis, RoutingDecision,
 };
@@ -61,32 +61,109 @@ impl Lane {
     }
 }
 
-/// The intake question: the workhorse decides whether it can handle the task (LOCAL) or it
-/// genuinely needs the frontier-capable cloud model (CLOUD). Local-biased by design — the local
-/// workhorse punches into what used to be "standard" territory, and the periodic difficulty
-/// re-assessment is the safety net that escalates a local session that goes off-track, so intake
-/// should only spill work that clearly exceeds the local model.
-const LOCAL_CLOUD_PROMPT: &str = "You are a routing assessor for a local-first coding agent. \
-Decide whether the LOCAL workhorse can handle the user's task well, or whether it genuinely needs \
-the CLOUD model.\n\
-LOCAL: the capable local workhorse model running on this machine. It handles the vast majority of \
-coding work well — routine to complex edits, multi-file changes, debugging, UI/layout work, \
-well-scoped features, common framework and library usage, and continuing an in-progress task.\n\
-CLOUD: a frontier-capable cloud model. Choose it only when the task genuinely exceeds the local \
-workhorse — the hardest long-horizon problems, deep specialization, research-grade difficulty — \
-or when a user escalation rule below applies.\n\
-Default to LOCAL. Only choose CLOUD when the task clearly exceeds the local model or an escalation \
-rule matches. Answer with the single label LOCAL or CLOUD.";
+/// Thinking-trace character threshold (~4,000 tokens; ~p95 on real coding-agent traces) above
+/// which an assistant turn is flagged as an abnormally long thinking trace and triggers an
+/// immediate in-flight observation check instead of waiting for `reassess_interval`.
+pub const LONG_THINKING_CHARS: usize = 16_000;
 
-/// Max chars of the prior assistant response carried into intake as context (tail-preserved) so a
-/// referential follow-up resolves without bloating the readout prompt.
+/// Factual observation about the previous assistant turn's thinking trace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingObservation {
+    pub reasoning_chars: usize,
+    pub budget_exhausted: bool,
+}
+
+impl ThinkingObservation {
+    /// Whether the previous assistant turn produced a noticeably long thinking trace or hit its
+    /// thinking budget — enough to trigger an immediate in-flight observation check.
+    pub fn is_long(&self) -> bool {
+        self.budget_exhausted || self.reasoning_chars >= LONG_THINKING_CHARS
+    }
+
+    /// Combine a client-visible thinking length with the server's recorded local turn observation.
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            reasoning_chars: self.reasoning_chars.max(other.reasoning_chars),
+            budget_exhausted: self.budget_exhausted || other.budget_exhausted,
+        }
+    }
+
+    /// Format a concise, factual 1-line observation note when thinking was unusually long or hit
+    /// the thinking limit (so the assessor sees the exact measurement even if the client stripped
+    /// reasoning blocks from the message history).
+    pub fn note(&self) -> Option<String> {
+        if !self.is_long() {
+            return None;
+        }
+        let approx_tokens = self.reasoning_chars / 4;
+        if self.budget_exhausted && self.reasoning_chars > 0 {
+            Some(format!(
+                "[Observed state: the previous local assistant turn produced a very long thinking \
+                 trace (~{} chars / ~{} tokens) and hit its thinking limit.]",
+                self.reasoning_chars, approx_tokens
+            ))
+        } else if self.budget_exhausted {
+            Some(
+                "[Observed state: the previous local assistant turn hit its thinking limit.]"
+                    .to_string(),
+            )
+        } else {
+            Some(format!(
+                "[Observed state: the previous local assistant turn produced a very long thinking \
+                 trace (~{} chars / ~{} tokens).]",
+                self.reasoning_chars, approx_tokens
+            ))
+        }
+    }
+}
+
+/// Sum the character length of `"type": "thinking"` parts in the latest assistant block.
+pub fn latest_assistant_thinking_chars(blocks: &[CascadeRoleBlock]) -> usize {
+    let Some(last_asst) = blocks.iter().rfind(|b| b.role == "assistant") else {
+        return 0;
+    };
+    let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(&last_asst.content) else {
+        return 0;
+    };
+    parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("thinking"))
+        .filter_map(|p| p.get("thinking").and_then(Value::as_str))
+        .map(|s| s.chars().count())
+        .sum()
+}
+
+/// User-turn observation prompt (used on `UserMessage` — and `TaskStart` when escalation rules
+/// exist — riding the full warm conversation context on Chat ingress). Strictly observational:
+/// judges what is already happening in the conversation, never predicting future task difficulty.
+pub const USER_TURN_OBSERVE_PROMPT: &str = "You are auditing a live coding session running on the \
+local workhorse model to decide whether the current turn should stay LOCAL or upgrade to CLOUD. \
+Judge strictly by what is observable in the conversation right now — do NOT try to predict \
+whether a task sounds hard or complex.\n\
+Choose CLOUD only when you directly observe one of these in the current state:\n\
+- the user is frustrated, impatient, or pushing back (e.g. calling out that the assistant went \
+off track, is obsessing over the wrong thing, missed the point, or broke/still hasn't fixed \
+something)\n\
+- the user is stepping in to stop, redirect, or repeat a correction because the assistant ignored \
+earlier guidance or kept misunderstanding the setup\n\
+- recent assistant turns produced excessively long, rambling, circular, or stalled thinking \
+traces (hesitating before acting or hitting the thinking limit)\n\
+- the session is already stuck in a loop: repeating failed edits/commands/tests, the same error \
+recurring, or undoing and redoing work with no forward progress\n\
+- an explicit user escalation rule below matches\n\
+Choose LOCAL by default when the user is giving normal direction, a new request, follow-up \
+instructions, or neutral feedback and the session is moving forward — even if the request is \
+large, subtle, or complex.\n\
+Do not escalate to predict future difficulty. Answer with the single label LOCAL or CLOUD.";
+
+/// Max chars of the prior assistant response carried into the non-Chat fallback readout
+/// (tail-preserved) so a referential follow-up resolves without bloating the readout prompt.
 const PRIOR_CONTEXT_CHARS: usize = 2000;
-/// Cap on the new user request fed to the intake readout. The task statement leads, so the head
-/// is kept; a pasted file beyond this bound is left to the serving path, not the lane readout.
+/// Cap on the new user request fed to the non-Chat fallback readout.
 const TASK_CONTEXT_CHARS: usize = 8000;
-/// Total char budget for the user escalation-rule block appended to the intake readout. Bounded
-/// like the task/prior context so an oversized operator policy cannot overflow the readout — which
-/// would silently fall back to local and drop the very escalation the operator requested.
+/// Total char budget for the user escalation-rule block appended to the readout. Bounded like the
+/// task/prior context so an oversized operator policy cannot overflow the readout — which would
+/// silently fall back to local and drop the very escalation the operator requested.
 const ESCALATE_RULES_CHARS: usize = 2000;
 
 /// Build the in-process `/v1/decisions` intake request for the NEW user request, optionally with
@@ -150,10 +227,9 @@ pub fn build_intake_request(
         None => task,
     };
     let mut instructions = format!(
-        "{LOCAL_CLOUD_PROMPT}\nAssess the NEW user request; any prior assistant response is context \
-only, not the task to route. If the request is referential (\"continue\", \"yep\", \"do that\"), \
-resolve it against the prior response to determine the actual task, then assess that task. Which \
-lane handles it well: LOCAL or CLOUD?"
+        "{USER_TURN_OBSERVE_PROMPT}\nAssess the current state after the NEW user message; any \
+prior assistant response is context for what just happened. Which lane should handle this turn: \
+LOCAL or CLOUD?"
     );
     instructions.push_str(escalate_block);
     json!({
@@ -368,31 +444,59 @@ pub fn is_affirmation(content: &str) -> bool {
         .any(|w| AFFIRM.contains(&w))
 }
 
-/// The re-assessment question, appended as a user turn to the warm conversation and answered under
-/// a LOCAL/CLOUD output grammar. Evidence-based by design: it judges concrete struggle vs concrete
-/// progress in the trajectory, with explicit guards against the two failure modes — complexity or
-/// length alone is not struggle, and confident-but-circular work still counts as stuck. This is the
-/// single tunable safety net that replaced the domain-fragile lexical struggle scorer.
+/// In-flight observation prompt, appended as a user turn to the warm conversation on `ToolResult`
+/// checks and answered under a LOCAL/CLOUD output grammar. Strictly observational: judges concrete
+/// struggle, excessively long/stalled thinking, or user frustration already visible in the
+/// trajectory — never predicting future task difficulty.
 pub const REASSESS_PROMPT: &str = "You are auditing a coding session that is running on the local \
 workhorse model, to decide whether it should be handed to a stronger cloud model. Judge strictly \
-by what the trajectory shows, not by how complex the task sounds.\n\
-Choose CLOUD only on concrete evidence the local model is stuck:\n\
+by what the trajectory shows right now, not by how complex the task sounds.\n\
+Choose CLOUD only on concrete evidence already visible in the session:\n\
 - repeating the same failed edit, command, or test without trying a new approach\n\
 - the same error recurring across turns without being resolved\n\
 - circling back to earlier ideas, or undoing and redoing work, with no forward progress\n\
+- excessively long, rambling, circular, or stalled thinking traces (hesitating before acting or \
+hitting the thinking limit) without commensurate progress\n\
 - repeated guessing, confusion, or self-contradiction in the reasoning\n\
+- visible user frustration or unresolved pushback in recent user messages\n\
 Choose LOCAL when the work is moving forward, even if the task is hard or slow:\n\
 - errors are being diagnosed and fixed\n\
 - edits and tests are landing and subgoals are completing\n\
-- the reasoning is advancing toward a solution\n\
-A long or difficult task is not itself a reason to escalate. Escalate only on demonstrated, \
-repeated struggle or stalled progress. Answer with the single label LOCAL or CLOUD.";
+- the reasoning is concise and advancing toward a solution\n\
+A long or difficult task is not itself a reason to escalate, and do not escalate to predict \
+future difficulty. Escalate only on demonstrated struggle, stalled thinking, or frustration \
+already happening in the trajectory. Answer with the single label LOCAL or CLOUD.";
 
-/// In-process difficulty re-assessor: rides the normal local generation engine over the warm
-/// conversation prefix (radix KV reuse) with the review question appended and a LOCAL/CLOUD output
-/// grammar. Takes the original request body and the session key (for worker affinity), returns the
-/// assessment JSON (`answers.tier.choice`). The server supplies this closure after the router loads.
-pub type ReassessAssessor = Arc<dyn Fn(Value, Option<String>) -> IntakeFuture + Send + Sync>;
+/// Build the prompt appended to the warm conversation for a full-context observation check.
+pub fn build_context_observe_prompt(
+    event: TurnEvent,
+    escalate_block: &str,
+    thinking_obs: ThinkingObservation,
+) -> String {
+    let mut out = String::new();
+    if let Some(note) = thinking_obs.note() {
+        out.push_str(&note);
+        out.push_str("\n\n");
+    }
+    match event {
+        TurnEvent::TaskStart | TurnEvent::UserMessage => {
+            out.push_str(USER_TURN_OBSERVE_PROMPT);
+            if !escalate_block.is_empty() {
+                out.push_str(escalate_block);
+            }
+        }
+        TurnEvent::ToolResult => {
+            out.push_str(REASSESS_PROMPT);
+        }
+    }
+    out
+}
+
+/// In-process full-context observation assessor: rides the normal local generation engine over the
+/// warm conversation prefix (radix KV reuse) with the observation prompt appended and a
+/// LOCAL/CLOUD output grammar. Takes the original request body, the observation prompt, and the
+/// session key (for worker affinity), and returns the assessment JSON (`answers.tier.choice`).
+pub type ContextAssessor = Arc<dyn Fn(Value, String, Option<String>) -> IntakeFuture + Send + Sync>;
 
 /// Inputs to the pure cascade decision (signals computed by the async caller).
 pub struct CascadeInput<'a> {
@@ -748,14 +852,39 @@ mod tests {
 
     #[test]
     fn reassess_prompt_is_evidence_based_with_false_positive_guards() {
-        // Concrete struggle criteria (not a vague "harder than thought" delta).
+        // Concrete struggle criteria (including long/stalled thinking and user frustration).
         assert!(REASSESS_PROMPT.contains("repeating the same failed"));
         assert!(REASSESS_PROMPT.contains("same error recurring"));
         assert!(REASSESS_PROMPT.contains("no forward progress"));
-        // Explicit guards against the two false-positive modes: complexity/length bias.
+        assert!(REASSESS_PROMPT.contains("stalled thinking"));
+        assert!(REASSESS_PROMPT.contains("user frustration"));
+        // Explicit guards against predicting future difficulty or complexity bias.
         assert!(REASSESS_PROMPT.contains("not by how complex the task sounds"));
         assert!(REASSESS_PROMPT.contains("not itself a reason to escalate"));
+        assert!(REASSESS_PROMPT.contains("do not escalate to predict"));
         assert!(REASSESS_PROMPT.contains("LOCAL or CLOUD"));
+
+        // User-turn observation prompt is also strictly observational.
+        assert!(USER_TURN_OBSERVE_PROMPT.contains("frustrated"));
+        assert!(USER_TURN_OBSERVE_PROMPT.contains("stalled thinking"));
+        assert!(USER_TURN_OBSERVE_PROMPT.contains("Do not escalate to predict"));
+        assert!(USER_TURN_OBSERVE_PROMPT.contains("LOCAL or CLOUD"));
+
+        // Factual thinking-observation note is included only when thinking is long/exhausted.
+        let short = ThinkingObservation {
+            reasoning_chars: 2000,
+            budget_exhausted: false,
+        };
+        assert!(!short.is_long());
+        assert!(short.note().is_none());
+        let long = ThinkingObservation {
+            reasoning_chars: 24_000,
+            budget_exhausted: true,
+        };
+        assert!(long.is_long());
+        let prompt = build_context_observe_prompt(TurnEvent::ToolResult, "", long);
+        assert!(prompt.contains("24000 chars"));
+        assert!(prompt.contains("hit its thinking limit"));
     }
 
     #[test]
