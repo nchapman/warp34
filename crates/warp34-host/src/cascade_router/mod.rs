@@ -47,7 +47,7 @@ use std::{
 };
 
 /// Default re-assessment interval: re-read difficulty every N held-local tool-loop turns.
-pub const DEFAULT_REASSESS_INTERVAL: usize = 10;
+pub const DEFAULT_REASSESS_INTERVAL: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {

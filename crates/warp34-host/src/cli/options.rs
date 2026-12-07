@@ -176,7 +176,7 @@ Serving Options (warp34 serve):
                                       medium=50%, high=80%, xhigh/max=95% of min(max_tokens, 32k))
   --router-cloud <model>            Enable the local/cloud cascade router with this single cloud escalation target (provider/model, openrouter/vendor/model, or https://host/v1#model). Omit (or pass none/local) for local-only. The local workhorse handles most turns; only tasks that exceed it (or an escalation rule) spill to cloud.
   --router-escalate <rule>            Natural-language escalation rule appended to intake (repeatable), e.g. "send all cuda coding to cloud". Overrides the local-first default for matching tasks.
-  --router-reassess <turns>         Re-assess difficulty every N held-local tool-loop turns and upgrade to cloud only on demonstrated struggle (default 10; 0 disables). The review rides the warm conversation KV cache (OpenAI Chat ingress only).
+  --router-reassess <turns>         Re-assess difficulty every N held-local tool-loop turns and upgrade to cloud only on demonstrated struggle (default 5; 0 disables). The review rides the warm conversation KV cache (OpenAI Chat ingress only).
 
 Generation & Chat Options (warp34 chat / generate):
   -p, --prompt <text>                 Prompt text (omit in terminal with `warp34 chat` for interactive REPL)

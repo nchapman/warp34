@@ -232,7 +232,7 @@ may need tuning per model.
   workhorse handles the vast majority of coding work, and only tasks that genuinely exceed it spill
   to cloud. User escalation rules (`--router-escalate "send all cuda coding to cloud"`, repeatable)
   are natural-language one-liners appended to the readout that override the default for matching tasks.
-- **Re-assessment** — every `--router-reassess <turns>` held-local turns (default 10, 0 disables) the
+- **Re-assessment** — every `--router-reassess <turns>` held-local turns (default 5, 0 disables) the
   router re-assesses difficulty by running the conversation through the normal generation engine: the
   whole trajectory rides the warm session KV cache (near-zero prefill), a high-signal evidence prompt
   is appended, and a constrained `LOCAL`/`CLOUD` choice is read out. A `CLOUD` verdict upgrades the
