@@ -1,11 +1,14 @@
 //! Native cascade local/cloud router for `warp34 serve`.
 //!
-//! One assessor (the loaded workhorse's in-process decision readout), two prompts:
-//! - **Intake**: the workhorse self-assesses the task's routing lane (`LOCAL`/`CLOUD`) — no extra
-//!   model, no HTTP. User escalation rules (natural-language one-liners) override the default.
-//! - **Re-assessment**: every N held-local tool-loop turns, the same assessor re-reads a recent
-//!   trajectory window and upgrades to cloud if the task has proven harder than initially thought
-//!   (upgrade-only). Replaces the retired domain-fragile lexical struggle scorer.
+//! One full-context observation assessor (the loaded workhorse riding the warm conversation KV
+//! cache on OpenAI Chat ingress, with an in-process `/v1/decisions` fallback for non-Chat ingress):
+//! - **User turns (`UserMessage`, and `TaskStart` when `--router-escalate` rules exist)**: observes
+//!   the live conversation for user frustration/pushback, excessively long/stalled thinking,
+//!   stalled progress, or matching escalation rules. `TaskStart` without rules stays local with
+//!   zero overhead.
+//! - **In-flight tool turns (`ToolResult`)**: fires periodically every N held-local turns AND
+//!   immediately when the previous local turn produced a very long thinking trace or hit its
+//!   thinking limit (upgrade-only, disabled by `--router-reassess 0`).
 //!
 //! Retained plumbing: zero-config OpenRouter / Anthropic / OpenAI / custom HTTP spillover proxy,
 //! `models.dev` cloud-candidate resolution, sticky session holds (no mid-turn downgrade),
@@ -469,13 +472,17 @@ impl CascadeRouter {
     /// Record the thinking-trace observation from a completed local turn for `session_key` so the
     /// next turn can immediately observe long thinking traces or thinking-budget exhaustion even
     /// if the client strips `reasoning_content` from message history.
+    pub fn local_base_effort(&self) -> &str {
+        &self.local_base_effort
+    }
+
     pub fn record_local_thinking(
         &self,
         session_key: &str,
         reasoning_chars: usize,
         budget_exhausted: bool,
     ) {
-        if session_key.is_empty() {
+        if session_key.is_empty() || self.reassess_interval == 0 {
             return;
         }
         if let Ok(mut map) = self.last_local_thinking.lock() {
@@ -539,8 +546,149 @@ impl CascadeRouter {
         self.proxy.as_ref()
     }
 
-    /// Cascade routing: intake capability lane (in-process workhorse self-assessment on the
-    /// task-start turn) + periodic difficulty re-assessment over a recent trajectory window.
+    fn observe_local_thinking(
+        &self,
+        canonical: &SerializedCascadeInput,
+        session_key: Option<&str>,
+        cloud_held: bool,
+    ) -> ThinkingObservation {
+        if self.reassess_interval == 0 || cloud_held {
+            return ThinkingObservation::default();
+        }
+        let recorded = session_key
+            .and_then(|key| {
+                self.last_local_thinking
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(key).copied())
+            })
+            .unwrap_or_default();
+        ThinkingObservation {
+            reasoning_chars: latest_assistant_thinking_chars(&canonical.blocks),
+            budget_exhausted: false,
+        }
+        .merge(recorded)
+    }
+
+    fn clear_recorded_thinking(&self, session_key: Option<&str>) {
+        if let Some(key) = session_key
+            && let Ok(mut map) = self.last_local_thinking.lock()
+        {
+            map.remove(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assess_user_turn(
+        &self,
+        protocol: ApiProtocol,
+        event: TurnEvent,
+        body: &Value,
+        task_text: &str,
+        prior_assistant: Option<&str>,
+        session_key: Option<&str>,
+        thinking_obs: ThinkingObservation,
+    ) -> (Option<Lane>, Option<f64>) {
+        if matches!(protocol, ApiProtocol::OpenAiChat)
+            && let Some(assessor) = self.context_assessor.read().ok().and_then(|g| g.clone())
+        {
+            let prompt = build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
+            return match assessor(body.clone(), prompt, session_key.map(ToString::to_string)).await
+            {
+                Ok(resp) => {
+                    self.clear_recorded_thinking(session_key);
+                    match parse_intake_assessment(&resp) {
+                        Some((tier, confidence)) => (Some(tier), Some(confidence)),
+                        None => (None, None),
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[warp34-cascade] user-turn observation fallback to local: {e}");
+                    (None, None)
+                }
+            };
+        }
+        let Some(assessor) = self.intake_assessor.read().ok().and_then(|g| g.clone()) else {
+            return (None, None);
+        };
+        let req = build_intake_request(task_text, prior_assistant, &self.escalate_block);
+        match assessor(req).await {
+            Ok(resp) => match parse_intake_assessment(&resp) {
+                Some((tier, confidence)) => (Some(tier), Some(confidence)),
+                None => (None, None),
+            },
+            Err(e) => {
+                eprintln!("[warp34-cascade] intake assessor fallback to local: {e}");
+                (None, None)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assess_inflight_turn(
+        &self,
+        protocol: ApiProtocol,
+        event: TurnEvent,
+        held_target: Option<&HeldTarget>,
+        cloud_candidates: &[CloudCandidate],
+        body: &Value,
+        session_key: Option<&str>,
+        thinking_obs: ThinkingObservation,
+    ) -> Option<Lane> {
+        if self.reassess_interval == 0
+            || !matches!(protocol, ApiProtocol::OpenAiChat)
+            || cloud_candidates.is_empty()
+        {
+            return None;
+        }
+        let key = session_key?;
+        let long_thinking_due = matches!(event, TurnEvent::ToolResult)
+            && matches!(held_target, Some(HeldTarget::Local))
+            && thinking_obs.is_long();
+        let due = if let Ok(mut counters) = self.reassess_counters.lock() {
+            match event {
+                TurnEvent::TaskStart | TurnEvent::UserMessage => {
+                    counters.insert(key.to_string(), 0);
+                    false
+                }
+                TurnEvent::ToolResult if matches!(held_target, Some(HeldTarget::Local)) => {
+                    if long_thinking_due {
+                        counters.insert(key.to_string(), 0);
+                        true
+                    } else {
+                        let n = counters.get(key).copied().unwrap_or(0) + 1;
+                        if n as usize >= self.reassess_interval {
+                            counters.insert(key.to_string(), 0);
+                            true
+                        } else {
+                            counters.insert(key.to_string(), n);
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            long_thinking_due
+        };
+        if !due {
+            return None;
+        }
+        let assessor = self.context_assessor.read().ok().and_then(|g| g.clone())?;
+        let prompt = build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
+        match assessor(body.clone(), prompt, Some(key.to_string())).await {
+            Ok(resp) => {
+                self.clear_recorded_thinking(Some(key));
+                parse_intake_assessment(&resp).map(|(lane, _)| lane)
+            }
+            Err(e) => {
+                eprintln!("[warp34-cascade] re-assessment fallback to local: {e}");
+                None
+            }
+        }
+    }
+
+    /// Cascade routing: full-context warm-KV observation on user turns and in-flight tool loops.
     pub async fn route_serialized(
         &self,
         protocol: ApiProtocol,
@@ -564,8 +712,6 @@ impl CascadeRouter {
         } else {
             Arc::clone(&self.empty_candidates)
         };
-        // Intake assesses the NEW user request (latest user block), with the prior assistant
-        // response as context so referential follow-ups ("refactor that") resolve correctly.
         let task_text = canonical
             .blocks
             .iter()
@@ -578,164 +724,46 @@ impl CascadeRouter {
             .rfind(|b| b.role == "assistant")
             .map(|b| b.content.clone());
         let event = canonical.event;
-        // Intake fires on each task boundary (opening request or a new human turn), not on agent
-        // tool-loop continuations. Fail open to local if the assessor is unset or errors
-        // so serving never breaks.
-        // Trivial chat turns (pure acknowledgments) stay local without the intake readout: the
-        // readout anchors on a complex prior answer and over-routes a simple "thanks" to cloud
-        // (live-calibrated). Never fast-path a tool/attachment-bearing turn (the caption alone must
-        // not route an agent/vision request). On a cloud-held session, a pleasantry ("thanks")
-        // still returns to local (task done), but an answer-shaped ack ("yes"/"ok") may confirm an
-        // in-flight cloud task and is left to the assessor so the hold is not blindly downgraded.
-        // This also skips the ~300 ms readout on the common trivial chat turn.
         let cloud_held = matches!(held_target, Some(HeldTarget::Cloud(_)));
         let trivial_local = matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage)
             && !canonical.has_tools
             && !canonical.has_images
             && is_trivial_acknowledgment(&task_text)
             && (!cloud_held || !is_affirmation(&task_text));
-        // Combine client-visible thinking length in the latest assistant block with any
-        // server-recorded thinking observation from the previous completed local turn.
-        let recorded_thinking = resolved_session_key
-            .as_deref()
-            .and_then(|key| {
-                self.last_local_thinking
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(key).copied())
-            })
-            .unwrap_or_default();
-        let thinking_obs = ThinkingObservation {
-            reasoning_chars: latest_assistant_thinking_chars(&canonical.blocks),
-            budget_exhausted: false,
-        }
-        .merge(recorded_thinking);
+        let thinking_obs =
+            self.observe_local_thinking(&canonical, resolved_session_key.as_deref(), cloud_held);
 
-        let (intake_tier, intake_confidence) = if trivial_local {
-            (Some(Lane::Local), None)
-        } else if matches!(event, TurnEvent::TaskStart) && self.escalate_block.is_empty() {
-            // Purely observational: on turn 0 with no prior assistant turns and no user
-            // escalation rules, there is no current-state struggle/frustration to observe yet.
+        let (intake_tier, intake_confidence) = if trivial_local
+            || (matches!(event, TurnEvent::TaskStart) && self.escalate_block.is_empty())
+        {
             (Some(Lane::Local), None)
         } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage)
             && !cloud_candidates.is_empty()
         {
-            // Prefer the full-context warm-KV assessor on OpenAI Chat ingress so mid-chat user
-            // turns see the entire live conversation (and warm the radix KV cache for local
-            // replies); fall back to `/v1/decisions` on non-Chat ingress.
-            let context_assessor = if matches!(protocol, ApiProtocol::OpenAiChat) {
-                self.context_assessor.read().ok().and_then(|g| g.clone())
-            } else {
-                None
-            };
-            if let Some(assessor) = context_assessor {
-                let prompt =
-                    build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
-                match assessor(body.clone(), prompt, resolved_session_key.clone()).await {
-                    Ok(resp) => {
-                        if let Some(key) = resolved_session_key.as_deref()
-                            && let Ok(mut map) = self.last_local_thinking.lock()
-                        {
-                            map.remove(key);
-                        }
-                        match parse_intake_assessment(&resp) {
-                            Some((tier, confidence)) => (Some(tier), Some(confidence)),
-                            None => (None, None),
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[warp34-cascade] user-turn observation fallback to local: {e}");
-                        (None, None)
-                    }
-                }
-            } else {
-                let assessor = self.intake_assessor.read().ok().and_then(|g| g.clone());
-                match assessor {
-                    Some(assessor) => {
-                        match assessor(build_intake_request(
-                            &task_text,
-                            prior_assistant.as_deref(),
-                            &self.escalate_block,
-                        ))
-                        .await
-                        {
-                            Ok(resp) => match parse_intake_assessment(&resp) {
-                                Some((tier, confidence)) => (Some(tier), Some(confidence)),
-                                None => (None, None),
-                            },
-                            Err(e) => {
-                                eprintln!(
-                                    "[warp34-cascade] intake assessor fallback to local: {e}"
-                                );
-                                (None, None)
-                            }
-                        }
-                    }
-                    None => (None, None),
-                }
-            }
+            self.assess_user_turn(
+                protocol,
+                event,
+                body,
+                &task_text,
+                prior_assistant.as_deref(),
+                resolved_session_key.as_deref(),
+                thinking_obs,
+            )
+            .await
         } else {
             (None, None)
         };
-        // In-flight observation check (Chat ingress only — rides the OpenAI-chat body over its
-        // warm KV cache): while held-local, fires immediately whenever the previous assistant turn
-        // produced an abnormally long thinking trace or hit its thinking limit, and otherwise
-        // periodically every `reassess_interval` tool-loop turns. Upgrade-only, purely
-        // observational. The counter resets on each user turn and after each check.
-        let mut reassess_tier = None;
-        if self.reassess_interval > 0
-            && matches!(protocol, ApiProtocol::OpenAiChat)
-            && !cloud_candidates.is_empty()
-            && let Some(key) = resolved_session_key.as_deref()
-        {
-            let long_thinking_due = matches!(event, TurnEvent::ToolResult)
-                && matches!(held_target, Some(HeldTarget::Local))
-                && thinking_obs.is_long();
-            let due = if let Ok(mut counters) = self.reassess_counters.lock() {
-                match event {
-                    TurnEvent::TaskStart | TurnEvent::UserMessage => {
-                        counters.insert(key.to_string(), 0);
-                        false
-                    }
-                    TurnEvent::ToolResult if matches!(held_target, Some(HeldTarget::Local)) => {
-                        if long_thinking_due {
-                            counters.insert(key.to_string(), 0);
-                            true
-                        } else {
-                            let n = counters.get(key).copied().unwrap_or(0) + 1;
-                            if n as usize >= self.reassess_interval {
-                                counters.insert(key.to_string(), 0);
-                                true
-                            } else {
-                                counters.insert(key.to_string(), n);
-                                false
-                            }
-                        }
-                    }
-                    _ => false,
-                }
-            } else {
-                long_thinking_due
-            };
-            if due {
-                let assessor = self.context_assessor.read().ok().and_then(|g| g.clone());
-                if let Some(assessor) = assessor {
-                    let prompt =
-                        build_context_observe_prompt(event, &self.escalate_block, thinking_obs);
-                    match assessor(body.clone(), prompt, resolved_session_key.clone()).await {
-                        Ok(resp) => {
-                            if let Ok(mut map) = self.last_local_thinking.lock() {
-                                map.remove(key);
-                            }
-                            reassess_tier = parse_intake_assessment(&resp).map(|(lane, _)| lane);
-                        }
-                        Err(e) => {
-                            eprintln!("[warp34-cascade] re-assessment fallback to local: {e}");
-                        }
-                    }
-                }
-            }
-        }
+        let reassess_tier = self
+            .assess_inflight_turn(
+                protocol,
+                event,
+                held_target.as_ref(),
+                &cloud_candidates,
+                body,
+                resolved_session_key.as_deref(),
+                thinking_obs,
+            )
+            .await;
         let mut decision = decide_cascade(&CascadeInput {
             intake_tier,
             reassess_tier,
@@ -1351,5 +1379,37 @@ mod tests {
             .unwrap();
         assert!(matches!(d2.target, RouteTarget::Local));
         assert_eq!(d2.basis, RoutingBasis::SessionHeld);
+
+        // And with `reassess_interval = 0`, a subsequent UserMessage must not receive a stale
+        // thinking-trace observation note.
+        let user_turn = SerializedCascadeInput {
+            blocks: vec![
+                input::CascadeRoleBlock {
+                    role: "assistant".to_string(),
+                    content: r#"[{"type":"text","text":"done"}]"#.to_string(),
+                },
+                input::CascadeRoleBlock {
+                    role: "user".to_string(),
+                    content: "next step please".to_string(),
+                },
+            ],
+            last_role: "user".to_string(),
+            has_tools: true,
+            has_images: false,
+            turn_count: 4,
+            event: TurnEvent::UserMessage,
+        };
+        let _ = router
+            .route_serialized(
+                ApiProtocol::OpenAiChat,
+                user_turn,
+                &serde_json::json!({"messages": []}),
+                true,
+                Some("sess"),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(!seen_prompt.lock().unwrap().contains("Observed state:"));
     }
 }

@@ -572,6 +572,15 @@ pub fn decide_cascade(input: &CascadeInput<'_>) -> RoutingDecision {
             }
         }
     }
+    // Fail-safe on cloud-held UserMessage when the assessor errored or was unavailable:
+    // keep the stronger cloud hold rather than silently downgrading to local (an explicit
+    // `Some(Lane::Local)` verdict above still downgrades cleanly).
+    if matches!(input.event, TurnEvent::UserMessage)
+        && let Some(HeldTarget::Cloud(wire)) = input.held_target
+        && let Some(cand) = input.cloud_candidates.iter().find(|c| &c.wire == wire)
+    {
+        return cloud_decision(cand, RoutingBasis::SessionHeld);
+    }
     // Re-assessment: a held-local session upgrades when the periodic difficulty readout finds
     // demonstrated, repeated struggle or stalled progress. Upgrade-only (the caller only fires it
     // while held-local), so this never downgrades a cloud hold.
@@ -761,7 +770,7 @@ mod tests {
 
     #[test]
     fn cloud_hold_yields_to_intake_on_new_human_turn() {
-        // A trivial follow-up in a long-lived chat must downgrade to local, not ride the cloud hold.
+        // A calm follow-up explicitly assessed LOCAL must downgrade, not ride the cloud hold.
         let cands = [cand("standard", "std")];
         let held = HeldTarget::Cloud("std".to_string());
         let mut input = base_input(&cands);
@@ -771,6 +780,24 @@ mod tests {
         let d = decide_cascade(&input);
         assert!(matches!(d.target, RouteTarget::Local));
         assert_eq!(d.basis, RoutingBasis::CascadeIntakeLocal);
+    }
+
+    #[test]
+    fn cloud_hold_preserved_on_user_message_when_assessor_errors() {
+        // When the assessor errors (`intake_tier: None`) on a cloud-held UserMessage, fail safe
+        // by preserving the cloud hold rather than silently downgrading to local.
+        let cands = [cand("standard", "std")];
+        let held = HeldTarget::Cloud("std".to_string());
+        let mut input = base_input(&cands);
+        input.event = TurnEvent::UserMessage;
+        input.held_target = Some(&held);
+        input.intake_tier = None;
+        let d = decide_cascade(&input);
+        match d.target {
+            RouteTarget::Cloud(c) => assert_eq!(c.wire, "std"),
+            RouteTarget::Local => panic!("cloud hold must not silently drop on assessor error"),
+        }
+        assert_eq!(d.basis, RoutingBasis::SessionHeld);
     }
 
     #[test]

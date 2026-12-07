@@ -2175,12 +2175,41 @@ async fn run_context_assessment(
         "stop_token_ids",
         "logprobs",
         "top_logprobs",
+        "thinking_token_budget",
+        "reasoning_budget_tokens",
+        "thinking_budget_tokens",
     ] {
         obj.remove(k);
+    }
+    // Mirror `apply_local_cascade_decision_to_body` so the probe renders the exact same leading
+    // reasoning-effort system turn as the local reply (preserving warm radix KV prefix reuse even
+    // when the model's template default differs from `local_base_effort`).
+    if let Some(ref router) = s.cascade_router {
+        let has_explicit_effort = body.get("reasoning_effort").is_some_and(|v| !v.is_null())
+            || body
+                .pointer("/reasoning/effort")
+                .is_some_and(|v| !v.is_null())
+            || body
+                .pointer("/reasoning/enabled")
+                .is_some_and(|v| !v.is_null())
+            || body.get("thinking").is_some_and(|v| !v.is_null())
+            || body
+                .pointer("/chat_template_kwargs/enable_thinking")
+                .is_some_and(|v| !v.is_null());
+        if !has_explicit_effort {
+            obj.insert(
+                "reasoning_effort".to_string(),
+                json!(router.local_base_effort()),
+            );
+        }
     }
     obj.insert("model".to_string(), json!(s.model_name.clone()));
     obj.insert("stream".to_string(), json!(false));
     obj.insert("max_tokens".to_string(), json!(1024));
+    // Bound probe thinking (sampling-only constraint, does not alter the rendered prompt prefix)
+    // so an unbounded-thinking server cannot exhaust max_tokens=1024 inside `<think>` and fail
+    // open with an empty verdict.
+    obj.insert("thinking_token_budget".to_string(), json!(512));
     obj.insert("tool_choice".to_string(), json!("none"));
     obj.insert(
         "structured_outputs".to_string(),
@@ -2497,13 +2526,47 @@ fn output_stream(
                     }
                     cached = cached_tokens; done = true; break;
                 }
-                GenerationEvent::Error(err) => { log.finish("error", false); yield Output::Error(err); return; }
+                GenerationEvent::Error(err) => {
+                    if chat
+                        && let Some(ref key) = router_session_key
+                        && let Some(ref router) = s.cascade_router
+                    {
+                        let (_, partial) = parser.finish();
+                        let rc = partial
+                            .reasoning_content
+                            .as_deref()
+                            .map_or(0, |r| r.chars().count());
+                        if rc > 0 || thinking_budget_hit {
+                            router.record_local_thinking(key, rc, thinking_budget_hit);
+                        }
+                    }
+                    log.finish("error", false);
+                    yield Output::Error(err);
+                    return;
+                }
             }
         }
         cached = cached.max(generation.cached_tokens.load(Ordering::Acquire) as usize);
         let hit_limit = generation.hit_limit.load(Ordering::Acquire);
         drop(generation); // cancellation also covers stop strings and a dropped HTTP response body
-        if !done { log.finish("error", false); yield Output::Error(WorkerError::internal("engine stream closed before completion (client backpressure, overload, shutdown, or worker failure)")); return; }
+        if !done {
+            if chat
+                && let Some(ref key) = router_session_key
+                && let Some(ref router) = s.cascade_router
+            {
+                let (_, partial) = parser.finish();
+                let rc = partial
+                    .reasoning_content
+                    .as_deref()
+                    .map_or(0, |r| r.chars().count());
+                if rc > 0 || thinking_budget_hit {
+                    router.record_local_thinking(key, rc, thinking_budget_hit);
+                }
+            }
+            log.finish("error", false);
+            yield Output::Error(WorkerError::internal("engine stream closed before completion (client backpressure, overload, shutdown, or worker failure)"));
+            return;
+        }
         let tail = std::mem::take(&mut stops.pending);
         text.push_str(&tail);
         if !tail.is_empty() {
