@@ -1040,10 +1040,6 @@ describe("Playground UI integration", () => {
                 cloud_requests: 0,
                 intake_cloud_requests: 0,
                 reassess_cloud_requests: 0,
-                effort_none: 0,
-                effort_low: 0,
-                effort_medium: 0,
-                effort_high: 0,
                 router_fallbacks: 0,
                 cloud_upstream_errors: 0,
                 mean_router_latency_ms: 0,
@@ -1074,5 +1070,15 @@ describe("Playground UI integration", () => {
     expect(JSON.parse(rawEditor.value).model).toBe(
       "nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ-router",
     );
+    fireEvent.change(screen.getByLabelText("ENDPOINT"), {
+      target: { value: "completions" },
+    });
+    expect(screen.queryByLabelText("MODEL / LORA")).not.toBeInTheDocument();
+    expect(
+      JSON.parse(
+        (screen.getByLabelText("Request JSON body") as HTMLTextAreaElement)
+          .value,
+      ).model,
+    ).toBe("nchapman/Ornith-1.5-35B-A3B-W4A16-HGPTQ");
   });
 });

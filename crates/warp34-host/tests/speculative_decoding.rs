@@ -118,6 +118,21 @@ fn lossless_cold_and_warm(kind: SpeculativeKind, tp: usize, large: bool) {
             .generated_token_ids,
         &baseline[..2]
     );
+    let (batch, stats) = warp34_host::engine_worker::run_batch_in_place(
+        &mut engine,
+        std::slice::from_ref(&prompt),
+        2,
+        warp34_host::scheduler::SchedulerConfig {
+            max_num_seqs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let totals = stats.telemetry.snapshot().tokens;
+    assert_eq!(totals.prompt, prompt.len() as u64);
+    assert_eq!(totals.cached, batch[0].1 as u64);
+    assert_eq!(totals.computed + totals.cached, totals.prompt);
+    assert_eq!(totals.generated, batch[0].0.len() as u64);
     exercise_http(engine);
 }
 
@@ -181,12 +196,14 @@ fn exercise_http(engine: Qwen3_5Engine) {
     use warp34_host::server::OpenAiServerState;
     let state = OpenAiServerState::new("native-spec-test".into(), engine);
     for stream in [false, true] {
+        let before = state.snapshot_metrics().tokens;
         let rounds = state.worker.stats.verify_rounds.load(Ordering::Relaxed);
         let accepted = state.worker.stats.accepted_drafts.load(Ordering::Relaxed);
         let body=serde_json::json!({"model":"native-spec-test","messages":[{"role":"user","content":"Say hello."}],
-            "max_tokens":8,"temperature":if stream {0.8}else{0.0},"seed":72,"top_k":20,"stream":stream,"chat_template_kwargs":{"enable_thinking":false}}).to_string();
+            "max_tokens":8,"temperature":if stream {0.8}else{0.0},"seed":72,"top_k":20,"stream":stream,"stream_options":{"include_usage":true},"chat_template_kwargs":{"enable_thinking":false}}).to_string();
         let response = common::raw_request(&state, "POST", "/v1/chat/completions", Some(&body));
         assert!(response.contains("200 OK"), "{response}");
+        let mut usage = serde_json::Value::Null;
         if stream {
             assert!(
                 response.contains("text/event-stream") && response.contains("data: [DONE]"),
@@ -199,6 +216,9 @@ fn exercise_http(engine: Qwen3_5Engine) {
                     && json_str.trim() != "[DONE]"
                 {
                     let v: serde_json::Value = serde_json::from_str(json_str).unwrap();
+                    if v["usage"].is_object() {
+                        usage = v["usage"].clone();
+                    }
                     if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
                         delta_chars += c.len();
                     }
@@ -212,7 +232,8 @@ fn exercise_http(engine: Qwen3_5Engine) {
             assert!(response.contains("chat.completion"), "{response}");
             let (_, body_text) = response.split_once("\r\n\r\n").unwrap();
             let v: serde_json::Value = serde_json::from_str(body_text).unwrap();
-            assert_eq!(v["usage"]["completion_tokens"].as_u64(), Some(8));
+            usage = v["usage"].clone();
+            assert_eq!(usage["completion_tokens"].as_u64(), Some(8));
             assert!(
                 !v["choices"][0]["message"]["content"]
                     .as_str()
@@ -221,6 +242,12 @@ fn exercise_http(engine: Qwen3_5Engine) {
                 "expected non-empty completion content: {response}"
             );
         }
+        let after = state.snapshot_metrics().tokens;
+        assert_eq!(usage["prompt_tokens"], after.prompt - before.prompt);
+        assert_eq!(
+            usage["completion_tokens"],
+            after.generated - before.generated
+        );
         assert!(
             state.worker.stats.verify_rounds.load(Ordering::Relaxed) > rounds,
             "server bypassed native proposer"

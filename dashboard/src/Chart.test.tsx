@@ -74,12 +74,55 @@ describe("chart observations", () => {
     expect(screen.getByText("5 minutes ago")).toBeInTheDocument();
     expect(screen.getByText("Now")).toBeInTheDocument();
   });
-  it("exposes real Recharts keyboard interaction and a units/time tooltip", async () => {
+  it("plots optional request counts on a separate integer scale without joining gaps", async () => {
+    const points = [
+      { time: 10, value: 0.5, requests: 0 },
+      { time: 12, value: 1, requests: 1 },
+      { time: 22, value: 2, requests: 3 },
+      { time: 24, value: null, requests: 2 },
+      { time: 26, value: 1, requests: NaN },
+      { time: 28, value: 1, requests: 2 },
+      { time: 30, value: 1, requests: 1 },
+      { time: 32, value: 1 },
+    ];
+    const props = { points, label: "Latency", unit: "ms" };
+    const { container, rerender } = render(<Chart {...props} showRequests />);
+    const lines = container.querySelectorAll(".recharts-line-curve");
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toHaveAttribute("stroke", "var(--color-requests)");
+    expect(lines[1]).toHaveAttribute("stroke-dasharray", "5 3");
+    expect(lines[1].getAttribute("d")?.match(/M/g)).toHaveLength(3);
+    const axes = container.querySelectorAll(".recharts-yAxis");
+    expect(axes).toHaveLength(2);
+    const ticks = Array.from(
+      container
+        .querySelectorAll(".recharts-yAxis-tick-labels")[1]
+        .querySelectorAll("tspan"),
+      (el) => el.textContent,
+    );
+    expect(ticks).toContain("3");
+    expect(ticks.every((text) => /^\d+$/.test(text ?? ""))).toBe(true);
+    expect(screen.getByRole("img")).toHaveAccessibleName(
+      /Latest 1 ms.*Requests.*Latest count unavailable.*Peak 3 requests/,
+    );
+    const application = screen.getByRole("application");
+    fireEvent.focus(application);
+    fireEvent.keyDown(application, { key: "ArrowRight" });
+    expect(
+      await screen.findByText(/Outstanding requests: \d+/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Latency: .* ms/)).toBeInTheDocument();
+    rerender(<Chart {...props} />);
+    expect(container.querySelectorAll(".recharts-line-curve")).toHaveLength(1);
+    expect(container.querySelectorAll(".recharts-yAxis")).toHaveLength(1);
+    expect(screen.getByRole("img")).not.toHaveAccessibleName(/requests/i);
+  });
+  it("shows the selected measurement and unit without a time header on keyboard focus", async () => {
     render(
       <Chart
         points={[
-          { time: 100, value: 0 },
-          { time: 102, value: 2 },
+          { time: 7_776_100, value: 0 },
+          { time: 7_776_102, value: 2 },
         ]}
         label="Throughput"
         unit="tok/s"
@@ -93,6 +136,8 @@ describe("chart observations", () => {
     await waitFor(() =>
       expect(screen.getByText(/Throughput: .*tok\/s/)).toBeInTheDocument(),
     );
-    expect(screen.getByText(/Engine uptime .* s ago/)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Engine uptime|Latest sample|before latest/i),
+    ).toBeNull();
   });
 });

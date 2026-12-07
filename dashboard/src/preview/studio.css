@@ -1,0 +1,47 @@
+.preview-studio {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.preview-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  align-items: center;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+.preview-toolbar h1 {
+  font-size: 18px;
+}
+.preview-toolbar p,
+.preview-toolbar label {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.preview-toolbar label {
+  display: grid;
+  gap: 2px;
+}
+.preview-toolbar select {
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  max-width: 100%;
+}
+.preview-stage {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  background: var(--secondary);
+}
+.preview-stage iframe {
+  display: block;
+  height: 100%;
+  margin-inline: auto;
+  border: 0;
+  background: var(--background);
+}

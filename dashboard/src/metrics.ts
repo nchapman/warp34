@@ -26,15 +26,12 @@ export interface CascadeRouterModelStats {
   spend_usd: number;
 }
 export interface CascadeRouterMetrics {
+  local_usage_tracked?: boolean;
   total_requests: number;
   local_requests: number;
   cloud_requests: number;
   intake_cloud_requests: number;
   reassess_cloud_requests: number;
-  effort_none: number;
-  effort_low: number;
-  effort_medium: number;
-  effort_high: number;
   router_fallbacks: number;
   cloud_upstream_errors: number;
   mean_router_latency_ms: number;
@@ -49,6 +46,7 @@ export interface Snapshot {
   status: "ready" | "unhealthy" | "stopping";
   config: {
     tp_size: number;
+    dp_size?: number;
     kv_format: string;
     speculation: string;
     max_model_len?: number;
@@ -134,15 +132,13 @@ function isCascadeRouterMetrics(value: unknown): boolean {
       "cloud_requests",
       "intake_cloud_requests",
       "reassess_cloud_requests",
-      "effort_none",
-      "effort_low",
-      "effort_medium",
-      "effort_high",
       "router_fallbacks",
       "cloud_upstream_errors",
       "mean_router_latency_ms",
       "total_spend_usd",
     ]) &&
+    (value.local_usage_tracked === undefined ||
+      typeof value.local_usage_tracked === "boolean") &&
     Array.isArray(value.models) &&
     value.models.every(isCascadeRouterModelStats)
   );
@@ -185,6 +181,7 @@ export function parseSnapshot(value: unknown): Snapshot {
     ["ready", "unhealthy", "stopping"].includes(value.status as string) &&
     isRecord(config) &&
     isNumber(config.tp_size) &&
+    (config.dp_size === undefined || isNumber(config.dp_size)) &&
     typeof config.kv_format === "string" &&
     typeof config.speculation === "string" &&
     (config.max_model_len === undefined || isNumber(config.max_model_len)) &&
@@ -222,6 +219,7 @@ export function parseSnapshot(value: unknown): Snapshot {
 }
 
 export const WINDOW_SECONDS = 300;
+export const GAP_SECONDS = 8;
 export const MAX_SAMPLES = 151;
 export function appendSnapshot(
   history: Snapshot[],
@@ -232,11 +230,13 @@ export function appendSnapshot(
   if (
     previous &&
     (previous.instance_id !== next.instance_id ||
-      previous.uptime_seconds >= next.uptime_seconds ||
+      previous.uptime_seconds > next.uptime_seconds ||
       previous.tokens.generated > next.tokens.generated)
   ) {
     return [next];
   }
+  if (previous?.uptime_seconds === next.uptime_seconds)
+    return [...history.slice(0, -1), next];
   return [
     ...history.filter(
       (s) => next.uptime_seconds - s.uptime_seconds <= WINDOW_SECONDS,

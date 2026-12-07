@@ -15,6 +15,29 @@ use super::{
     validate_request_length,
 };
 
+impl EngineWorker {
+    /// Replace the GPU loop, keeping real submission, output and terminal accounting.
+    pub(crate) fn with_test_output(mut self, ids: Vec<i32>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<Request>(1);
+        self.sender = Mutex::new(Some(tx));
+        tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                request.lifecycle.as_ref().unwrap().scheduled(0);
+                request.computed(request.prompt.len());
+                for &id in &ids {
+                    emit(&request, id, None);
+                }
+                request.set_terminal(GenerationEvent::Finished {
+                    cached_tokens: 0,
+                    generated_tokens: ids.len(),
+                    thinking_budget_exhausted: false,
+                });
+            }
+        });
+        self
+    }
+}
+
 fn terminal_test_request() -> (
     Request,
     GenerationStream,
@@ -63,6 +86,31 @@ fn terminal_test_request() -> (
         },
         rx,
     )
+}
+
+#[test]
+fn admission_publishes_restored_input_to_stream_and_metrics_once() {
+    use crate::scheduler::{SchedulerConfig, SchedulerV1};
+
+    let mut sched = SchedulerV1::new(SchedulerConfig::default());
+    let prompt: Vec<i32> = (0..129).collect();
+    sched.radix.insert(&prompt[..64], &[1, 2, 3, 4], &[], 10, 0);
+    let (mut req, stream, _tap) = terminal_test_request();
+    let telemetry = Arc::new(Telemetry::default());
+    req.lifecycle = Some(telemetry.request(prompt.len()));
+    let id = sched.submit_request(prompt, 2, vec![]);
+    let requests = HashMap::from([(id, req)]);
+    sched.admit_waiting(|_| Some((20, [21, 22])));
+    for _ in 0..2 {
+        super::runner::record_admissions(&sched, &requests);
+    }
+    assert_eq!(stream.cache_lookup.get().unwrap().restored_tokens, 64);
+    assert_eq!(stream.cached_tokens.load(Ordering::Acquire), 64);
+    let tokens = telemetry.snapshot().tokens;
+    assert_eq!(
+        (tokens.prompt, tokens.cached, tokens.generated),
+        (129, 64, 0)
+    );
 }
 
 #[test]

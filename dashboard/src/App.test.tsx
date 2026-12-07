@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { Dashboard } from "./App";
@@ -14,8 +14,11 @@ describe("dashboard states", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Connecting");
     expect(screen.getByText("Waiting for engine…")).toBeVisible();
     expect(screen.queryByText("0 ms")).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "Tokens" })).getAllByText("—"),
+    ).toHaveLength(2);
     expect(await screen.findAllByText("Collecting observations")).toHaveLength(
-      3,
+      2,
     );
   });
   it("shows real model, capacity and load with accessible chart descriptions", async () => {
@@ -39,7 +42,42 @@ describe("dashboard states", () => {
     expect(
       await screen.findByRole("img", { name: /Generation throughput/ }),
     ).toBeVisible();
+    const throughput = within(
+      screen.getByRole("region", { name: "Generation throughput" }),
+    );
+    expect(throughput.getByText("Requests · right")).toBeVisible();
+    expect(throughput.getByText(/running · .* queued/)).toBeVisible();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Engine request outcomes" }),
+      ).getByText("Completed"),
+    ).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Requests" })).toBeNull();
     expect(screen.queryByText("Draft acceptance")).not.toBeInTheDocument();
+  });
+  it("shows startup totals from the first snapshot without adding cache hits again", () => {
+    render(
+      <Dashboard
+        state={{
+          history: [
+            snapshot({
+              tokens: {
+                prompt: 9000,
+                cached: 3000,
+                computed: 6000,
+                generated: 0,
+              },
+            }),
+          ],
+          connection: "live",
+          error: null,
+        }}
+      />,
+    );
+    const tokens = within(screen.getByRole("region", { name: "Tokens" }));
+    expect(tokens.getByText("9,000")).toBeVisible();
+    expect(tokens.getByText("0")).toBeVisible();
+    expect(tokens.queryByText(/cloud/i)).toBeNull();
   });
   it("keeps the last snapshot but explicitly labels disconnected data", () => {
     render(
@@ -168,7 +206,7 @@ describe("dashboard states", () => {
       "Could not copy",
     );
   });
-  it("populates throughput and latency panels for zero-generated-token decision workloads", () => {
+  it("populates throughput and latency panels for zero-generated-token decision workloads", async () => {
     const s1 = snapshot({
       uptime_seconds: 100,
       tokens: { prompt: 1000, computed: 1000, cached: 0, generated: 0 },
@@ -194,9 +232,81 @@ describe("dashboard states", () => {
         state={{ history: [s1, s2], connection: "live", error: null }}
       />,
     );
-    expect(screen.getByText("Prompt tokens")).toBeVisible();
+    expect(screen.getByText("Prompt tok/s · left")).toBeVisible();
     expect(screen.getByText("1,000")).toBeVisible();
     expect(screen.getByText("Mean decision E2E")).toBeVisible();
+    const throughput = within(
+      screen.getByRole("region", { name: "Prompt evaluation throughput" }),
+    );
+    expect(
+      await throughput.findByRole("img", {
+        name: /Prompt evaluation throughput.*Latest 1.0k tokens per second/,
+      }),
+    ).toBeVisible();
+    const latency = within(
+      screen.getByRole("region", { name: "End-to-end latency" }),
+    );
+    expect(
+      await latency.findByRole("img", {
+        name: /p95 engine end-to-end latency.*Latest 95.5 milliseconds/i,
+      }),
+    ).toBeVisible();
+  });
+  it("does not fill gaps in a TTFT chart with E2E observations", async () => {
+    const baseline = snapshot();
+    const firstToken = snapshot({
+      uptime_seconds: 102,
+      latency: { ...baseline.latency, ttft: histogram(1) },
+    });
+    const idle = snapshot({ ...firstToken, uptime_seconds: 140 });
+    const completed = snapshot({
+      ...idle,
+      uptime_seconds: 142,
+      latency: { ...idle.latency, e2e: histogram(1) },
+    });
+    render(
+      <Dashboard
+        state={{
+          history: [baseline, firstToken, idle, completed],
+          connection: "live",
+          error: null,
+        }}
+      />,
+    );
+    const latency = within(
+      screen.getByRole("region", { name: "Time to first token" }),
+    );
+    expect(
+      await latency.findByRole("img", {
+        name: /p95 engine time to first token.*Latest observation unavailable.*Peak 95.5 milliseconds/i,
+      }),
+    ).toBeVisible();
+  });
+  it("distinguishes observed prefix work from startup counters", () => {
+    const first = snapshot({
+      tokens: { prompt: 500, cached: 20, computed: 80, generated: 1 },
+    });
+    const next = snapshot({
+      uptime_seconds: 102,
+      tokens: { prompt: 600, cached: 50, computed: 90, generated: 2 },
+    });
+    render(
+      <Dashboard
+        state={{ history: [first, next], connection: "live", error: null }}
+      />,
+    );
+    const prefix = within(screen.getByRole("region", { name: "Prefix reuse" }));
+    expect(
+      prefix.getByRole("img", {
+        name: /75.*cached.*cached plus computed.*observed window/i,
+      }),
+    ).toBeVisible();
+    expect(
+      prefix.getByText("Cached tokens since startup").parentElement,
+    ).toHaveTextContent("50");
+    expect(
+      prefix.getByText("Computed prompt tokens since startup").parentElement,
+    ).toHaveTextContent("90");
   });
   it("scales Connect output token budgets above 4096 for long-context servers", () => {
     render(
@@ -223,7 +333,7 @@ describe("dashboard states", () => {
       screen.getByText(/CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384/),
     ).toBeVisible();
   });
-  it("renders context badge, cached pool counts, tiered GDN checkpoint occupancy, and paused footer", () => {
+  it("renders context badge, cached pool counts, tiered GDN checkpoint occupancy, and paused status", () => {
     render(
       <Dashboard
         state={{
@@ -231,6 +341,7 @@ describe("dashboard states", () => {
             snapshot({
               config: {
                 tp_size: 2,
+                dp_size: 4,
                 kv_format: "tq4",
                 speculation: "dflash2",
                 max_model_len: 262144,
@@ -252,13 +363,13 @@ describe("dashboard states", () => {
         }}
       />,
     );
+    expect(screen.getByText("DP 4")).toBeVisible();
     expect(screen.getByText("256k ctx")).toBeVisible();
     expect(screen.getByText("512 cached · 15,808 free")).toBeVisible();
     expect(screen.getByText("WHT128-Q8 checkpoints")).toBeVisible();
     expect(screen.getByText("L1 12/16 VRAM · L2 34/99 RAM")).toBeVisible();
-    expect(screen.getByRole("contentinfo")).toHaveTextContent(
-      /Paused.*Read-only/,
-    );
+    expect(screen.getByRole("status")).toHaveTextContent("Paused");
+    expect(screen.queryByRole("contentinfo")).toBeNull();
   });
   it("shows subtle LoRA adapter indicators on Overview when adapters are loaded", () => {
     const { rerender } = render(
@@ -309,16 +420,19 @@ describe("dashboard states", () => {
           history: [
             snapshot({
               model: "Ternary-Bonsai-2.5-27B",
+              tokens: {
+                prompt: 2234,
+                generated: 101,
+                cached: 1234,
+                computed: 1000,
+              },
               cascade_router: {
+                local_usage_tracked: true,
                 total_requests: 100,
                 local_requests: 30,
                 cloud_requests: 70,
                 intake_cloud_requests: 3,
                 reassess_cloud_requests: 12,
-                effort_none: 10,
-                effort_low: 25,
-                effort_medium: 45,
-                effort_high: 20,
                 router_fallbacks: 0,
                 cloud_upstream_errors: 0,
                 mean_router_latency_ms: 14.2,
@@ -327,29 +441,20 @@ describe("dashboard states", () => {
                   {
                     model: "anthropic/claude-sonnet-4.6",
                     is_local: false,
-                    requests: 45,
-                    prompt_tokens: 210000,
-                    completion_tokens: 18500,
-                    cached_tokens: 100000,
-                    spend_usd: 0.62,
+                    requests: 70,
+                    prompt_tokens: 350000,
+                    completion_tokens: 27900,
+                    cached_tokens: 160000,
+                    spend_usd: 1.54,
                   },
                   {
                     model: "local",
                     is_local: true,
                     requests: 30,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    cached_tokens: 0,
+                    prompt_tokens: 2100,
+                    completion_tokens: 99,
+                    cached_tokens: 1000,
                     spend_usd: 0,
-                  },
-                  {
-                    model: "anthropic/claude-opus-4.6",
-                    is_local: false,
-                    requests: 25,
-                    prompt_tokens: 140000,
-                    completion_tokens: 9400,
-                    cached_tokens: 60000,
-                    spend_usd: 0.92,
                   },
                 ],
               },
@@ -364,11 +469,17 @@ describe("dashboard states", () => {
       screen.getByRole("heading", { name: "Router (experimental)" }),
     ).toBeVisible();
     expect(screen.getByText("14.2 ms avg · 100 routed")).toBeVisible();
-    expect(screen.getByText("$1.54")).toBeVisible();
+    expect(screen.getByText("3 intake · 12 reassess")).toBeVisible();
+    expect(screen.getByText("Fallbacks to local")).toBeVisible();
+    expect(screen.queryByText(/effort mix|thinking effort/i)).toBeNull();
+    expect(screen.getAllByText("$1.54")).toHaveLength(2);
     expect(screen.getByText("anthropic/claude-sonnet-4.6")).toBeVisible();
-    expect(screen.getByText("anthropic/claude-opus-4.6")).toBeVisible();
-    expect(screen.getByText("210.0k / 18.5k")).toBeVisible();
-    expect(screen.getByText("$0.62")).toBeVisible();
-    expect(screen.getByText("$0.92")).toBeVisible();
+    expect(screen.getByText("350.0k / 27.9k")).toBeVisible();
+    expect(screen.getByText("2.10k / 99")).toBeVisible();
+    const usage = within(screen.getByRole("region", { name: "Tokens" }));
+    expect(usage.getByText("352,234")).toBeVisible();
+    expect(usage.getByText("28,001")).toBeVisible();
+    expect(usage.getByText("Local 2,234 · Cloud 350,000")).toBeVisible();
+    expect(usage.getByText("Local 101 · Cloud 27,900")).toBeVisible();
   });
 });

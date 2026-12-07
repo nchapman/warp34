@@ -1519,7 +1519,10 @@ fn prepare(
 }
 enum ArcRouteOutcome {
     Proxied(Response),
-    Local(crate::cascade_router::policy::RoutingDecision),
+    Local {
+        decision: Option<crate::cascade_router::policy::RoutingDecision>,
+        metrics: Arc<crate::cascade_router::RouterMetrics>,
+    },
 }
 
 /// Returns `true` when the request `"model"` targets the cascade router (`*-router`, `*/router`,
@@ -1695,7 +1698,7 @@ impl OpenAiServerState {
             Ok(d) => d,
             Err(e) => {
                 // Fail open to local inference on transient router errors so serving never breaks.
-                router.metrics().record_fallback();
+                router.metrics().record_fallback(t0.elapsed());
                 eprintln!("[warp34-cascade] router fallback to local: {e}");
                 if let Some(obj) = body.as_object_mut()
                     && let Some(m) = obj.get("model").and_then(Value::as_str)
@@ -1703,7 +1706,13 @@ impl OpenAiServerState {
                 {
                     obj.insert("model".to_string(), Value::String(self.model_name.clone()));
                 }
-                return Ok((None, affinity));
+                return Ok((
+                    Some(ArcRouteOutcome::Local {
+                        decision: None,
+                        metrics: router.metrics_handle(),
+                    }),
+                    affinity,
+                ));
             }
         };
 
@@ -1816,7 +1825,13 @@ impl OpenAiServerState {
             router.commit_session_hold(key, &decision);
         }
         self.apply_local_cascade_decision_to_body(protocol, body, &decision);
-        Ok((Some(ArcRouteOutcome::Local(decision)), affinity))
+        Ok((
+            Some(ArcRouteOutcome::Local {
+                decision: Some(decision),
+                metrics: router.metrics_handle(),
+            }),
+            affinity,
+        ))
     }
 
     fn apply_local_cascade_decision_to_body(
@@ -1958,7 +1973,7 @@ async fn generate(
         .filter(|s| !s.is_empty())
         .map(|s| format!("sess:{s}"));
     let (mut json, body_len) = read_json_with_len(&s, request).await?;
-    let (cascade_decision, affinity) = if chat {
+    let (cascade_decision, routed_metrics, affinity) = if chat {
         let (outcome, aff) = s
             .maybe_cascade_route(
                 crate::cascade_router::input::ApiProtocol::OpenAiChat,
@@ -1972,11 +1987,12 @@ async fn generate(
             .await?;
         match outcome {
             Some(ArcRouteOutcome::Proxied(resp)) => return Ok(resp),
-            Some(ArcRouteOutcome::Local(d)) => (Some(d), aff),
-            None => (None, aff),
+            Some(ArcRouteOutcome::Local { decision, metrics }) => (decision, Some(metrics), aff),
+            None => (None, None, aff),
         }
     } else {
         (
+            None,
             None,
             RequestSessionAffinity {
                 pin_session_key: header_session,
@@ -2054,6 +2070,7 @@ async fn generate(
         .inspect_err(|_| log.finish("error", false))
         .map_err(worker_api_err)?;
     generation.attach_inflight_guard(inflight_guard);
+    log.track_routed_usage(routed_metrics);
     log.track_cache(
         generation.cached_tokens.clone(),
         generation.cache_lookup.clone(),
@@ -2944,8 +2961,8 @@ async fn responses_create(
     let store_enabled = body.get("store").and_then(Value::as_bool).unwrap_or(false);
     let invalid_local_state = (prev_resp_id.is_some() && !has_local_prev_resp)
         || (store_enabled && caller_scope.is_none());
-    let (cascade_decision, affinity) = if invalid_local_state {
-        (None, RequestSessionAffinity::default())
+    let (cascade_decision, routed_metrics, affinity) = if invalid_local_state {
+        (None, None, RequestSessionAffinity::default())
     } else {
         let (outcome, aff) = s
             .maybe_cascade_route(
@@ -2960,8 +2977,8 @@ async fn responses_create(
             .await?;
         match outcome {
             Some(ArcRouteOutcome::Proxied(resp)) => return Ok(resp),
-            Some(ArcRouteOutcome::Local(d)) => (Some(d), aff),
-            None => (None, aff),
+            Some(ArcRouteOutcome::Local { decision, metrics }) => (decision, Some(metrics), aff),
+            None => (None, None, aff),
         }
     };
     let admission = s
@@ -3033,6 +3050,7 @@ async fn responses_create(
         .inspect_err(|_| log.finish("error", false))
         .map_err(worker_api_err)?;
     generation.attach_inflight_guard(inflight_guard);
+    log.track_routed_usage(routed_metrics);
     log.track_cache(
         generation.cached_tokens.clone(),
         generation.cache_lookup.clone(),
@@ -3344,10 +3362,10 @@ async fn anthropic_messages(
         )
         .await
         .map_err(to_anthropic_err)?;
-    let cascade_decision = match outcome {
+    let (cascade_decision, routed_metrics) = match outcome {
         Some(ArcRouteOutcome::Proxied(resp)) => return Ok(resp),
-        Some(ArcRouteOutcome::Local(d)) => Some(d),
-        None => None,
+        Some(ArcRouteOutcome::Local { decision, metrics }) => (decision, Some(metrics)),
+        None => (None, None),
     };
     let admission = s
         .admission
@@ -3407,6 +3425,7 @@ async fn anthropic_messages(
         .inspect_err(|_| log.finish("error", false))
         .map_err(worker_anthropic_err)?;
     generation.attach_inflight_guard(inflight_guard);
+    log.track_routed_usage(routed_metrics);
     log.track_cache(
         generation.cached_tokens.clone(),
         generation.cache_lookup.clone(),
@@ -4099,6 +4118,158 @@ mod tests {
         .collect();
         tok.add_special_tokens(&added);
         tok
+    }
+
+    #[tokio::test]
+    async fn local_token_totals_are_independent_of_http_protocol_and_streaming() {
+        use axum::{
+            body::Body,
+            extract::{Request, State},
+        };
+        let tok = ascii_chatml_tokenizer();
+        let ids = vec![tok.token_to_id("x").unwrap() as i32, 0]; // Includes a hidden EOS.
+        let worker = crate::engine_worker::EngineWorker::for_test(
+            tok,
+            crate::chatml::ChatTemplate::default_qwen(),
+        )
+        .with_test_output(ids);
+        let state = super::OpenAiServerState::with_worker("model".into(), worker, false);
+        let messages = json!([{"role":"user", "content":"Say x"}]);
+        for (path, body) in [
+            ("chat", json!({"messages":messages,"max_tokens":2})),
+            ("completions", json!({"prompt":"Say x","max_tokens":2})),
+            (
+                "responses",
+                json!({"input":"Say x","max_output_tokens":2,"store":false}),
+            ),
+            (
+                "messages",
+                json!({"messages":messages,"model":"model","max_tokens":2}),
+            ),
+        ] {
+            let mut expected_prompt = None;
+            for stream in [false, true] {
+                let mut body = body.clone();
+                body["stream"] = json!(stream);
+                let before = state.snapshot_metrics();
+                let req = Request::new(Body::from(body.to_string()));
+                let app = State(state.clone());
+                let response = match path {
+                    "chat" => super::chat(app, req).await,
+                    "completions" => super::completion(app, req).await,
+                    "responses" => super::responses_create(app, req).await,
+                    _ => super::anthropic_messages(app, req).await,
+                }
+                .unwrap();
+                let bytes = super::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                if !stream {
+                    let usage =
+                        &serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["usage"];
+                    expected_prompt = usage["input_tokens"]
+                        .as_u64()
+                        .or(usage["prompt_tokens"].as_u64());
+                }
+                let after = state.snapshot_metrics();
+                assert_eq!(
+                    after.requests.submitted - before.requests.submitted,
+                    1,
+                    "{path}"
+                );
+                assert_eq!(
+                    after.tokens.prompt - before.tokens.prompt,
+                    expected_prompt.unwrap(),
+                    "{path}"
+                );
+                assert_eq!(
+                    after.tokens.generated - before.tokens.generated,
+                    2,
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cascade_local_row_only_counts_router_aliases_across_protocols() {
+        use crate::cascade_router::{CascadeRouter, CascadeRouterConfig};
+        use axum::{
+            body::Body,
+            extract::{Request, State},
+        };
+        let tok = ascii_chatml_tokenizer();
+        let ids = vec![tok.token_to_id("x").unwrap() as i32, 0];
+        let worker = crate::engine_worker::EngineWorker::for_test(
+            tok,
+            crate::chatml::ChatTemplate::default_qwen(),
+        )
+        .with_test_output(ids);
+        let mut state = super::OpenAiServerState::with_worker("model".into(), worker, false);
+        let router = std::sync::Arc::new(
+            CascadeRouter::load(CascadeRouterConfig {
+                cloud_model: None,
+                local_base_effort: "none".into(),
+                offline: true,
+                reassess_interval: 0,
+                escalate_rules: vec![],
+            })
+            .unwrap(),
+        );
+        std::sync::Arc::get_mut(&mut state).unwrap().cascade_router = Some(router.clone());
+        let messages = json!([{"role":"user", "content":"Say x"}]);
+        let mut expected = (0, 0, 0);
+        for (api, body) in [
+            ("chat", json!({"messages":messages,"max_tokens":2})),
+            ("responses", json!({"input":"Say x","max_output_tokens":2})),
+            ("messages", json!({"messages":messages,"max_tokens":2})),
+        ] {
+            let mut input = 0;
+            for (model, stream, bypass) in [
+                ("router", false, false),
+                ("auto", true, false),
+                ("model", false, false),
+                ("router", true, true),
+            ] {
+                let mut body = body.clone();
+                body["model"] = json!(model);
+                body["stream"] = json!(stream);
+                let mut req = Request::new(Body::from(body.to_string()));
+                if bypass {
+                    req.headers_mut()
+                        .insert("x-warp34-bypass-router", "1".parse().unwrap());
+                }
+                let app = State(state.clone());
+                let response = match api {
+                    "chat" => super::chat(app, req).await,
+                    "responses" => super::responses_create(app, req).await,
+                    _ => super::anthropic_messages(app, req).await,
+                }
+                .unwrap();
+                let bytes = super::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                if !stream && model == "router" {
+                    let usage =
+                        &serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["usage"];
+                    input = usage["input_tokens"]
+                        .as_u64()
+                        .or(usage["prompt_tokens"].as_u64())
+                        .unwrap();
+                    assert!(input > 0);
+                }
+                if model != "model" && !bypass {
+                    expected = (expected.0 + 1, expected.1 + input, expected.2 + 2);
+                }
+                let snap = router.metrics().snapshot();
+                let local = &snap.models[0];
+                assert_eq!(
+                    (local.requests, local.prompt_tokens, local.completion_tokens),
+                    expected,
+                    "{api}: {model}, stream={stream}, bypass={bypass}"
+                );
+            }
+        }
     }
 
     fn bonsai_test_template() -> crate::chatml::ChatTemplate {

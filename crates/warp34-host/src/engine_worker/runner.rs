@@ -1500,13 +1500,20 @@ fn admit_requests(
     }
 }
 
-fn record_admissions(sched: &SchedulerV1, requests: &HashMap<u64, Request>) {
+pub(super) fn record_admissions(sched: &SchedulerV1, requests: &HashMap<u64, Request>) {
     for seq in &sched.active {
         let request = &requests[&seq.req_id];
-        request.cache_lookup.get_or_init(|| seq.cache_lookup);
-        if let Some(life) = &request.lifecycle {
-            life.scheduled(seq.cached_prefix_tokens);
-        }
+        request.cache_lookup.get_or_init(|| {
+            // Publish HTTP usage and engine metrics from the same admission, even
+            // if speculation setup fails before the first capacity/decode tick.
+            request
+                .cached_tokens
+                .store(seq.cached_prefix_tokens as u64, Ordering::Release);
+            if let Some(life) = &request.lifecycle {
+                life.scheduled(seq.cached_prefix_tokens);
+            }
+            seq.cache_lookup
+        });
     }
 }
 
@@ -1546,10 +1553,6 @@ fn reserve_request_capacity(
             continue;
         }
         let id = sched.active[idx].req_id;
-        let cached_prefix = sched.active[idx].cached_prefix_tokens;
-        requests[&id]
-            .cached_tokens
-            .store(cached_prefix as u64, Ordering::Release);
         let prompt_len = sched.active[idx].prompt_tokens.len();
         let max_new = sched.active[idx].max_new_tokens;
         let total_cap_pages = (prompt_len + max_new.max(1)).div_ceil(16);

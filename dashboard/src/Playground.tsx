@@ -199,8 +199,9 @@ export function Playground({
   const [selectedAdapter, setSelectedAdapter] = useState<string>("");
   const baseModel = model ?? DEFAULT_MODEL;
   const routerModel = `${baseModel}-router`;
+  const routerAvailable = routerEnabled && endpoint.conversational;
   const activeModel =
-    selectedAdapter === routerModel && routerEnabled
+    selectedAdapter === routerModel && routerAvailable
       ? routerModel
       : selectedAdapter && loraAdapters.includes(selectedAdapter)
         ? selectedAdapter
@@ -940,7 +941,7 @@ export function Playground({
               </FieldDescription>
             </Field>
 
-            {(routerEnabled || loraAdapters.length > 0) &&
+            {(routerAvailable || loraAdapters.length > 0) &&
               endpoint.method !== "GET" && (
                 <Field className="pg-field gap-2">
                   <FieldLabel
@@ -953,7 +954,7 @@ export function Playground({
                     disabled={inFlight}
                     id="pg-model"
                     value={
-                      selectedAdapter === routerModel && routerEnabled
+                      selectedAdapter === routerModel && routerAvailable
                         ? routerModel
                         : selectedAdapter &&
                             loraAdapters.includes(selectedAdapter)
@@ -963,7 +964,7 @@ export function Playground({
                     onChange={(e) => setSelectedAdapter(e.target.value)}
                   >
                     <option value="">{baseModel} (base)</option>
-                    {routerEnabled && (
+                    {routerAvailable && (
                       <option value={routerModel}>
                         {routerModel} (router)
                       </option>
@@ -1406,7 +1407,10 @@ export function Playground({
                       </Badge>
                     )}
                   </div>
-                  <TabsList aria-label="Response inspector view">
+                  <TabsList
+                    aria-label="Response inspector view"
+                    className="h-auto! max-w-full flex-wrap"
+                  >
                     <TabsTrigger value="parsed">Parsed</TabsTrigger>
                     <TabsTrigger value="raw">Raw JSON</TabsTrigger>
                     <TabsTrigger value="sse">

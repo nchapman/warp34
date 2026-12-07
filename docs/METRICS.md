@@ -83,16 +83,28 @@ engine (individual adapter names are listed in `/api/metrics` under
 
 ### Tokens and reuse
 
-- `warp34_prompt_tokens_total`: prompt tokens submitted to the worker.
-- `warp34_computed_prompt_tokens_total`: prompt tokens in successfully executed prefill
-  chunks. This reflects work, not merely the declared input length.
-- `warp34_cached_prompt_tokens_total`: prompt tokens actually restored on admission.
-- `warp34_tokens_generated_total`: committed model output, including stop tokens,
-  whether or not text reaches the client. Draft proposals are not counted here.
-- `warp34_radix_cache_hit_rate`: lifetime restored/submitted prompt-token ratio.
-  Prefer rates of the underlying counters for a rolling reuse ratio. It is not a
-  request hit rate. Pending/cancelled prompts mean computed + cached need not equal
-  submitted at an arbitrary snapshot.
+The top-level `tokens` object in `/api/metrics` (and each `/api/metrics/history`
+entry) counts **local engine work**, not cloud-provider usage or bytes delivered.
+Read the top-level totals once: they already sum DP workers and are not multiplied
+by the number of TP ranks.
+
+| JSON field | Prometheus counter | What increments it |
+|---|---|---|
+| `tokens.prompt` | `warp34_prompt_tokens_total` | The full tokenized prompt when a request enters a local worker queue, including any prefix later restored from cache. |
+| `tokens.cached` | `warp34_cached_prompt_tokens_total` | The prefix actually restored at scheduler admission, not a prospective radix match. This is part of `tokens.prompt`; do **not** add them. |
+| `tokens.computed` | `warp34_computed_prompt_tokens_total` | Prompt tokens processed by prefill chunks, excluding restored tokens. A queued or cancelled prompt may not have been fully processed. |
+| `tokens.generated` | `warp34_tokens_generated_total` | Model output committed by the local worker, including reasoning, tool and hidden stop/EOS tokens. Speculative output counts once after verification; neither rejected proposals nor the draft/accepted counters are additional output. |
+
+Chat, Completions, Responses and Messages use the same counters for JSON and SSE;
+`stream_options.include_usage` only affects the wire response. A slow or disconnected
+reader or an HTTP stop string can see fewer tokens than the worker produced. A
+prefill-only decision query adds input but no output. Count-only routes, stored
+response reads, rejected submissions, image diffusion and upstream cloud completions
+do not add local text tokens. A cascade context assessment that runs on the local
+serving worker **does** count, even if the subsequent completion is routed to cloud.
+
+`warp34_radix_cache_hit_rate` is the lifetime restored/submitted prompt-token ratio,
+not a request hit rate. Use rates of the same underlying counters for a rolling ratio.
 
 ### Latency histograms
 
@@ -155,7 +167,7 @@ When `--router-cloud` is enabled, the cascade router emits Prometheus counters (
   and the local/cloud split.
 - `..._intake_cloud_total`: requests sent to cloud by intake tier assessment.
 - `..._reassess_cloud_total`: requests escalated to cloud by periodic difficulty re-assessment.
-- `..._effort_total{effort="none|low|medium|high"}`: requests by cascade-selected reasoning effort.
+- `..._effort_total{effort="none|low|medium|high"}`: compatibility counters for the effort attached to each decision. These are not route tiers: the observational policy chooses a destination, not a local thinking level.
 - `..._latency_ms_mean`: mean routing decision latency (ms).
 - `..._fallbacks_total`: fail-open fallbacks to local; `..._cloud_errors_total`: upstream cloud
   proxy errors.
@@ -163,19 +175,37 @@ When `--router-cloud` is enabled, the cascade router emits Prometheus counters (
 The JSON `cascade_router` block mirrors these as `total_requests`, `local_requests`, `cloud_requests`,
 `intake_cloud_requests`, `reassess_cloud_requests`, `effort_none/low/medium/high`,
 `mean_router_latency_ms`, `router_fallbacks`, and `cloud_upstream_errors`, plus per-model token/USD
-spend. Each routed request also logs a content-free `cascade.route` line (target, basis, effort,
+spend. When `local_usage_tracked` is true, the local model row includes input, restored prefix and
+output observed by the HTTP handler for routed-local turns (including fail-open), recorded at turn
+end or stream drop. It excludes direct requests and internal router assessments. On older snapshots
+local row usage is unavailable, not zero. Each routed request also logs a content-free `cascade.route` line (target, basis, effort,
 latency, the intake-assessed `intake_tier`/`intake_confidence`, upstream status), and a failed cloud
 proxy attempt logs `cascade.upstream_error` (provider, wire model, upstream status, a 500-char error
 body preview — never request content) — see [Per-turn Docker logs](#per-turn-docker-logs).
 
 ## Dashboard behavior
 
-The dashboard polls JSON every two seconds with one in-flight request and a five-second
-timeout. Hidden tabs pause polling. It keeps at most 151 observations / five minutes
-in memory; navigation, reload, or a new `instance_id` clears history. It does not persist
-or backfill data. Charts break across observation gaps rather than inventing continuity.
+The dashboard polls live JSON every two seconds with at most one live poll and one optional
+history fetch in flight, each with a five-second timeout. Hidden tabs pause polling. It keeps at most 151 observations / five minutes
+in memory. The text server exposes its recent snapshots at `/api/metrics/history` so charts can
+backfill on page load, on tab return, and after live polling resumes across a gap of more than
+eight seconds. Recovered observations do not replace the latest live sample. Without that endpoint
+the window starts at the first live observation.
+A new `instance_id` starts a new series. A break in **both** request count and token rate means
+samples were unavailable for more than eight seconds; it does not mean throughput was zero or
+token counters were lost. Check `/api/metrics/history` for the same `instance_id` and compare
+adjacent `uptime_seconds` values. Gaps already present there cannot be recovered by the browser.
+A gap only in latency can instead mean no requests contributed to that percentile window.
+The five-minute axis also leaves the time before the first sample blank on a new server.
 
-- Throughput is aggregate output tokens/sec over the trailing ten observed seconds.
+- The Tokens panel shows input and output since server startup, not just since the page opened.
+  Local usage comes from the engine (all replicas for DP); cloud usage sums only reported
+  usage from non-local router models. Cached input is already included; routed-local input
+  and output are not added to engine totals a second time.
+- Throughput is aggregate local output tokens/sec over the trailing ten observed seconds, or
+  computed prompt tokens/sec for prefill-only decision workloads (solid line, left axis).
+  The dashed line uses the right axis for outstanding local requests: running plus queued,
+  not requests per second. The adjacent Tokens panel uses lifetime counters, not that chart window.
 - TTFT and queue percentiles are approximate, derived by interpolating histogram
   bucket deltas within the observed window. Empty intervals show `—`, not zero latency.
   Overflow quantiles are shown as lower bounds (`≥`).
@@ -207,9 +237,12 @@ rate(warp34_tokens_generated_total[1m])
 # Engine TTFT p95
 histogram_quantile(0.95, sum by (le, instance) (rate(warp34_ttft_seconds_bucket[5m])))
 
-# Token-weighted prefix reuse; no value when there are no prompt observations
+# Prefix reuse among processed tokens (dashboard denominator)
 rate(warp34_cached_prompt_tokens_total[5m])
   / (rate(warp34_cached_prompt_tokens_total[5m]) + rate(warp34_computed_prompt_tokens_total[5m]))
+
+# Restored fraction of all submitted tokens (warp34_radix_cache_hit_rate denominator)
+rate(warp34_cached_prompt_tokens_total[5m]) / rate(warp34_prompt_tokens_total[5m])
 
 # Active target KV occupancy (evictable cache is deliberately not pressure)
 warp34_pool_units{pool="kv",state="active"}

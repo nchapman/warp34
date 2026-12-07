@@ -133,3 +133,237 @@ describe("server history backfill (issue #30)", () => {
     );
   });
 });
+
+const sample = (uptime_seconds: number, instance_id = "test-instance") =>
+  snapshot({ uptime_seconds, instance_id });
+const response = (data: unknown) => ({ ok: true, json: async () => data });
+function deferredResponse() {
+  let resolve!: (data: ReturnType<typeof response>) => void;
+  const promise = new Promise<ReturnType<typeof response>>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+const tick = async (ms = 2000) => {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+};
+
+describe("foreground history recovery", () => {
+  it("backfills once on reconnect, never on offline retries, without replacing the live tail or status", async () => {
+    vi.useFakeTimers();
+    const recovery = deferredResponse();
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce(response([]))
+      .mockReturnValueOnce(recovery.promise);
+    const live = vi
+      .fn()
+      .mockResolvedValueOnce(response(sample(100)))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(response(sample(112)))
+      .mockResolvedValueOnce(response(sample(114)))
+      .mockRejectedValue(new Error("down again"));
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/history") ? history() : live(),
+    );
+    const { result } = renderHook(useMetrics);
+    await tick(4000);
+    expect(result.current.connection).toBe("offline");
+    expect(history).toHaveBeenCalledTimes(1);
+    await tick();
+    expect(history).toHaveBeenCalledTimes(2);
+    await tick(4000);
+    await act(async () =>
+      recovery.resolve(
+        response([
+          sample(104),
+          sample(108),
+          { ...sample(112), model: "stale" },
+          sample(116),
+        ]),
+      ),
+    );
+    expect(result.current.history.map((s) => s.uptime_seconds)).toEqual([
+      100, 104, 108, 112, 114,
+    ]);
+    expect(result.current.history.at(-2)?.model).not.toBe("stale");
+    expect(result.current.error).toBe("down again");
+    expect(result.current.connection).toBe("offline");
+    expect(history).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the chart's strict uptime gap threshold even without a failed poll; ignores recovery after restart", async () => {
+    vi.useFakeTimers();
+    const recovery = deferredResponse();
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce(response([]))
+      .mockReturnValueOnce(recovery.promise);
+    const live = vi
+      .fn()
+      .mockResolvedValueOnce(response(sample(100)))
+      .mockResolvedValueOnce(response(sample(108)))
+      .mockResolvedValueOnce(response(sample(117)))
+      .mockResolvedValueOnce(response(sample(200, "new")));
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/history") ? history() : live(),
+    );
+    const { result } = renderHook(useMetrics);
+    await tick(2000);
+    expect(history).toHaveBeenCalledTimes(1);
+    await tick();
+    expect(history).toHaveBeenCalledTimes(2);
+    await tick();
+    await act(async () => recovery.resolve(response([sample(110)])));
+    expect(result.current.history).toEqual([sample(200, "new")]);
+    expect(history).toHaveBeenCalledTimes(2);
+  });
+
+  it("polls independently of slow mount history and merges its older window", async () => {
+    vi.useFakeTimers();
+    const initial = deferredResponse();
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/history")
+        ? initial.promise
+        : Promise.resolve(response(sample(100))),
+    );
+    const { result } = renderHook(useMetrics);
+    await tick(0);
+    expect(result.current.connection).toBe("live");
+    await act(async () => initial.resolve(response([sample(96), sample(98)])));
+    expect(result.current.history.map((s) => s.uptime_seconds)).toEqual([
+      96, 98, 100,
+    ]);
+  });
+});
+
+describe("recovery lifecycle", () => {
+  it("times out a stuck live poll, retries, and ignores its late result", async () => {
+    vi.useFakeTimers();
+    const stuck = deferredResponse();
+    const live = vi
+      .fn()
+      .mockReturnValueOnce(stuck.promise)
+      .mockResolvedValue(response(sample(100)));
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/history") ? Promise.resolve(response([])) : live(),
+    );
+    const { result } = renderHook(useMetrics);
+    await tick(5000);
+    expect(result.current.connection).toBe("offline");
+    await tick();
+    expect(result.current.connection).toBe("live");
+    await act(async () => stuck.resolve(response(sample(1, "old"))));
+    expect(result.current.history).toEqual([sample(100)]);
+  });
+
+  it("aborts recovery on hide and unmount, and uses the new process's window on show", async () => {
+    vi.useFakeTimers();
+    const stale = deferredResponse();
+    let hidden = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hidden,
+    });
+    const visibility = async (value: boolean) => {
+      hidden = value;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+    const history = vi
+      .fn<(signal: AbortSignal) => Promise<ReturnType<typeof response>>>()
+      .mockResolvedValueOnce(response([]))
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(response([sample(4, "new"), sample(6, "new")]))
+      .mockReturnValue(deferredResponse().promise);
+    const live = vi
+      .fn()
+      .mockResolvedValueOnce(response(sample(100)))
+      .mockResolvedValueOnce(response(sample(120)))
+      .mockResolvedValueOnce(response(sample(8, "new")))
+      .mockResolvedValue(response(sample(20, "new")));
+    vi.stubGlobal(
+      "fetch",
+      (url: string, { signal }: { signal: AbortSignal }) =>
+        url.endsWith("/history") ? history(signal) : live(),
+    );
+    const { result, unmount } = renderHook(useMetrics);
+    await tick();
+    expect(history).toHaveBeenCalledTimes(2);
+    await visibility(true);
+    expect(history.mock.calls[1][0].aborted).toBe(true);
+    await tick(10000);
+    expect(live).toHaveBeenCalledTimes(2);
+    await visibility(false);
+    await act(async () => stale.resolve(response([sample(110)])));
+    expect(result.current.history).toEqual([
+      sample(4, "new"),
+      sample(6, "new"),
+      sample(8, "new"),
+    ]);
+    await tick();
+    expect(history).toHaveBeenCalledTimes(4);
+    unmount();
+    expect(history.mock.calls[3][0].aborted).toBe(true);
+    await tick(10000);
+    expect(live).toHaveBeenCalledTimes(4);
+  });
+});
+
+it("does not resurrect pre-reset points when an in-flight recovery returns after a counter rollback", async () => {
+  vi.useFakeTimers();
+  const recovery = deferredResponse();
+  const history = vi
+    .fn()
+    .mockResolvedValueOnce(response([]))
+    .mockReturnValue(recovery.promise);
+  const before = sample(112);
+  const live = vi
+    .fn()
+    .mockResolvedValueOnce(response(sample(100)))
+    .mockResolvedValueOnce(
+      response({ ...before, tokens: { ...before.tokens, generated: 5 } }),
+    )
+    .mockResolvedValueOnce(response(sample(114)));
+  vi.stubGlobal("fetch", (url: string) =>
+    url.endsWith("/history") ? history() : live(),
+  );
+  const { result } = renderHook(useMetrics);
+  await tick(4000);
+  await act(async () => recovery.resolve(response([sample(104)])));
+  expect(result.current.history).toEqual([sample(114)]);
+});
+
+it("expires a stuck recovery, ignores its late window, and retries history only for a new gap", async () => {
+  vi.useFakeTimers();
+  const stuck = deferredResponse();
+  const history = vi
+    .fn()
+    .mockResolvedValueOnce(response([]))
+    .mockReturnValueOnce(stuck.promise)
+    .mockResolvedValue(response([sample(120)]));
+  const live = vi
+    .fn()
+    .mockResolvedValueOnce(response(sample(100)))
+    .mockResolvedValueOnce(response(sample(112)))
+    .mockResolvedValueOnce(response(sample(112)))
+    .mockResolvedValueOnce(response(sample(112)))
+    .mockResolvedValueOnce(response(sample(112)))
+    .mockResolvedValueOnce(response(sample(124)));
+  vi.stubGlobal("fetch", (url: string) =>
+    url.endsWith("/history") ? history() : live(),
+  );
+  const { result } = renderHook(useMetrics);
+  await tick(8000);
+  expect(history).toHaveBeenCalledTimes(2);
+  await tick();
+  expect(history).toHaveBeenCalledTimes(3);
+  await act(async () => stuck.resolve(response([sample(104)])));
+  expect(result.current.history.map((s) => s.uptime_seconds)).toEqual([
+    100, 112, 120, 124,
+  ]);
+});

@@ -40,6 +40,12 @@ describe("shared metric derivations", () => {
       appendSnapshot([first], snapshot({ uptime_seconds: 102 })),
     ).toHaveLength(1);
   });
+  it("replaces an equal timestamp without discarding the preceding window", () => {
+    const first = snapshot({ uptime_seconds: 98 });
+    const last = snapshot();
+    const live = snapshot({ tokens: { ...last.tokens, generated: 1 } });
+    expect(appendSnapshot([first, last], live)).toEqual([first, live]);
+  });
   it("bounds both time and sample count", () => {
     let history = [snapshot()];
     for (let i = 1; i <= 1000; i++)
@@ -164,10 +170,6 @@ describe("shared metric derivations", () => {
         cloud_requests: 71,
         intake_cloud_requests: 2,
         reassess_cloud_requests: 14,
-        effort_none: 8,
-        effort_low: 22,
-        effort_medium: 50,
-        effort_high: 24,
         router_fallbacks: 0,
         cloud_upstream_errors: 0,
         mean_router_latency_ms: 14.6,
@@ -185,11 +187,11 @@ describe("shared metric derivations", () => {
           {
             model: "anthropic/claude-sonnet-4.6",
             is_local: false,
-            requests: 42,
+            requests: 71,
             prompt_tokens: 180000,
             completion_tokens: 14200,
             cached_tokens: 95000,
-            spend_usd: 0.42,
+            spend_usd: 1.68,
           },
         ],
       },

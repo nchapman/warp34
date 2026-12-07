@@ -1029,29 +1029,30 @@ pub fn run_batch_in_place(
                 ..SamplingParams::default()
             };
             let sampler = SamplerV1::new(params, prompt, None);
-            sender
-                .try_send(Request {
-                    lifecycle: None,
-                    prompt: prompt.clone(),
-                    images: Vec::new(),
-                    vision: None,
-                    reserved_pages: 0,
-                    soft_output_budget: false,
-                    cache_lookup: Arc::default(),
-                    cached_tokens: cached_tokens.clone(),
-                    hit_limit,
-                    sampler,
-                    output,
-                    terminal: events.terminal.clone(),
-                    cancelled: cancelled.clone(),
-                    prefill_release: Arc::default(),
-                    max_prefix_lookup_len: None,
-                    mamba_branching_seqlen: None,
-                    prefix_bidir_len: None,
-                    lora_id: engine.active_lora_id,
-                    decision_tap: None,
-                })
+            let permit = sender
+                .try_reserve()
                 .map_err(|e| format!("failed to enqueue batch request: {e}"))?;
+            permit.send(Request {
+                lifecycle: Some(stats.telemetry.request(prompt.len())),
+                prompt: prompt.clone(),
+                images: Vec::new(),
+                vision: None,
+                reserved_pages: 0,
+                soft_output_budget: false,
+                cache_lookup: Arc::default(),
+                cached_tokens: cached_tokens.clone(),
+                hit_limit,
+                sampler,
+                output,
+                terminal: events.terminal.clone(),
+                cancelled: cancelled.clone(),
+                prefill_release: Arc::default(),
+                max_prefix_lookup_len: None,
+                mamba_branching_seqlen: None,
+                prefix_bidir_len: None,
+                lora_id: engine.active_lora_id,
+                decision_tap: None,
+            });
             streams.push((events, cached_tokens));
         }
         drop(sender);

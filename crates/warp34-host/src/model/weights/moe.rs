@@ -231,6 +231,10 @@ impl FfnBlockWeights {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "Keep the stream-ordered FFN launches together so scratch-buffer reuse is visible."
+    )]
     pub fn forward_with_prerotated_input(
         &self,
         ex: &Warp34Exec,

@@ -5,11 +5,12 @@ import {
   ChartTooltip,
   ChartTooltipContent,
 } from "@/components/ui/chart";
-import { WINDOW_SECONDS } from "./metrics";
+import { GAP_SECONDS, WINDOW_SECONDS } from "./metrics";
 
 export interface Point {
   time: number;
   value: number | null;
+  requests?: number | null;
 }
 export interface ChartProps {
   points: Point[];
@@ -17,6 +18,7 @@ export interface ChartProps {
   unit: string;
   color?: "violet" | "aqua";
   compact?: boolean;
+  showRequests?: boolean;
 }
 
 /** Input is chronological engine uptime, not wall time. Separators are missing
@@ -28,7 +30,7 @@ export function normalizeChartPoints(points: Point[]): Point[] {
   for (const point of validTimes) {
     if (point.time < end - WINDOW_SECONDS) continue;
     const previous = result.at(-1);
-    if (previous && point.time - previous.time > 8) {
+    if (previous && point.time - previous.time > GAP_SECONDS) {
       result.push({
         time: previous.time + (point.time - previous.time) / 2,
         value: null,
@@ -36,6 +38,14 @@ export function normalizeChartPoints(points: Point[]): Point[] {
     }
     result.push({
       time: point.time,
+      ...(point.requests !== undefined && {
+        requests:
+          point.requests !== null &&
+          Number.isSafeInteger(point.requests) &&
+          point.requests >= 0
+            ? point.requests
+            : null,
+      }),
       value:
         point.value !== null && Number.isFinite(point.value)
           ? point.value
@@ -56,6 +66,7 @@ export function Chart({
   unit,
   color = "violet",
   compact = false,
+  showRequests = false,
 }: ChartProps) {
   const summaryId = useId();
   const data = normalizeChartPoints(points);
@@ -65,8 +76,15 @@ export function Chart({
   const max = Math.max(1, Math.ceil(peak / magnitude) * magnitude);
   const end = data.at(-1)?.time ?? 0;
   const latest = data.at(-1)?.value;
-  const collecting = values.length < 2;
-  const summary = `${label}. ${collecting ? "Collecting observations. " : ""}${latest == null ? "Latest observation unavailable." : `Latest ${tick(latest)} ${unit}.`}${values.length ? ` Peak ${tick(peak)} ${unit} in the observed window.` : ""}`;
+  const counts = showRequests
+    ? data.flatMap((p) => (p.requests == null ? [] : [p.requests]))
+    : [];
+  const latestCount = data.at(-1)?.requests;
+  const requestSummary = showRequests
+    ? ` Requests. ${latestCount == null ? "Latest count unavailable." : `Latest ${latestCount.toLocaleString()} requests.`}${counts.length ? ` Peak ${Math.max(...counts).toLocaleString()} requests in the observed window.` : ""}`
+    : "";
+  const collecting = values.length < 2 && counts.length < 2;
+  const summary = `${label}. ${collecting ? "Collecting observations. " : ""}${latest == null ? "Latest observation unavailable." : `Latest ${tick(latest)} ${unit}.`}${values.length ? ` Peak ${tick(peak)} ${unit} in the observed window.` : ""}${requestSummary}`;
   const height = compact ? 130 : 200;
   return (
     <div className="relative w-full min-w-0">
@@ -75,6 +93,9 @@ export function Chart({
       <div role="img" aria-label={summary} id={summaryId} className="sr-only" />
       <ChartContainer
         config={{
+          ...(showRequests && {
+            requests: { label: "Requests", color: "var(--chart-2)" },
+          }),
           value: {
             label,
             color: color === "aqua" ? "var(--chart-2)" : "var(--chart-1)",
@@ -114,22 +135,36 @@ export function Chart({
             axisLine={false}
             width={44}
           />
+          {showRequests && (
+            <YAxis
+              yAxisId="requests"
+              orientation="right"
+              allowDecimals={false}
+              domain={[0, Math.max(1, ...counts)]}
+              tickLine={false}
+              axisLine={false}
+              width={44}
+            />
+          )}
           <ChartTooltip
             content={
               <ChartTooltipContent
-                labelFormatter={(_label, payload) => {
-                  const time = payload[0]?.payload?.time as number | undefined;
-                  return time === undefined
-                    ? ""
-                    : `Engine uptime ${tick(time)} s (${tick(end - time)} s ago)`;
-                }}
-                formatter={(value) => (
-                  <span>
-                    {label}:{" "}
-                    {typeof value === "number" ? tick(value) : String(value)}{" "}
-                    {unit}
-                  </span>
-                )}
+                hideLabel
+                formatter={(value, name) =>
+                  name === "requests" && typeof value === "number" ? (
+                    <span>Outstanding requests: {value.toLocaleString()}</span>
+                  ) : (
+                    <span>
+                      {label}:{" "}
+                      {typeof value === "number"
+                        ? value.toLocaleString(undefined, {
+                            maximumFractionDigits: 1,
+                          })
+                        : String(value)}{" "}
+                      {unit === "tokens per second" ? "tok/s" : unit}
+                    </span>
+                  )
+                }
               />
             }
           />
@@ -143,6 +178,20 @@ export function Chart({
             activeDot={{ r: 4 }}
             isAnimationActive={false}
           />
+          {showRequests && (
+            <Line
+              yAxisId="requests"
+              dataKey="requests"
+              type="linear"
+              stroke="var(--color-requests)"
+              strokeDasharray="5 3"
+              strokeWidth={2}
+              connectNulls={false}
+              dot={{ r: 2, strokeWidth: 0, fill: "var(--color-requests)" }}
+              activeDot={{ r: 4 }}
+              isAnimationActive={false}
+            />
+          )}
         </LineChart>
       </ChartContainer>
       {collecting && (

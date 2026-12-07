@@ -152,6 +152,9 @@ fn live_responses_anthropic_messages_and_token_count_endpoints() {
                 .unwrap();
             assert_eq!(anth_count["input_tokens"], expected_tokens);
 
+            let before = state.snapshot_metrics().tokens;
+            assert_eq!((before.prompt, before.generated), (0, 0), "count-only routes must not submit engine work");
+
             // 2. OpenAI Responses API: streaming SSE + store + GET + previous_response_id + structured JSON
             let sse_resp = client
                 .post(format!("{base}/v1/responses"))
@@ -191,6 +194,10 @@ fn live_responses_anthropic_messages_and_token_count_endpoints() {
                 terminal["response"]["usage"]["input_tokens"],
                 expected_tokens
             );
+
+            let after = state.snapshot_metrics().tokens;
+            assert_eq!(after.prompt, expected_tokens);
+            assert_eq!(terminal["response"]["usage"]["output_tokens"], after.generated);
 
             // GET /v1/responses/{id} retrieves the stored response
             let fetched: Value = client
@@ -363,6 +370,7 @@ fn live_responses_anthropic_messages_and_token_count_endpoints() {
                 ],
                 "messages": [{"role": "user", "content": "Say the single word GO."}]
             });
+            let before = state.snapshot_metrics().tokens;
             let anth_2: Value = client
                 .post(format!("{base}/v1/messages"))
                 .json(&anth_req_2)
@@ -383,6 +391,10 @@ fn live_responses_anthropic_messages_and_token_count_endpoints() {
                 .unwrap();
             let expected_total_2 = anth_count_2["input_tokens"].as_u64().unwrap();
             let cache_read_2 = anth_2["usage"]["cache_read_input_tokens"].as_u64().unwrap();
+            let after = state.snapshot_metrics().tokens;
+            assert_eq!(after.prompt - before.prompt, expected_total_2);
+            assert_eq!(after.cached - before.cached, cache_read_2);
+            assert_eq!(anth_2["usage"]["output_tokens"], after.generated - before.generated);
             assert!(
                 cache_read_2 >= 64,
                 "expected MambaRadixCache hit despite changed cch=, got usage={}",

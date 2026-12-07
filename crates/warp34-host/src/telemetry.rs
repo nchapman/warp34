@@ -423,7 +423,7 @@ impl Snapshot {
             ),
             (
                 "warp34_prompt_tokens_total",
-                "Prompt tokens submitted to the worker.",
+                "Local input tokens submitted to the worker, including cached prompt tokens.",
                 t.prompt,
             ),
             (
@@ -438,7 +438,7 @@ impl Snapshot {
             ),
             (
                 "warp34_tokens_generated_total",
-                "Committed model output tokens, including stop tokens; not wire delivery.",
+                "Committed local output tokens, including stop tokens; excludes uncommitted drafts and does not measure wire delivery.",
                 t.generated,
             ),
             (

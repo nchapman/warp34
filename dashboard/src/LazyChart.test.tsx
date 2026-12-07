@@ -15,7 +15,7 @@ describe("chart chunk failure", () => {
         state={{ history: [], connection: "connecting", error: null }}
       />,
     );
-    expect(await screen.findAllByText("Chart unavailable")).toHaveLength(3);
+    expect(await screen.findAllByText("Chart unavailable")).toHaveLength(2);
     expect(screen.getByRole("heading", { name: "Overview" })).toBeVisible();
     expect(screen.getByRole("link", { name: "Connect" })).toBeVisible();
     expect(screen.getByRole("link", { name: "Playground" })).toBeVisible();

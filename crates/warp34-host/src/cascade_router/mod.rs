@@ -104,6 +104,8 @@ pub struct RouterMetrics {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RouterMetricsSnapshot {
+    /// Older snapshots omitted this marker and left local token totals at zero.
+    pub local_usage_tracked: bool,
     pub total_requests: u64,
     pub local_requests: u64,
     pub cloud_requests: u64,
@@ -121,9 +123,9 @@ pub struct RouterMetricsSnapshot {
 }
 
 impl RouterMetrics {
-    pub fn record(&self, d: &RoutingDecision) {
+    fn record_target(&self, target: &RouteTarget) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let (model_key, is_local) = match &d.target {
+        let (model_key, is_local) = match target {
             RouteTarget::Local => {
                 self.local_requests.fetch_add(1, Ordering::Relaxed);
                 ("local".to_string(), true)
@@ -140,6 +142,10 @@ impl RouterMetrics {
             });
             entry.requests = entry.requests.saturating_add(1);
         }
+    }
+
+    pub fn record(&self, d: &RoutingDecision) {
+        self.record_target(&d.target);
         match d.basis {
             RoutingBasis::CascadeIntakeCloud => {
                 self.intake_cloud_requests.fetch_add(1, Ordering::Relaxed);
@@ -200,7 +206,21 @@ impl RouterMetrics {
         }
     }
 
-    pub fn record_fallback(&self) {
+    /// Add usage to the already-counted local decision, never to cloud spend.
+    pub fn record_local_usage(&self, prompt: u64, cached: u64, output: u64) {
+        if let Ok(mut map) = self.per_model.lock()
+            && let Some(local) = map.get_mut("local")
+        {
+            local.prompt_tokens = local.prompt_tokens.saturating_add(prompt);
+            local.cached_tokens = local.cached_tokens.saturating_add(cached);
+            local.completion_tokens = local.completion_tokens.saturating_add(output);
+        }
+    }
+
+    pub fn record_fallback(&self, elapsed: std::time::Duration) {
+        self.record_target(&RouteTarget::Local);
+        self.total_router_latency_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
         self.router_fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -235,6 +255,7 @@ impl RouterMetrics {
         });
         let total_spend_usd = models.iter().map(|m| m.spend_usd).sum();
         RouterMetricsSnapshot {
+            local_usage_tracked: true,
             total_requests: total,
             local_requests: self.local_requests.load(Ordering::Relaxed),
             cloud_requests: self.cloud_requests.load(Ordering::Relaxed),
@@ -831,6 +852,25 @@ pub fn apply_routing_headers(headers: &mut HeaderMap, decision: &RoutingDecision
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fail_open_records_a_local_route_once() {
+        let metrics = RouterMetrics::default();
+        metrics.record_fallback(std::time::Duration::from_micros(1500));
+        let snap = metrics.snapshot();
+        assert_eq!(snap.mean_router_latency_ms, 1.5);
+        assert_eq!(
+            (
+                snap.total_requests,
+                snap.local_requests,
+                snap.router_fallbacks
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(snap.models.len(), 1);
+        assert!(snap.models[0].is_local);
+        assert_eq!(snap.models[0].requests, 1);
+    }
 
     #[test]
     fn router_metrics_buckets_minimal_and_xhigh_max_efforts_accurately() {

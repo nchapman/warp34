@@ -1,4 +1,5 @@
 //! One content-free JSON line per generation, including abandoned SSE bodies.
+use crate::cascade_router::RouterMetrics;
 use crate::scheduler::CacheLookup;
 use serde_json::{Value, json};
 use std::{
@@ -150,6 +151,7 @@ pub(super) struct TurnLog {
     tool_calls: Option<usize>,
     cached: Option<Arc<AtomicU64>>,
     cache_lookup: Option<Arc<OnceLock<CacheLookup>>>,
+    routed_metrics: Option<Arc<RouterMetrics>>,
     finished: bool,
 }
 
@@ -189,6 +191,7 @@ impl TurnLog {
             tool_calls: None,
             cached: None,
             cache_lookup: None,
+            routed_metrics: None,
             finished: false,
         }
     }
@@ -222,6 +225,9 @@ impl TurnLog {
             "seed": params.seed,
         }));
         self
+    }
+    pub(super) fn track_routed_usage(&mut self, metrics: Option<Arc<RouterMetrics>>) {
+        self.routed_metrics = metrics;
     }
     pub(super) fn track_cache(
         &mut self,
@@ -303,6 +309,21 @@ impl TurnLog {
     pub(super) fn finish(&mut self, reason: &'static str, hit_limit: bool) {
         if !self.finished {
             self.finished = true;
+            // A submitted turn can still be rejected or cancelled in the worker queue.
+            // The worker publishes its cache lookup at admission (including misses).
+            if let Some(metrics) = &self.routed_metrics
+                && (self.tokens > 0
+                    || self
+                        .cache_lookup
+                        .as_ref()
+                        .is_some_and(|lookup| lookup.get().is_some()))
+            {
+                let cached = self
+                    .cached
+                    .as_ref()
+                    .map_or(0, |c| c.load(Ordering::Acquire));
+                metrics.record_local_usage(self.prompt as u64, cached, self.tokens);
+            }
             emit(&self.record(reason, hit_limit, Instant::now()));
         }
     }
@@ -450,6 +471,44 @@ mod tests {
             );
             assert!(log.record("stop", false, log.start)["length_limit"].is_null());
         }
+    }
+
+    #[test]
+    fn routed_usage_counts_admitted_turns_once_on_finish_or_drop() {
+        let metrics = Arc::new(RouterMetrics::default());
+        let turn = |admitted: bool| {
+            metrics.record_fallback(std::time::Duration::ZERO);
+            let mut log = TurnLog::new("id".into(), "chat", "model".into(), true, 10, None, 8, 32);
+            log.track_routed_usage(Some(metrics.clone()));
+            let lookup = Arc::new(OnceLock::new());
+            if admitted {
+                lookup.set(CacheLookup::default()).unwrap();
+            }
+            log.track_cache(Arc::new(AtomicU64::new(4)), lookup);
+            log
+        };
+        drop(turn(false)); // cancelled before admission
+        drop(turn(true)); // admitted, cancelled before output
+        let mut partial = turn(true);
+        partial.token();
+        drop(partial);
+        let mut complete = turn(true);
+        complete.token();
+        complete.token();
+        complete.finish("stop", false);
+        drop(complete);
+        let snap = metrics.snapshot();
+        assert!(snap.local_usage_tracked);
+        let row = &snap.models[0];
+        assert_eq!(
+            (
+                row.requests,
+                row.prompt_tokens,
+                row.cached_tokens,
+                row.completion_tokens
+            ),
+            (4, 30, 12, 3)
+        );
     }
 
     #[test]

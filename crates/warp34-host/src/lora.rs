@@ -1471,6 +1471,10 @@ pub struct DeviceMoeLoraStack {
 
 #[cfg(feature = "cuda")]
 impl DeviceMoeLoraStack {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the routed kernel's input, output, top-k buffers and launch dimensions explicit."
+    )]
     #[inline]
     pub fn forward(
         &self,

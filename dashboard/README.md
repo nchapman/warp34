@@ -25,6 +25,8 @@ pnpm --dir dashboard check  # TypeScript, Prettier, and all Vitest tests
 pnpm --dir dashboard build # production assets in dist/, embedded by Cargo
 ```
 
+With the dev server running, open **`/preview.html`** for the fixture gallery. It renders the real dashboard in a resizable frame. Choose a scenario, history length, and viewport, then copy the URL to share that exact view. For example, `/preview.html?scenario=router&samples=151&width=390` shows five minutes of local/cloud traffic at phone width. The samples are deterministic, not live; charts and tooltips work, but inference is disabled in the preview frame. No model, GPU, or API server is required. This entry is development-only and is not embedded in the production dashboard. To add a scenario, extend `src/preview/scenarios.ts` and its tests.
+
 Run `mise run check` from the repository root for the full integration gate,
 including embedded asset serving. Rebuild the dashboard **before** rebuilding
 Rust: `dashboard/dist` is compiled into the binary, not read at runtime.
@@ -68,7 +70,7 @@ bundle report after changes rather than suppressing chunk warnings.
   observations, explicit nulls, and breaks across sampling gaps over eight seconds.
   Do not interpolate missing observations or display stale samples as current.
 - Preserve empty/collecting states, accessible summaries, keyboard exploration,
-  and units/time in tooltips. Chart tests exercise real Recharts, not a mock.
+  and measurement units in tooltips. Keep time on the horizontal axis. Chart tests exercise real Recharts, not a mock.
 - The locally owned `components/ui/chart.tsx` intentionally replaces generated
   `ChartStyle`/inline stylesheets with style-attribute CSS variables referencing
   external `--chart-1`/`--chart-2` tokens. Preserve this CSP adaptation when updating

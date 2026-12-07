@@ -3,6 +3,9 @@ import { apiUrl } from "./basePath";
 import {
   appendSnapshot,
   hydrateHistory,
+  GAP_SECONDS,
+  MAX_SAMPLES,
+  WINDOW_SECONDS,
   parseSnapshot,
   type Snapshot,
 } from "./metrics";
@@ -11,6 +14,71 @@ export interface MetricsState {
   history: Snapshot[];
   connection: "connecting" | "live" | "offline" | "paused";
   error: string | null;
+}
+
+// Bound the whole operation, including reading JSON. Even if a stalled body or
+// fetch implementation ignores abort, it can't hold a poll/recovery slot open.
+async function fetchMetrics(
+  path: string,
+  controller: AbortController,
+): Promise<unknown> {
+  const { signal } = controller;
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  const aborted = new Promise<never>((_, reject) =>
+    signal.addEventListener("abort", () => reject(signal.reason), {
+      once: true,
+    }),
+  );
+  try {
+    return await Promise.race([
+      aborted,
+      fetch(apiUrl(path), {
+        signal,
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      }).then((response) => {
+        if (!response.ok)
+          throw new Error(`Metrics endpoint returned HTTP ${response.status}`);
+        return response.json();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function fillGaps(local: Snapshot[], buffered: Snapshot[]): Snapshot[] {
+  const tail = local.at(-1)!;
+  const added: Snapshot[] = [];
+  let i = 0;
+  for (const point of buffered) {
+    const t = point.uptime_seconds;
+    if (
+      point.instance_id !== tail.instance_id ||
+      t < tail.uptime_seconds - WINDOW_SECONDS
+    )
+      continue;
+    while (i < local.length && local[i].uptime_seconds < t) i++;
+    const after = local[i];
+    const before = local[i - 1];
+    // Keep live observations (including equal timestamps), and don't double the
+    // sample density in healthy stretches: the count cap would halve the window.
+    if (
+      after &&
+      t < after.uptime_seconds &&
+      point.tokens.generated <= after.tokens.generated &&
+      (!before ||
+        (after.uptime_seconds - before.uptime_seconds > GAP_SECONDS &&
+          before.tokens.generated <= point.tokens.generated))
+    )
+      added.push(point);
+  }
+  return added.length
+    ? [...local, ...added]
+        .sort((a, b) => a.uptime_seconds - b.uptime_seconds)
+        .slice(-MAX_SAMPLES)
+    : local;
 }
 
 export function useMetrics(): MetricsState {
@@ -24,29 +92,53 @@ export function useMetrics(): MetricsState {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | null = null;
     let backfillRequest: AbortController | null = null;
-    let epoch = 0;
+    let history: Snapshot[] = [];
+    // Buffer mount/show history until a live sample confirms the current instance.
+    let pendingWindow: Snapshot[] | null = [];
 
     async function poll() {
       if (disposed || document.hidden) return;
       const controller = new AbortController();
       request = controller;
-      const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const response = await fetch(apiUrl("/api/metrics"), {
-          signal: controller.signal,
-          cache: "no-store",
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-        });
-        if (!response.ok)
-          throw new Error(`Metrics endpoint returned HTTP ${response.status}`);
-        const snapshot = parseSnapshot(await response.json());
-        if (!disposed && request === controller)
-          setState((previous) => ({
-            history: appendSnapshot(previous.history, snapshot),
-            connection: "live",
-            error: null,
-          }));
+        const snapshot = parseSnapshot(
+          await fetchMetrics("/api/metrics", controller),
+        );
+        if (!disposed && request === controller) {
+          const previous = history.at(-1);
+          if (
+            previous?.instance_id === snapshot.instance_id &&
+            (previous.uptime_seconds > snapshot.uptime_seconds ||
+              previous.tokens.generated > snapshot.tokens.generated)
+          ) {
+            // appendSnapshot starts a new series on rollback; discard any window
+            // from before that reset, even if it carries the same instance ID.
+            backfillRequest?.abort();
+            backfillRequest = null;
+            pendingWindow = null;
+          }
+          history = appendSnapshot(history, snapshot);
+          let baseline = previous;
+          if (pendingWindow) {
+            history = fillGaps(history, pendingWindow);
+            const sampled = pendingWindow.at(-1);
+            if (
+              sampled?.instance_id === snapshot.instance_id &&
+              (baseline?.instance_id !== snapshot.instance_id ||
+                sampled.uptime_seconds > baseline.uptime_seconds)
+            )
+              baseline = sampled;
+            pendingWindow = null;
+          }
+          setState({ history, connection: "live", error: null });
+          if (
+            baseline &&
+            baseline.instance_id === snapshot.instance_id &&
+            baseline.tokens.generated <= snapshot.tokens.generated &&
+            snapshot.uptime_seconds - baseline.uptime_seconds > GAP_SECONDS
+          )
+            void backfill();
+        }
       } catch (error) {
         if (!disposed && request === controller)
           setState((previous) => ({
@@ -58,7 +150,6 @@ export function useMetrics(): MetricsState {
                 : "Metrics endpoint did not respond in time",
           }));
       } finally {
-        clearTimeout(timeout);
         if (!disposed && request === controller) {
           request = null;
           timer = setTimeout(() => void poll(), 2000);
@@ -66,55 +157,39 @@ export function useMetrics(): MetricsState {
       }
     }
 
-    // Backfill the full 5-minute window from the server-side ring buffer. The server, not this
-    // tab, is the source of truth for history, so time spent in a background tab (or a refresh,
-    // or opening the dashboard after a run) is no longer a blind spot (issue #30). Best-effort:
-    // if the endpoint is unavailable we silently fall back to live polling.
+    // One best-effort window per mount/show or detected gap. History never owns
+    // connection status and never schedules a retry of its own.
     async function backfill() {
-      if (disposed) return;
+      if (disposed || document.hidden || backfillRequest) return;
       const controller = new AbortController();
       backfillRequest = controller;
-      const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const response = await fetch(apiUrl("/api/metrics/history"), {
-          signal: controller.signal,
-          cache: "no-store",
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-        });
-        if (!response.ok) return;
-        const data: unknown = await response.json();
+        const data = await fetchMetrics("/api/metrics/history", controller);
         if (
           !disposed &&
           backfillRequest === controller &&
           Array.isArray(data)
         ) {
           const hydrated = hydrateHistory(data);
-          if (hydrated.length > 0)
-            setState((previous) => {
-              const localTail = previous.history.at(-1)?.uptime_seconds;
-              const hydratedTail = hydrated.at(-1)?.uptime_seconds;
-              // Never move the chart backwards: if this tab already holds a newer tail than the
-              // server window (e.g. the sampler just restarted), keep it; the next poll appends.
-              const history =
-                localTail !== undefined &&
-                hydratedTail !== undefined &&
-                localTail > hydratedTail
-                  ? previous.history
-                  : hydrated;
-              return { ...previous, history, connection: "live", error: null };
-            });
+          if (pendingWindow !== null) {
+            pendingWindow = hydrated;
+            if (!history.length && hydrated.length)
+              setState((old) => ({ ...old, history: hydrated }));
+          } else {
+            const merged = fillGaps(history, hydrated);
+            history = merged;
+            setState((old) => ({ ...old, history: merged }));
+          }
         }
       } catch {
         // History is best-effort; live polling still shows current state.
       } finally {
-        clearTimeout(timeout);
         if (backfillRequest === controller) backfillRequest = null;
       }
     }
 
     function visibilityChanged() {
-      epoch += 1; // supersede any in-flight hydration chain
+      pendingWindow = [];
       clearTimeout(timer);
       const previous = request;
       request = null;
@@ -126,20 +201,15 @@ export function useMetrics(): MetricsState {
         ...old,
         connection: document.hidden ? "paused" : "connecting",
       }));
-      if (!document.hidden) hydrateThenPoll();
+      if (!document.hidden) start();
     }
-    // Hydrate the server's 5-minute window first, then maintain liveness with the live poll, so
-    // the chart is whole before new samples append (and a backgrounded tab backfills on return).
-    function hydrateThenPoll() {
-      const myEpoch = epoch;
-      void backfill().then(() => {
-        // Only the current chain may start the poll loop; a superseded (aborted) chain must not,
-        // or hide+show inside the backfill window would launch overlapping polls.
-        if (!disposed && !document.hidden && myEpoch === epoch) void poll();
-      });
+    function start() {
+      void backfill();
+      void poll();
     }
     document.addEventListener("visibilitychange", visibilityChanged);
-    hydrateThenPoll();
+    if (document.hidden) setState((old) => ({ ...old, connection: "paused" }));
+    else start();
     return () => {
       disposed = true;
       clearTimeout(timer);

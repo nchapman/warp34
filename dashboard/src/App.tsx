@@ -31,6 +31,7 @@ import {
 } from "react-router";
 import { apiUrl, baseOriginUrl, detectBasePath } from "./basePath";
 import { Chart, type Point } from "./LazyChart";
+import { TokenUsageCard } from "./components/TokenUsageCard";
 import { Playground } from "./Playground";
 import { isImageModel as isQwenImageModel } from "./playground";
 import {
@@ -64,15 +65,6 @@ const formatContextTokens = (tokens: number): string =>
       ? `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`
       : `${tokens}`;
 
-const ROUTER_CLOUD_PALETTE = [
-  "var(--brand)",
-  "var(--indigo)",
-  "#f59e0b",
-  "#ec4899",
-  "#22c55e",
-  "#38bdf8",
-];
-
 function CascadeRouterCard({
   router,
   localModel,
@@ -87,16 +79,12 @@ function CascadeRouterCard({
       ? router.total_spend_usd / router.cloud_requests
       : null;
 
-  let cloudColorIdx = 0;
   const rows = router.models.map((m) => {
-    const color = m.is_local
-      ? "var(--aqua)"
-      : ROUTER_CLOUD_PALETTE[cloudColorIdx++ % ROUTER_CLOUD_PALETTE.length];
     return {
       ...m,
       displayName: m.is_local ? localModel : m.model,
       share: ratio(m.requests, total),
-      color,
+      color: m.is_local ? "var(--aqua)" : "var(--brand)",
     };
   });
 
@@ -148,15 +136,12 @@ function CascadeRouterCard({
             </span>
           </div>
           <div className="router-kpi">
-            <span className="router-kpi-label">Effort mix</span>
+            <span className="router-kpi-label">Fallbacks to local</span>
             <strong className="numeric">
-              {number(router.effort_none + router.effort_low)} /{" "}
-              {number(router.effort_medium + router.effort_high)}
+              {number(router.router_fallbacks)}
             </strong>
             <span className="router-kpi-sub">
-              {number(router.effort_none)} none · {number(router.effort_low)}{" "}
-              low · {number(router.effort_medium)} med ·{" "}
-              {number(router.effort_high)} high
+              {number(router.cloud_upstream_errors)} upstream errors
             </span>
           </div>
         </div>
@@ -217,14 +202,18 @@ function CascadeRouterCard({
                       </span>
                     </span>
                   </td>
-                  <td className="align-right">{number(r.requests)}</td>
-                  <td className="align-right">{percent(r.share)}</td>
-                  <td className="align-right">
-                    {r.is_local
+                  <td className="align-right" data-label="Requests">
+                    {number(r.requests)}
+                  </td>
+                  <td className="align-right" data-label="Share">
+                    {percent(r.share)}
+                  </td>
+                  <td className="align-right" data-label="In / Out tokens">
+                    {r.is_local && !router.local_usage_tracked
                       ? "—"
                       : `${compactTokens(r.prompt_tokens)} / ${compactTokens(r.completion_tokens)}`}
                   </td>
-                  <td className="align-right">
+                  <td className="align-right" data-label="Spend">
                     {r.is_local ? "$0.00" : usd(r.spend_usd)}
                   </td>
                 </tr>
@@ -233,15 +222,14 @@ function CascadeRouterCard({
           </table>
         ) : (
           <p className="metric-caption">
-            Waiting for routed traffic on <code>model: &quot;router&quot;</code>
-            .
+            Waiting for routed traffic on <code>{localModel}-router</code>.
           </p>
         )}
 
         <p className="footnote">
-          Actual upstream usage × live models.dev pricing · since startup.
-          {(router.router_fallbacks > 0 || router.cloud_upstream_errors > 0) &&
-            ` · ${number(router.router_fallbacks)} fallbacks · ${number(router.cloud_upstream_errors)} cloud errors.`}
+          The router chooses local or cloud, not a thinking level. Cloud spend
+          is estimated from reported usage and models.dev pricing. This table
+          covers routed requests only; see Tokens for engine-wide usage.
         </p>
       </CardContent>
     </Card>
@@ -298,35 +286,23 @@ function PoolBar({
 function throughputPoints(history: Snapshot[], decisionMode = false): Point[] {
   return history.map((s, i) => ({
     time: s.uptime_seconds,
+    requests: s.requests.running + s.requests.waiting,
     value: counterRate(history.slice(Math.max(0, i - 5), i + 1), (sample) =>
       decisionMode ? sample.tokens.computed : sample.tokens.generated,
     ),
   }));
 }
-function latencyPoints(history: Snapshot[]): Point[] {
-  return history
-    .map((s, i) => {
-      const first =
-        history.find(
-          (sample) => sample.uptime_seconds >= s.uptime_seconds - 30,
-        ) ?? history[0];
-      const ttftHist =
-        i === 0 ? null : histogramDelta(first.latency.ttft, s.latency.ttft);
-      const histogram =
-        ttftHist && ttftHist.count > 0
-          ? ttftHist
-          : i === 0
-            ? null
-            : histogramDelta(first.latency.e2e, s.latency.e2e);
-      return {
-        time: s.uptime_seconds,
-        value: (quantile(histogram, 0.95)?.value ?? NaN) * 1000,
-      };
-    })
-    .map((point) => ({
-      ...point,
-      value: Number.isFinite(point.value) ? point.value : null,
-    }));
+function latencyPoints(history: Snapshot[], key: "ttft" | "e2e"): Point[] {
+  return history.map((s) => {
+    const first = history.find(
+      (sample) => sample.uptime_seconds >= s.uptime_seconds - 30,
+    )!;
+    const p95 = quantile(
+      histogramDelta(first.latency[key], s.latency[key]),
+      0.95,
+    );
+    return { time: s.uptime_seconds, value: p95 ? p95.value * 1000 : null };
+  });
 }
 
 function Status({ state }: { state: MetricsState }) {
@@ -386,7 +362,13 @@ function Overview({ state }: { state: MetricsState }) {
     ? counterRate(history, (s) => s.tokens.computed)
     : null;
   const rate = isDecisionWorkload ? promptRate : genRate;
-  const ttft = ttftRaw && ttftRaw.count > 0 ? ttftRaw : e2eRaw;
+  const throughputTitle = isDecisionWorkload
+    ? "Prompt evaluation throughput"
+    : "Generation throughput";
+  const latencyKey = !ttftRaw?.count && e2eRaw?.count ? "e2e" : "ttft";
+  const latency = latencyKey === "ttft" ? ttftRaw : e2eRaw;
+  const latencyTitle =
+    latencyKey === "ttft" ? "Time to first token" : "End-to-end latency";
   const queue = recentHistogram(history, "queue");
   const pacing = recentHistogram(history, "time_per_output_token");
   const cached =
@@ -408,16 +390,7 @@ function Overview({ state }: { state: MetricsState }) {
   const loraAdapters = latest?.config.lora_adapters ?? [];
   return (
     <>
-      <div className="section-heading">
-        <div>
-          <h1>Overview</h1>
-          <p>Your inference engine, at a glance.</p>
-        </div>
-        <span className="window-label">
-          <Clock className="size-4" aria-hidden="true" />
-          Last 5 minutes · local history
-        </span>
-      </div>
+      <h1 className="sr-only">Overview</h1>
       {connection === "offline" && (
         <Alert variant="destructive" className="mb-5">
           <AlertTitle>Connection lost.</AlertTitle>
@@ -448,9 +421,45 @@ function Overview({ state }: { state: MetricsState }) {
         </div>
         <div className="model-info">
           <span className="eyebrow">LOADED MODEL</span>
-          <span className="model-name" title={latest?.model}>
-            {latest?.model ?? "Waiting for engine…"}
-          </span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="model-name" title={latest?.model}>
+              {latest?.model ?? "Waiting for engine…"}
+            </span>
+            <div className="flex min-w-0 flex-wrap gap-2">
+              <Badge variant="secondary">
+                TP {latest?.config.tp_size ?? "—"}
+              </Badge>
+              {latest?.config.dp_size && latest.config.dp_size > 1 ? (
+                <Badge
+                  variant="secondary"
+                  title="Data-parallel replicas; engine counters are aggregated"
+                >
+                  DP {latest.config.dp_size}
+                </Badge>
+              ) : null}
+              <Badge variant="secondary">
+                {latest?.config.kv_format.toUpperCase() ?? "—"} KV
+              </Badge>
+              {latest?.config.max_model_len ? (
+                <Badge variant="secondary">
+                  {formatContextTokens(latest.config.max_model_len)} ctx
+                </Badge>
+              ) : null}
+              {specEnabled && (
+                <Badge variant="secondary">{latest.config.speculation}</Badge>
+              )}
+              {loraAdapters.length > 0 && (
+                <Badge
+                  variant="outline"
+                  title={`Loaded LoRA adapters: ${loraAdapters.join(", ")}`}
+                >
+                  {loraAdapters.length === 1
+                    ? `LoRA: ${loraAdapters[0]}`
+                    : `${loraAdapters.length} LoRAs`}
+                </Badge>
+              )}
+            </div>
+          </div>
           {loraAdapters.length > 1 && (
             <span
               className="model-adapters"
@@ -460,30 +469,10 @@ function Overview({ state }: { state: MetricsState }) {
             </span>
           )}
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Badge variant="secondary">TP {latest?.config.tp_size ?? "—"}</Badge>
-          <Badge variant="secondary">
-            {latest?.config.kv_format.toUpperCase() ?? "—"} KV
-          </Badge>
-          {latest?.config.max_model_len ? (
-            <Badge variant="secondary">
-              {formatContextTokens(latest.config.max_model_len)} ctx
-            </Badge>
-          ) : null}
-          {specEnabled && (
-            <Badge variant="secondary">{latest.config.speculation}</Badge>
-          )}
-          {loraAdapters.length > 0 && (
-            <Badge
-              variant="outline"
-              title={`Loaded LoRA adapters: ${loraAdapters.join(", ")}`}
-            >
-              {loraAdapters.length === 1
-                ? `LoRA: ${loraAdapters[0]}`
-                : `${loraAdapters.length} LoRAs`}
-            </Badge>
-          )}
-        </div>
+        <span className="window-label ml-auto">
+          <Clock className="size-4" aria-hidden="true" />
+          Up to 5 min history
+        </span>
       </section>
       <div className="primary-grid">
         <Card
@@ -493,72 +482,53 @@ function Overview({ state }: { state: MetricsState }) {
         >
           <CardHeader className="flex flex-row items-center justify-between gap-2">
             <CardTitle>
-              <h2 id="throughput-title">Generation throughput</h2>
+              <h2 id="throughput-title">{throughputTitle}</h2>
             </CardTitle>
-            <span className="legend">
-              <i className="violet-dot" />
-              {isDecisionWorkload ? "Prompt tokens" : "Output tokens"}
-            </span>
           </CardHeader>
           <CardContent>
-            <div className="hero-number numeric">
-              {rate === null ? "—" : number(rate)}
-              <span>tok/s</span>
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+              <div className="hero-number numeric">
+                {rate === null ? "—" : number(rate)}
+                <span>tok/s</span>
+              </div>
+              <p className="metric-caption">
+                {isDecisionWorkload
+                  ? "Aggregate prompt evaluation · trailing 10 seconds"
+                  : "Aggregate engine output · trailing 10 seconds"}
+              </p>
             </div>
-            <p className="metric-caption">
-              {isDecisionWorkload
-                ? "Aggregate prompt evaluation · trailing 10 seconds"
-                : "Aggregate engine output · trailing 10 seconds"}
-            </p>
+            <div className="my-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+              <span className="legend">
+                <i className="w-5 border-t-2 border-[var(--chart-1)]" />
+                {isDecisionWorkload ? "Prompt" : "Output"} tok/s · left
+              </span>
+              <span className="legend">
+                <i className="w-5 border-t-2 border-dashed border-[var(--chart-2)]" />
+                Requests · right
+              </span>
+              <span className="muted">
+                {number(latest?.requests.running)} running ·{" "}
+                {number(latest?.requests.waiting)} queued
+              </span>
+            </div>
             <Chart
+              showRequests
               points={throughputPoints(history, isDecisionWorkload)}
-              label="Generation throughput"
+              label={throughputTitle}
               unit="tokens per second"
             />
           </CardContent>
         </Card>
-        <Card
-          role="region"
-          className="min-w-0 gap-4"
-          aria-labelledby="requests-title"
-        >
-          <CardHeader className="flex flex-row items-center justify-between gap-2">
-            <CardTitle>
-              <h2 id="requests-title">Requests</h2>
-            </CardTitle>
-            <span className="muted">Current</span>
-          </CardHeader>
-          <CardContent>
-            <div className="request-numbers">
-              <div>
-                <strong className="numeric">
-                  {number(latest?.requests.running)}
-                </strong>
-                <span>
-                  <i className="aqua-dot" />
-                  Running
-                </span>
-              </div>
-              <div>
-                <strong className="numeric">
-                  {number(latest?.requests.waiting)}
-                </strong>
-                <span>
-                  <i className="indigo-dot" />
-                  Queued
-                </span>
-              </div>
+        <div className="grid min-w-0 content-start gap-3">
+          <TokenUsageCard snapshot={latest} />
+          <section
+            className="rounded-xl border bg-card px-5 py-3"
+            aria-label="Engine request outcomes"
+          >
+            <div className="flex justify-between gap-2">
+              <h2>Request outcomes</h2>
+              <span className="muted">Since startup</span>
             </div>
-            <Chart
-              points={history.map((s) => ({
-                time: s.uptime_seconds,
-                value: s.requests.running + s.requests.waiting,
-              }))}
-              label="Running and queued requests"
-              unit="requests"
-              color="aqua"
-              compact
-            />
             <div className="request-totals">
               <div>
                 <span>Completed</span>
@@ -575,9 +545,8 @@ function Overview({ state }: { state: MetricsState }) {
                 </strong>
               </div>
             </div>
-            <p className="footnote">Engine requests · totals since startup</p>
-          </CardContent>
-        </Card>
+          </section>
+        </div>
       </div>
       <div className="secondary-grid">
         <Card
@@ -587,7 +556,7 @@ function Overview({ state }: { state: MetricsState }) {
         >
           <CardHeader className="flex flex-row items-center justify-between gap-2">
             <CardTitle>
-              <h2 id="latency-title">Time to first token</h2>
+              <h2 id="latency-title">{latencyTitle}</h2>
             </CardTitle>
             <span className="muted">Engine</span>
           </CardHeader>
@@ -595,20 +564,20 @@ function Overview({ state }: { state: MetricsState }) {
             <div className="latency-values">
               <div>
                 <strong className="numeric">
-                  {percentile(quantile(ttft, 0.5))}
+                  {percentile(quantile(latency, 0.5))}
                 </strong>
                 <span>p50</span>
               </div>
               <div>
                 <strong className="numeric">
-                  {percentile(quantile(ttft, 0.95))}
+                  {percentile(quantile(latency, 0.95))}
                 </strong>
                 <span>p95</span>
               </div>
             </div>
             <Chart
-              points={latencyPoints(history)}
-              label="Estimated p95 engine time to first token, trailing 30 seconds"
+              points={latencyPoints(history, latencyKey)}
+              label={`Estimated p95 engine ${latencyTitle.toLowerCase()}, trailing 30 seconds`}
               unit="milliseconds"
               compact
             />
@@ -635,7 +604,8 @@ function Overview({ state }: { state: MetricsState }) {
               </span>
             </div>
             <p className="footnote">
-              Bucket estimates · excludes HTTP preprocessing.
+              Percentiles cover the observed window; the chart uses trailing
+              30-second estimates. Both exclude HTTP preprocessing.
               <br />
               Token pacing is a completed-request average, not SSE timing.
             </p>
@@ -654,24 +624,26 @@ function Overview({ state }: { state: MetricsState }) {
           </CardHeader>
           <CardContent>
             <div className="secondary-number numeric">{percent(cached)}</div>
-            <p className="metric-caption">Prompt tokens restored from cache</p>
+            <p className="metric-caption">
+              Cached ÷ (cached + computed) prompt tokens in the observed window
+            </p>
             <div
               className="cache-track"
               role="img"
               aria-label={
                 cached === null
                   ? "No prompt observations in this window"
-                  : `${percent(cached)} of prompt tokens reused`
+                  : `${percent(cached)} cached out of cached plus computed prompt tokens in the observed window`
               }
             >
               <span style={{ width: `${(cached ?? 0) * 100}%` }} />
             </div>
             <div className="detail-row">
-              <span>Cached tokens</span>
+              <span>Cached tokens since startup</span>
               <span>{number(latest?.tokens.cached)}</span>
             </div>
             <div className="detail-row">
-              <span>Computed prompt tokens</span>
+              <span>Computed prompt tokens since startup</span>
               <span>{number(latest?.tokens.computed)}</span>
             </div>
             {specEnabled && speculation && (
@@ -708,7 +680,8 @@ function Overview({ state }: { state: MetricsState }) {
               </div>
             )}
             <p className="footnote">
-              Token totals and speculation since startup.
+              The lifetime cache metric uses submitted prompt tokens as its
+              denominator. Speculation totals are since startup.
               <br />
               Draft proposals are not counted as output.
             </p>
@@ -766,17 +739,6 @@ function Overview({ state }: { state: MetricsState }) {
           localModel={latest.model}
         />
       )}
-      <div className="bottom-line">
-        <span>
-          HTTP responses <b>{number(latest?.http_responses.client_error)}</b>{" "}
-          client errors <span className="separator">/</span>{" "}
-          <b>{number(latest?.http_responses.server_error)}</b> server errors{" "}
-          <span className="muted">· since startup</span>
-        </span>
-        <a href={apiUrl("/metrics")} target="_blank" rel="noreferrer">
-          Prometheus metrics <span aria-hidden="true">↗</span>
-        </a>
-      </div>
     </>
   );
 }
@@ -1158,10 +1120,15 @@ function titleFromPathname(pathname: string): string {
   return "warp34 · Overview";
 }
 
-function DashboardShell({ state }: { state: MetricsState }) {
+function DashboardShell({
+  state,
+  previewLink = false,
+}: {
+  state: MetricsState;
+  previewLink?: boolean;
+}) {
   const location = useLocation();
   const latest = state.history.at(-1);
-  const isPlayground = location.pathname.startsWith("/playground");
   const isImageModel = isQwenImageModel(
     latest?.model,
     latest?.config.kv_format,
@@ -1187,6 +1154,11 @@ function DashboardShell({ state }: { state: MetricsState }) {
           />
         </Link>
         <div className="topbar-right">
+          {previewLink && (
+            <a className="text-xs underline" href="/preview.html">
+              Preview with data
+            </a>
+          )}
           <span className="uptime">
             Uptime <b>{latest ? uptime(latest.uptime_seconds) : "—"}</b>
           </span>
@@ -1257,22 +1229,6 @@ function DashboardShell({ state }: { state: MetricsState }) {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-      <footer>
-        <span>
-          warp34 <span className="separator">/</span> Built for real work.
-        </span>
-        <span>
-          {state.connection === "live"
-            ? "Updates every 2s"
-            : state.connection === "paused"
-              ? "Paused"
-              : state.connection === "offline"
-                ? "Waiting to reconnect"
-                : "Connecting to engine"}
-          <span className="separator">·</span>
-          {isPlayground ? "Interactive console" : "Read-only"}
-        </span>
-      </footer>
     </div>
   );
 }
@@ -1294,7 +1250,7 @@ export function Dashboard({
   const basename = detectBasePath();
   return (
     <BrowserRouter basename={basename || undefined}>
-      <DashboardShell state={state} />
+      <DashboardShell state={state} previewLink={import.meta.env.DEV} />
     </BrowserRouter>
   );
 }
