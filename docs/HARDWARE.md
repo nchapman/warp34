@@ -39,7 +39,11 @@ comparable to a local 3090 Ti result. Running one lane does not verify the other
 
 - **Cloud search:** verified on-demand, exactly two identical 24 GB cards,
   x86-64, a CUDA 13-compatible driver, direct SSH, at least 8 effective CPU
-  cores, 60 GB advertised host RAM, and 260 GB allocatable disk. Prefer PCIe
+  cores, and 260 GB allocatable disk. For the full suite, verify the **container
+  memory limit**, not host total or advertised RAM: Flash-Next TP=2 was
+  OOM-killed at 60.1 GiB on the 4090 rental and completed on the 3090 rental
+  with a 139.4 GiB limit. Target about 140 GiB usable for repeat full-suite
+  rentals until the minimum is measured. Prefer PCIe
   4.0 ×16 without NVLink. Don't require a particular CPU SKU, board vendor,
   host ID, or country. Use the same pinned `warp34-dev` image for both lanes.
 - **Availability:** a December 2026 snapshot had 19 distinct 3090 machines and

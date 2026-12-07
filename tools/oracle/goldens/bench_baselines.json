@@ -21,7 +21,7 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 207.7,
           "prefill_tok_per_s": 9461.6,
@@ -30,14 +30,23 @@
           "scheduler_total_tok_per_s": 4938.8,
           "vision_ttft_speedup_x": 2.41
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 224.7,
-          "prefill_tok_per_s": 14969.2,
-          "radix_ttft_speedup_x": 3.46,
-          "scheduler_aggregate_decode_tok_per_s": 1364.8,
-          "scheduler_total_tok_per_s": 5800.4,
-          "vision_ttft_speedup_x": 3.37
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 192.3,
+          "prefill_tok_per_s": 8724.9,
+          "radix_ttft_speedup_x": 4.71,
+          "scheduler_aggregate_decode_tok_per_s": 1068.7,
+          "scheduler_total_tok_per_s": 4542.0,
+          "vision_ttft_speedup_x": 2.85
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 201.6,
+          "prefill_tok_per_s": 11061.7,
+          "radix_ttft_speedup_x": 4.06,
+          "scheduler_aggregate_decode_tok_per_s": 1213.6,
+          "scheduler_total_tok_per_s": 5157.8,
+          "vision_ttft_speedup_x": 2.79
         }
       }
     },
@@ -61,7 +70,7 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 588.6,
           "prefill_tok_per_s": 9352.5,
@@ -71,15 +80,25 @@
           "scheduler_total_tok_per_s": 5671.3,
           "vision_ttft_speedup_x": 2.35
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 625.2,
-          "prefill_tok_per_s": 13992.3,
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 541.9,
+          "prefill_tok_per_s": 8398.2,
           "mean_accepted_drafts": 2.97,
-          "radix_ttft_speedup_x": 3.45,
-          "scheduler_aggregate_decode_tok_per_s": 1569.9,
-          "scheduler_total_tok_per_s": 6672.2,
-          "vision_ttft_speedup_x": 3.1
+          "radix_ttft_speedup_x": 4.74,
+          "scheduler_aggregate_decode_tok_per_s": 1213.4,
+          "scheduler_total_tok_per_s": 5156.9,
+          "vision_ttft_speedup_x": 2.71
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 571.4,
+          "prefill_tok_per_s": 11133.9,
+          "mean_accepted_drafts": 2.97,
+          "radix_ttft_speedup_x": 4.04,
+          "scheduler_aggregate_decode_tok_per_s": 1388.0,
+          "scheduler_total_tok_per_s": 5898.9,
+          "vision_ttft_speedup_x": 2.67
         }
       }
     },
@@ -100,16 +119,22 @@
       ],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 393.5,
           "prefill_tok_per_s": 5794.8,
           "mean_accepted_drafts": 1.65
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 455.4,
-          "prefill_tok_per_s": 9190.7,
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 385.8,
+          "prefill_tok_per_s": 5161.2,
+          "mean_accepted_drafts": 1.82
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 417.2,
+          "prefill_tok_per_s": 7239.3,
           "mean_accepted_drafts": 1.89
         }
       }
@@ -133,7 +158,7 @@
       ],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 191.1,
           "scheduler_aggregate_decode_tok_per_s": 1032.0
@@ -154,7 +179,7 @@
       "extra_args": [],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 302.8,
           "prefill_tok_per_s": 8170.8,
@@ -163,14 +188,23 @@
           "scheduler_total_tok_per_s": 6549.9,
           "vision_ttft_speedup_x": 2.51
         },
-        "sm_89": {
-          "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 317.9,
-          "prefill_tok_per_s": 8560.5,
-          "radix_ttft_speedup_x": 5.23,
-          "scheduler_aggregate_decode_tok_per_s": 1590.2,
-          "scheduler_total_tok_per_s": 6758.3,
-          "vision_ttft_speedup_x": 3.66
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 282.4,
+          "prefill_tok_per_s": 7649.5,
+          "radix_ttft_speedup_x": 5.69,
+          "scheduler_aggregate_decode_tok_per_s": 1420.9,
+          "scheduler_total_tok_per_s": 6038.8,
+          "vision_ttft_speedup_x": 3.03
+        },
+        "rtx_4090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 292.3,
+          "prefill_tok_per_s": 9988.2,
+          "radix_ttft_speedup_x": 4.9,
+          "scheduler_aggregate_decode_tok_per_s": 1593.0,
+          "scheduler_total_tok_per_s": 6770.2,
+          "vision_ttft_speedup_x": 2.87
         }
       }
     },
@@ -189,7 +223,7 @@
       "extra_args": [],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 837.3,
           "prefill_tok_per_s": 8068.2,
@@ -199,15 +233,25 @@
           "scheduler_total_tok_per_s": 6348.8,
           "vision_ttft_speedup_x": 2.56
         },
-        "sm_89": {
-          "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 844.6,
-          "prefill_tok_per_s": 8280.6,
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 754.0,
+          "prefill_tok_per_s": 7547.7,
           "mean_accepted_drafts": 2.97,
-          "radix_ttft_speedup_x": 5.08,
-          "scheduler_aggregate_decode_tok_per_s": 1550.9,
-          "scheduler_total_tok_per_s": 6591.5,
-          "vision_ttft_speedup_x": 3.55
+          "radix_ttft_speedup_x": 5.57,
+          "scheduler_aggregate_decode_tok_per_s": 1458.3,
+          "scheduler_total_tok_per_s": 6197.9,
+          "vision_ttft_speedup_x": 3.03
+        },
+        "rtx_4090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 883.7,
+          "prefill_tok_per_s": 11422.4,
+          "mean_accepted_drafts": 2.97,
+          "radix_ttft_speedup_x": 4.47,
+          "scheduler_aggregate_decode_tok_per_s": 1949.7,
+          "scheduler_total_tok_per_s": 8286.1,
+          "vision_ttft_speedup_x": 3.12
         }
       }
     },
@@ -235,14 +279,19 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 142.1,
           "scheduler_aggregate_decode_tok_per_s": 801.8
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 156.9
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 114.6,
+          "scheduler_aggregate_decode_tok_per_s": 666.7
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 126.3
         }
       }
     },
@@ -260,7 +309,7 @@
       "extra_args": [],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 85.2,
           "prefill_tok_per_s": 3013.2,
@@ -269,14 +318,23 @@
           "scheduler_total_tok_per_s": 2006.6,
           "vision_ttft_speedup_x": 2.53
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 95.3,
-          "prefill_tok_per_s": 6209.3,
-          "radix_ttft_speedup_x": 3.87,
-          "scheduler_aggregate_decode_tok_per_s": 578.6,
-          "scheduler_total_tok_per_s": 2459.2,
-          "vision_ttft_speedup_x": 2.87
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 79.3,
+          "prefill_tok_per_s": 3431.1,
+          "radix_ttft_speedup_x": 5.49,
+          "scheduler_aggregate_decode_tok_per_s": 431.3,
+          "scheduler_total_tok_per_s": 1833.0,
+          "vision_ttft_speedup_x": 2.8
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 89.2,
+          "prefill_tok_per_s": 4914.1,
+          "radix_ttft_speedup_x": 4.5,
+          "scheduler_aggregate_decode_tok_per_s": 530.7,
+          "scheduler_total_tok_per_s": 2255.3,
+          "vision_ttft_speedup_x": 2.7
         }
       }
     },
@@ -295,7 +353,7 @@
       "extra_args": [],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 150.0,
           "prefill_tok_per_s": 3372.9,
@@ -305,15 +363,25 @@
           "scheduler_total_tok_per_s": 2042.9,
           "vision_ttft_speedup_x": 2.53
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 148.9,
-          "prefill_tok_per_s": 6033.3,
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 129.5,
+          "prefill_tok_per_s": 3373.6,
+          "mean_accepted_drafts": 1.31,
+          "radix_ttft_speedup_x": 5.56,
+          "scheduler_aggregate_decode_tok_per_s": 435.2,
+          "scheduler_total_tok_per_s": 1849.5,
+          "vision_ttft_speedup_x": 2.79
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 143.8,
+          "prefill_tok_per_s": 5239.4,
           "mean_accepted_drafts": 1.27,
-          "radix_ttft_speedup_x": 3.87,
-          "scheduler_aggregate_decode_tok_per_s": 577.9,
-          "scheduler_total_tok_per_s": 2456.2,
-          "vision_ttft_speedup_x": 2.81
+          "radix_ttft_speedup_x": 4.28,
+          "scheduler_aggregate_decode_tok_per_s": 552.3,
+          "scheduler_total_tok_per_s": 2347.4,
+          "vision_ttft_speedup_x": 2.68
         }
       }
     },
@@ -332,16 +400,22 @@
       "extra_args": [],
       "competitors": {},
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 271.7,
           "prefill_tok_per_s": 3376.5,
           "mean_accepted_drafts": 3.23
         },
-        "sm_89": {
-          "gpu_label": "1x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 222.2,
-          "prefill_tok_per_s": 6036.0,
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 197.5,
+          "prefill_tok_per_s": 3379.4,
+          "mean_accepted_drafts": 2.34
+        },
+        "rtx_4090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 202.2,
+          "prefill_tok_per_s": 4490.1,
           "mean_accepted_drafts": 2.17
         }
       }
@@ -368,19 +442,24 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 90.7,
           "scheduler_aggregate_decode_tok_per_s": 388.6
         },
-        "sm_89": {
-          "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 89.8,
-          "prefill_tok_per_s": 1887.6,
-          "radix_ttft_speedup_x": 5.47,
-          "scheduler_aggregate_decode_tok_per_s": 392.0,
-          "scheduler_total_tok_per_s": 1666.2,
-          "vision_ttft_speedup_x": 3.21
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 78.9,
+          "scheduler_aggregate_decode_tok_per_s": 351.7
+        },
+        "rtx_4090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 80.3,
+          "prefill_tok_per_s": 1993.7,
+          "radix_ttft_speedup_x": 5.03,
+          "scheduler_aggregate_decode_tok_per_s": 402.8,
+          "scheduler_total_tok_per_s": 1712.0,
+          "vision_ttft_speedup_x": 2.85
         }
       }
     },
@@ -411,21 +490,27 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 235.5,
           "mean_accepted_drafts": 2.5,
           "scheduler_aggregate_decode_tok_per_s": 412.8
         },
-        "sm_89": {
-          "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 227.1,
-          "prefill_tok_per_s": 1884.3,
-          "mean_accepted_drafts": 2.5,
-          "radix_ttft_speedup_x": 5.42,
-          "scheduler_aggregate_decode_tok_per_s": 476.5,
-          "scheduler_total_tok_per_s": 2025.1,
-          "vision_ttft_speedup_x": 3.15
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 192.7,
+          "mean_accepted_drafts": 2.15,
+          "scheduler_aggregate_decode_tok_per_s": 379.2
+        },
+        "rtx_4090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 195.1,
+          "prefill_tok_per_s": 1929.9,
+          "mean_accepted_drafts": 2.15,
+          "radix_ttft_speedup_x": 5.06,
+          "scheduler_aggregate_decode_tok_per_s": 488.2,
+          "scheduler_total_tok_per_s": 2074.7,
+          "vision_ttft_speedup_x": 2.85
         }
       }
     },
@@ -452,16 +537,21 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 320.1,
           "mean_accepted_drafts": 4.73
         },
-        "sm_89": {
-          "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 299.9,
-          "prefill_tok_per_s": 1704.8,
-          "mean_accepted_drafts": 4.73
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 210.8,
+          "mean_accepted_drafts": 3.2
+        },
+        "rtx_4090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
+          "decode_tok_per_s": 228.3,
+          "prefill_tok_per_s": 1890.6,
+          "mean_accepted_drafts": 3.5
         }
       }
     },
@@ -487,19 +577,25 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 273.9,
           "scheduler_aggregate_decode_tok_per_s": 1085.3
         },
-        "sm_89": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 244.9,
+          "scheduler_aggregate_decode_tok_per_s": 1004.0
+        },
+        "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
           "decode_tok_per_s": 304.9,
           "prefill_tok_per_s": 4275.9,
           "radix_ttft_speedup_x": 5.68,
           "scheduler_aggregate_decode_tok_per_s": 1219.4,
           "scheduler_total_tok_per_s": 5182.3,
-          "vision_ttft_speedup_x": 3.29
+          "vision_ttft_speedup_x": 3.29,
+          "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }
     },
@@ -513,6 +609,7 @@
       "prompt_len": 64,
       "gen_len": 64,
       "batch_size": 8,
+      "max_active_seqs": 8,
       "speculative": "mtp",
       "mtp_k": 3,
       "extra_args": [
@@ -526,13 +623,19 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 583.7,
           "mean_accepted_drafts": 2.94,
           "scheduler_aggregate_decode_tok_per_s": 1079.2
         },
-        "sm_89": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 527.3,
+          "mean_accepted_drafts": 2.94,
+          "scheduler_aggregate_decode_tok_per_s": 991.0
+        },
+        "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
           "decode_tok_per_s": 665.2,
           "prefill_tok_per_s": 4644.3,
@@ -540,7 +643,8 @@
           "radix_ttft_speedup_x": 5.29,
           "scheduler_aggregate_decode_tok_per_s": 1169.9,
           "scheduler_total_tok_per_s": 4972.1,
-          "vision_ttft_speedup_x": 3.22
+          "vision_ttft_speedup_x": 3.22,
+          "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }
     },
@@ -567,15 +671,21 @@
         }
       },
       "hardware": {
-        "sm_86": {
+        "rtx_3090_ti": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 Ti",
           "decode_tok_per_s": 179.4,
           "mean_accepted_drafts": 2.15
         },
-        "sm_89": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (325W)",
+          "decode_tok_per_s": 167.6,
+          "mean_accepted_drafts": 2.15
+        },
+        "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
           "decode_tok_per_s": 137.4,
-          "mean_accepted_drafts": 0.8
+          "mean_accepted_drafts": 0.8,
+          "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }
     }

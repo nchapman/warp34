@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Automated benchmark regression gate & Markdown comparison table generator.
 
-Evaluates `warp34 bench` JSON summaries against hardware-keyed baselines in
-`tools/oracle/goldens/bench_baselines.json` (`sm_86`, `sm_89`) and
+Evaluates `warp34 bench` JSON summaries against per-card hardware baselines in
+`tools/oracle/goldens/bench_baselines.json` (`rtx_3090_ti`, `rtx_3090`, `rtx_4090`) and
 renders an apples-to-apples Markdown comparison table that explicitly separates:
   - Execution Mode: `Plain` vs Speculative (`MTP-3` / `DFlash2`)
   - Prompt Regime: `synthetic` (periodic seed for profiler/competitor alignment)
@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -93,13 +94,45 @@ class CaseEvaluation:
     invariant_failures: tuple[str, ...]
 
     @property
+    def profile(self) -> str:
+        return self.arch
+
+    @property
     def passed(self) -> bool:
         return not self.invariant_failures and all(m.passed for m in self.metrics)
 
 
+PROFILE_ALIASES: dict[str, str] = {
+    "rtx_3090_ti": "rtx_3090_ti",
+    "rtx3090ti": "rtx_3090_ti",
+    "3090_ti": "rtx_3090_ti",
+    "3090ti": "rtx_3090_ti",
+    "sm_86": "rtx_3090_ti",
+    "8.6": "rtx_3090_ti",
+    "86": "rtx_3090_ti",
+    "rtx_3090": "rtx_3090",
+    "rtx3090": "rtx_3090",
+    "3090": "rtx_3090",
+    "rtx_4090": "rtx_4090",
+    "rtx4090": "rtx_4090",
+    "4090": "rtx_4090",
+    "sm_89": "rtx_4090",
+    "8.9": "rtx_4090",
+    "89": "rtx_4090",
+}
+
+PROFILE_TO_LEGACY_ARCH: dict[str, str] = {
+    "rtx_3090_ti": "sm_86",
+    "rtx_3090": "sm_86",
+    "rtx_4090": "sm_89",
+}
+
+
 def normalize_arch(raw: str) -> str:
-    """Normalize compute capability strings (`8.6`, `86`, `sm_86`) to `sm_XX`."""
-    cleaned = raw.strip().lower()
+    """Normalize compute capability strings (`8.6`, `86`, `sm_86`) or profile names to `sm_XX`."""
+    cleaned = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if cleaned in PROFILE_TO_LEGACY_ARCH:
+        return PROFILE_TO_LEGACY_ARCH[cleaned]
     if cleaned.startswith("sm_"):
         cleaned = cleaned[3:]
     cleaned = cleaned.replace(".", "")
@@ -108,43 +141,119 @@ def normalize_arch(raw: str) -> str:
     raise ValueError(f"unsupported or unrecognized CUDA architecture {raw!r} (expected sm_86 or sm_89)")
 
 
-def detect_host_arch(
+def normalize_profile(raw: str) -> str:
+    """Normalize a hardware profile or legacy arch alias to `rtx_3090_ti`, `rtx_3090`, or `rtx_4090`."""
+    cleaned = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if cleaned in PROFILE_ALIASES:
+        return PROFILE_ALIASES[cleaned]
+    raise ValueError(
+        f"unsupported or unrecognized hardware profile {raw!r} "
+        "(expected rtx_3090_ti, rtx_3090, rtx_4090, or alias 3090/3090ti/4090/sm_86/sm_89)"
+    )
+
+
+def profile_from_gpu_info(gpu_name: str, compute_cap: str) -> str:
+    """Infer canonical hardware profile from GPU name and compute capability."""
+    name_lower = gpu_name.strip().lower()
+    if "rtx 3090 ti" in name_lower:
+        return "rtx_3090_ti"
+    if "rtx 3090" in name_lower:
+        return "rtx_3090"
+    if "rtx 4090" in name_lower:
+        return "rtx_4090"
+    arch = normalize_arch(compute_cap)
+    if arch == "sm_86":
+        return "rtx_3090"
+    if arch == "sm_89":
+        return "rtx_4090"
+    raise ValueError(
+        f"unsupported GPU {gpu_name!r} (compute capability {compute_cap!r})"
+    )
+
+
+def resolve_hardware_baseline(hw_map: dict[str, Any], profile: str) -> dict[str, Any]:
+    """Resolve a case's hardware baseline dict by exact profile key, falling back to legacy sm_XX."""
+    norm_profile = normalize_profile(profile)
+    if norm_profile in hw_map:
+        return hw_map[norm_profile]
+    legacy_arch = PROFILE_TO_LEGACY_ARCH.get(norm_profile)
+    if legacy_arch and legacy_arch in hw_map:
+        return hw_map[legacy_arch]
+    return {}
+
+
+def detect_host_profile(
     env_override: str | None = None,
     cuda_visible_devices: str | None = None,
 ) -> tuple[str, int]:
-    """Detect `(sm_arch, gpu_count)` from `nvidia-smi` (respecting `CUDA_VISIBLE_DEVICES`) or an explicit override."""
+    """Detect `(profile, gpu_count)` from `nvidia-smi` (respecting `CUDA_VISIBLE_DEVICES`) or an explicit/env override."""
+    override = (
+        env_override
+        if env_override is not None
+        else os.environ.get("WARP34_BENCH_PROFILE")
+    )
+    if override is not None:
+        override = override.strip() or None
+
     cvd = (
         cuda_visible_devices
         if cuda_visible_devices is not None
         else os.environ.get("CUDA_VISIBLE_DEVICES")
     )
-    cmd = ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]
+    cmd = ["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"]
+    gpu_rows: list[tuple[str, str]] = []
     if cvd is not None:
         cvd_clean = cvd.strip()
-        if not cvd_clean or cvd_clean in ("-1", "none", "NoDevFiles"):
-            caps: list[str] = []
-        else:
+        if cvd_clean and cvd_clean not in ("-1", "none", "NoDevFiles"):
             cmd.extend(["-i", cvd_clean])
             try:
                 proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-                caps = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+                for line in proc.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if "," in line:
+                        name, cap = (part.strip() for part in line.split(",", 1))
+                        gpu_rows.append((name, cap))
+                    else:
+                        gpu_rows.append(("", line))
             except (FileNotFoundError, subprocess.SubprocessError):
-                caps = []
+                gpu_rows = []
     else:
         try:
             proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-            caps = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if "," in line:
+                    name, cap = (part.strip() for part in line.split(",", 1))
+                    gpu_rows.append((name, cap))
+                else:
+                    gpu_rows.append(("", line))
         except (FileNotFoundError, subprocess.SubprocessError):
-            caps = []
+            gpu_rows = []
 
-    gpu_count = len(caps)
-    if env_override:
-        return normalize_arch(env_override), max(gpu_count, 1)
-    if not caps:
+    gpu_count = len(gpu_rows)
+    if override:
+        return normalize_profile(override), max(gpu_count, 1)
+    if not gpu_rows:
         raise RuntimeError(
-            "unable to query GPU compute capability via nvidia-smi; pass --arch sm_86|sm_89"
+            "unable to query GPU name/compute capability via nvidia-smi; "
+            "pass --profile rtx_3090_ti|rtx_3090|rtx_4090 or set WARP34_BENCH_PROFILE"
         )
-    return normalize_arch(caps[0]), gpu_count
+    return profile_from_gpu_info(gpu_rows[0][0], gpu_rows[0][1]), gpu_count
+
+
+def detect_host_arch(
+    env_override: str | None = None,
+    cuda_visible_devices: str | None = None,
+) -> tuple[str, int]:
+    """Backwards-compatible alias for `detect_host_profile`."""
+    return detect_host_profile(
+        env_override=env_override,
+        cuda_visible_devices=cuda_visible_devices,
+    )
 
 
 def load_baselines(path: pathlib.Path = DEFAULT_BASELINES_PATH) -> dict[str, Any]:
@@ -195,6 +304,17 @@ def format_competitor_summary(
     return "; ".join(parts) if parts else "—"
 
 
+def _saturated_at(receipt: dict[str, Any], width: int) -> bool:
+    peaks = receipt.get("turn_peak_active")
+    return (
+        type(receipt.get("max_active_seqs")) is int
+        and receipt["max_active_seqs"] == width
+        and isinstance(peaks, list)
+        and len(peaks) == 2
+        and all(type(peak) is int and peak == width for peak in peaks)
+    )
+
+
 def evaluate_case(
     case_id: str,
     payload: dict[str, Any],
@@ -208,8 +328,8 @@ def evaluate_case(
         raise KeyError(f"unknown benchmark case {case_id!r} (known: {', '.join(sorted(cases))})")
     case_spec = cases[case_id]
     hw_map = case_spec.get("hardware", {})
-    norm_arch = normalize_arch(arch)
-    hw_base = hw_map.get(norm_arch, {})
+    norm_profile = normalize_profile(arch)
+    hw_base = resolve_hardware_baseline(hw_map, norm_profile)
 
     decode = extract_decode_section(payload)
     radix = payload.get("radix") if isinstance(payload.get("radix"), dict) else None
@@ -220,7 +340,7 @@ def evaluate_case(
 
     if not hw_base:
         invariant_failures.append(
-            f"{case_id}: no hardware baseline entry defined for architecture {norm_arch}"
+            f"{case_id}: no hardware baseline entry defined for profile {norm_profile}"
         )
 
     expected_spec = case_spec.get("speculative")
@@ -265,6 +385,43 @@ def evaluate_case(
     decode_tps = _as_opt_float(decode.get("decode_tok_per_s"))
     prefill_tps = _as_opt_float(decode.get("prefill_tok_per_s"))
     mean_acc = _as_opt_float(decode.get("mean_accepted_drafts"))
+    if expected_spec is not None:
+        rounds = decode.get("verify_rounds")
+        positive_acceptance = mean_acc is not None and math.isfinite(mean_acc) and mean_acc > 0
+        if type(rounds) is not int or rounds <= 0 or not positive_acceptance:
+            invariant_failures.append(f"{case_id}: expected positive decode.verify_rounds and mean_accepted_drafts")
+
+        if case_spec.get("stage") == "all":
+            sched = scheduler or {}
+            batch = case_spec["batch_size"]
+            if sched.get("batch_size") != batch:
+                invariant_failures.append(f"{case_id}: expected scheduler.batch_size={batch}")
+            rounds = sched.get("verify_rounds")
+            min_rounds = 1
+            if case_id == "35b_tp2_mtp_synth":
+                # Pin baseline occupancy independently of what the receipt claims.
+                width = case_spec.get("max_active_seqs", min(batch, 8))
+                experts = decode.get("num_experts")
+                if (
+                    expected_spec != "mtp" or type(experts) is not int or experts < 64
+                    or type(width) is not int or not 1 <= width <= min(batch, 8)
+                    or not _saturated_at(sched, width)
+                ):
+                    invariant_failures.append(f"{case_id}: expected a saturated sparse MTP B{width} scheduler workload")
+                elif width > 4:
+                    probe = sched.get("mtp_probe")
+                    if (
+                        not isinstance(probe, dict) or probe.get("batch_size") != 4
+                        or not _saturated_at(probe, 4)
+                        or type(probe.get("verify_rounds")) is not int or probe["verify_rounds"] <= 0
+                    ):
+                        invariant_failures.append(f"{case_id}: expected positive scheduled MTP rounds on the B4 probe")
+                    min_rounds = 0
+                elif "mtp_probe" in sched:
+                    invariant_failures.append(f"{case_id}: unexpected MTP probe at scheduler width {width}")
+            if type(rounds) is not int or rounds < min_rounds:
+                invariant_failures.append(f"{case_id}: expected scheduler.verify_rounds >= {min_rounds}, got {rounds!r}")
+
     radix_speedup = _as_opt_float(radix.get("ttft_speedup_x")) if radix else None
     sched_decode_tps = (
         _as_opt_float(scheduler.get("aggregate_decode_tok_per_s")) if scheduler else None
@@ -328,7 +485,7 @@ def evaluate_case(
     return CaseEvaluation(
         case_id=case_id,
         label=case_spec.get("label", case_id),
-        arch=norm_arch,
+        arch=norm_profile,
         mode_label=format_mode_label(expected_spec, case_spec),
         prompt_source=actual_prompt_source,
         tp=actual_tp,
@@ -483,10 +640,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to bench_baselines.json",
     )
     parser.add_argument(
+        "--profile",
         "--arch",
+        dest="profile",
         type=str,
         default=None,
-        help="Target GPU architecture (sm_86, sm_89); auto-detected via nvidia-smi if omitted",
+        help="Target hardware profile (rtx_3090_ti, rtx_3090, rtx_4090, or alias 3090/3090ti/4090/sm_86/sm_89); auto-detected via nvidia-smi or WARP34_BENCH_PROFILE if omitted",
     )
     parser.add_argument(
         "--max-regression-pct",
@@ -550,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.input and not args.live:
         parser.error("pass at least one --input CASE_ID=PATH or --live")
 
-    arch, gpu_count = detect_host_arch(args.arch)
+    profile, gpu_count = detect_host_profile(args.profile)
     evaluations: list[CaseEvaluation] = []
 
     for item in args.input:
@@ -562,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
                 case_id=case_id,
                 payload=payload,
                 baselines_doc=baselines_doc,
-                arch=arch,
+                arch=profile,
                 max_regression_pct=args.max_regression_pct,
             )
         )
@@ -604,8 +763,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[bench-gate] skipping {msg}", file=sys.stderr)
                     skipped_cases.append(msg)
                     continue
-                if arch not in case_spec.get("hardware", {}):
-                    msg = f"{case_id}: no baseline for {arch}"
+                if not resolve_hardware_baseline(case_spec.get("hardware", {}), profile):
+                    msg = f"{case_id}: no baseline for {profile}"
                     print(f"[bench-gate] skipping {msg}", file=sys.stderr)
                     skipped_cases.append(msg)
                     continue
@@ -624,7 +783,7 @@ def main(argv: list[str] | None = None) -> int:
                         CaseEvaluation(
                             case_id=case_id,
                             label=str(case_spec.get("label", case_id)),
-                            arch=arch,
+                            arch=profile,
                             mode_label=format_mode_label(case_spec.get("speculative"), case_spec),
                             prompt_source=str(case_spec.get("prompt_source", "synthetic")),
                             tp=req_tp,
@@ -651,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
                         case_id=case_id,
                         payload=payload,
                         baselines_doc=baselines_doc,
-                        arch=arch,
+                        arch=profile,
                         max_regression_pct=args.max_regression_pct,
                     )
                 )
@@ -663,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
                         CaseEvaluation(
                             case_id=cid,
                             label=str(spec.get("label", cid)),
-                            arch=arch,
+                            arch=profile,
                             mode_label=format_mode_label(spec.get("speculative"), spec),
                             prompt_source=str(spec.get("prompt_source", "synthetic")),
                             tp=int(spec.get("tp", 0)),
@@ -686,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = render_markdown_report(
         evaluations=evaluations,
-        arch=arch,
+        arch=profile,
         max_regression_pct=args.max_regression_pct,
     )
     print(report)

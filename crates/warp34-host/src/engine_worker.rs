@@ -24,6 +24,7 @@ mod runner;
 mod tests;
 
 use self::runner::run;
+pub(crate) use self::runner::sparse_moe_spec_batch_cap;
 
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {

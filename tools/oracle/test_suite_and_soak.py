@@ -209,19 +209,30 @@ class RunSuiteTests(unittest.TestCase):
             self.assertIn("launch error", res.note or "")
 
     def test_bench_detect_host_arch_respects_cuda_visible_devices(self) -> None:
-        fake = mock.Mock(stdout="8.9\n", returncode=0)
-        with mock.patch("subprocess.run", return_value=fake) as run_mock:
-            arch, count = bench_reg.detect_host_arch(cuda_visible_devices="1")
-        self.assertEqual((arch, count), ("sm_89", 1))
-        cmd = run_mock.call_args[0][0]
-        self.assertIn("-i", cmd)
-        self.assertIn("1", cmd)
+        cases = (
+            ("NVIDIA GeForce RTX 3090 Ti, 8.6\n", "rtx_3090_ti"),
+            ("NVIDIA GeForce RTX 3090, 8.6\n", "rtx_3090"),
+            ("NVIDIA GeForce RTX 4090, 8.9\n", "rtx_4090"),
+            ("8.9\n", "rtx_4090"),
+            ("8.6\n", "rtx_3090"),
+        )
+        for stdout, expected_profile in cases:
+            with self.subTest(stdout=stdout.strip()):
+                fake = mock.Mock(stdout=stdout, returncode=0)
+                with mock.patch("subprocess.run", return_value=fake) as run_mock, mock.patch.dict(
+                    "os.environ", {"WARP34_BENCH_PROFILE": ""}, clear=False
+                ):
+                    profile, count = bench_reg.detect_host_arch(cuda_visible_devices="1")
+                self.assertEqual((profile, count), (expected_profile, 1))
+                cmd = run_mock.call_args[0][0]
+                self.assertIn("-i", cmd)
+                self.assertIn("1", cmd)
 
     def test_bench_strict_skip_emits_report_without_type_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_bin = pathlib.Path(td) / "warp34"
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            with mock.patch.object(bench_reg, "detect_host_arch", return_value=("sm_86", 1)):
+            with mock.patch.object(bench_reg, "detect_host_profile", return_value=("rtx_3090_ti", 1)):
                 rc = bench_reg.main(
                     [
                         "--live",
@@ -236,6 +247,7 @@ class RunSuiteTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
             summary = (pathlib.Path(td) / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("`rtx_3090_ti`", summary)
             self.assertIn("strict mode: skipped 27b_tp2_plain", summary)
 
 

@@ -6,6 +6,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(TOOLS_DIR) not in sys.path:
@@ -34,6 +35,11 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertIn("--realistic-prompt", cases["4b_tp1_mtp_realistic"]["extra_args"])
         self.assertEqual(cases["sensenova_9b_tp1_dflash2_synth"]["speculative"], "dflash2")
         self.assertEqual(cases["27b_tp2_dflash2_synth"]["speculative"], "dflash2")
+        # The B4 probe supplements, rather than replaces, the measured B8 case.
+        shipped = cases["35b_tp2_mtp_synth"]
+        self.assertIn("35b_tp2_mtp_synth", bench_reg.FULL_SUITE_CASES)
+        self.assertEqual((shipped["stage"], shipped["batch_size"], shipped["mtp_k"]), ("all", 8, 3))
+        self.assertEqual(shipped["max_active_seqs"], 8)
         self.assertNotIn("4b_tp1_dflash2_synth", cases)
         self.assertNotIn("4b_tp1_dflash2_realistic", cases)
         self.assertNotIn("4b_tp2_dflash2_synth", cases)
@@ -42,10 +48,96 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertEqual(bench_reg.normalize_arch("8.6"), "sm_86")
         self.assertEqual(bench_reg.normalize_arch("sm_86"), "sm_86")
         self.assertEqual(bench_reg.normalize_arch("89"), "sm_89")
+        self.assertEqual(bench_reg.normalize_arch("rtx_3090_ti"), "sm_86")
+        self.assertEqual(bench_reg.normalize_arch("rtx_3090"), "sm_86")
+        self.assertEqual(bench_reg.normalize_arch("rtx_4090"), "sm_89")
         with self.assertRaises(ValueError):
             bench_reg.normalize_arch("8.0")
         with self.assertRaises(ValueError):
             bench_reg.normalize_arch("sm_75")
+
+    def test_normalize_profile_and_aliases(self) -> None:
+        for raw, expected in (
+            ("rtx_3090_ti", "rtx_3090_ti"),
+            ("3090ti", "rtx_3090_ti"),
+            ("3090-ti", "rtx_3090_ti"),
+            ("sm_86", "rtx_3090_ti"),
+            ("8.6", "rtx_3090_ti"),
+            ("rtx_3090", "rtx_3090"),
+            ("3090", "rtx_3090"),
+            ("RTX 3090", "rtx_3090"),
+            ("rtx_4090", "rtx_4090"),
+            ("4090", "rtx_4090"),
+            ("sm_89", "rtx_4090"),
+            ("8.9", "rtx_4090"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(bench_reg.normalize_profile(raw), expected)
+        for bad in ("8.0", "sm_75", "rtx_5090", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench_reg.normalize_profile(bad)
+
+    def test_profile_from_gpu_info_and_detect_host_profile(self) -> None:
+        self.assertEqual(
+            bench_reg.profile_from_gpu_info("NVIDIA GeForce RTX 3090 Ti", "8.6"),
+            "rtx_3090_ti",
+        )
+        self.assertEqual(
+            bench_reg.profile_from_gpu_info("NVIDIA GeForce RTX 3090", "8.6"),
+            "rtx_3090",
+        )
+        self.assertEqual(
+            bench_reg.profile_from_gpu_info("NVIDIA GeForce RTX 4090", "8.9"),
+            "rtx_4090",
+        )
+        # Fallback by compute capability when GPU name is another Ampere/Ada card
+        self.assertEqual(
+            bench_reg.profile_from_gpu_info("NVIDIA RTX A6000", "8.6"),
+            "rtx_3090",
+        )
+        self.assertEqual(
+            bench_reg.profile_from_gpu_info("NVIDIA L40S", "8.9"),
+            "rtx_4090",
+        )
+
+        # WARP34_BENCH_PROFILE env var overrides auto-detection
+        fake_smi = unittest.mock.Mock(
+            stdout="NVIDIA GeForce RTX 3090, 8.6\nNVIDIA GeForce RTX 3090, 8.6\n",
+            returncode=0,
+        )
+        with patch("subprocess.run", return_value=fake_smi):
+            with patch.dict("os.environ", {"WARP34_BENCH_PROFILE": ""}, clear=False):
+                self.assertEqual(
+                    bench_reg.detect_host_profile(),
+                    ("rtx_3090", 2),
+                )
+            with patch.dict("os.environ", {"WARP34_BENCH_PROFILE": "3090ti"}, clear=False):
+                self.assertEqual(
+                    bench_reg.detect_host_profile(),
+                    ("rtx_3090_ti", 2),
+                )
+            # Explicit CLI override beats WARP34_BENCH_PROFILE
+            with patch.dict("os.environ", {"WARP34_BENCH_PROFILE": "3090ti"}, clear=False):
+                self.assertEqual(
+                    bench_reg.detect_host_profile(env_override="4090"),
+                    ("rtx_4090", 2),
+                )
+
+    def test_resolve_hardware_baseline_prefers_exact_profile_then_legacy_arch(self) -> None:
+        hw = {
+            "rtx_3090": {"decode_tok_per_s": 192.3},
+            "sm_86": {"decode_tok_per_s": 207.7},
+            "sm_89": {"decode_tok_per_s": 224.7},
+        }
+        self.assertEqual(
+            bench_reg.resolve_hardware_baseline(hw, "rtx_3090")["decode_tok_per_s"], 192.3
+        )
+        self.assertEqual(
+            bench_reg.resolve_hardware_baseline(hw, "rtx_3090_ti")["decode_tok_per_s"], 207.7
+        )
+        self.assertEqual(
+            bench_reg.resolve_hardware_baseline(hw, "rtx_4090")["decode_tok_per_s"], 224.7
+        )
 
     def test_evaluate_case_passes_healthy_stage_all_payload(self) -> None:
         payload = {
@@ -58,6 +150,7 @@ class BenchRegressionsTests(unittest.TestCase):
                 "cuda_graph": True,
                 "speculative": "mtp",
                 "prompt_source": "synthetic",
+                "verify_rounds": 16,
                 "mean_accepted_drafts": 2.97,
                 "prefill_tok_per_s": 9352.5,
                 "decode_tok_per_s": 588.6,
@@ -67,6 +160,8 @@ class BenchRegressionsTests(unittest.TestCase):
                 "lossless_parity": True,
             },
             "scheduler": {
+                "batch_size": 8,
+                "verify_rounds": 32,
                 "aggregate_decode_tok_per_s": 1334.4,
                 "total_tok_per_s": 5671.3,
             },
@@ -87,6 +182,59 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertEqual(ev.mode_label, "MTP-3")
         self.assertEqual(ev.prompt_source, "synthetic")
         self.assertIn("vLLM 0.31.0", ev.competitor_summary)
+
+        payload["scheduler"]["verify_rounds"] = 0
+        self.assertFalse(bench_reg.evaluate_case(
+            "4b_tp1_mtp_synth", payload, self.baselines, "sm_86"
+        ).passed)
+
+    def test_sparse_moe_b8_fallback_still_requires_b4_mtp_and_measured_decode(self) -> None:
+        case = "35b_tp2_mtp_synth"
+        scheduler = {
+            "batch_size": 8, "max_active_seqs": 8, "turn_peak_active": [8, 8], "verify_rounds": 0,
+            "aggregate_decode_tok_per_s": 1079.2,
+            "mtp_probe": {"batch_size": 4, "max_active_seqs": 4, "turn_peak_active": [4, 4], "verify_rounds": 32},
+        }
+        decode = {
+            "tp": 2, "speculative": "mtp", "cuda_graph": True, "num_experts": 256,
+            "verify_rounds": 16, "mean_accepted_drafts": 2.94, "decode_tok_per_s": 583.7,
+        }
+        payload = {"decode": decode, "scheduler": scheduler}
+
+        def passes() -> bool:
+            return bench_reg.evaluate_case(case, payload, self.baselines, "sm_86").passed
+
+        self.assertTrue(passes())
+        for section, key, bad in (
+            (decode, "verify_rounds", 0), (decode, "mean_accepted_drafts", 0),
+            (decode, "num_experts", 0), (scheduler, "batch_size", 4),
+            (scheduler, "max_active_seqs", None), (scheduler, "max_active_seqs", 6),
+            (scheduler["mtp_probe"], "max_active_seqs", None),
+            (scheduler, "turn_peak_active", [8, 4]), (scheduler, "verify_rounds", None),
+            (scheduler, "aggregate_decode_tok_per_s", 100), (scheduler, "mtp_probe", None),
+            (scheduler["mtp_probe"], "batch_size", 1), (scheduler["mtp_probe"], "verify_rounds", 0),
+            (scheduler["mtp_probe"], "turn_peak_active", [2, 2]),
+        ):
+            with self.subTest(key=key, bad=bad), patch.dict(section, {key: bad}):
+                self.assertFalse(passes())
+
+        # Queued prompts don't increase capacity; a probe is needed only above B4.
+        for width in (8, 6, 4, 2):
+            with self.subTest(width=width), patch.dict(self.baselines["cases"][case], {
+                "batch_size": 12, "max_active_seqs": width,
+            }), patch.dict(scheduler, {
+                "batch_size": 12, "max_active_seqs": width, "turn_peak_active": [width, width],
+                "verify_rounds": 0 if width > 4 else 1,
+            }):
+                if width <= 4:
+                    self.assertFalse(passes())  # stale B4 probe
+                    del scheduler["mtp_probe"]
+                self.assertTrue(passes())
+                with patch.dict(scheduler, {"turn_peak_active": [width, width - 1]}):
+                    self.assertFalse(passes())
+                if width <= 4:
+                    with patch.dict(scheduler, {"verify_rounds": 0}):
+                        self.assertFalse(passes())
 
     def test_evaluate_case_catches_throughput_and_invariant_regressions(self) -> None:
         payload = {
@@ -123,6 +271,7 @@ class BenchRegressionsTests(unittest.TestCase):
             "cuda_graph": True,
             "speculative": "mtp",
             "prompt_source": "realistic",
+            "verify_rounds": 24,
             "mean_accepted_drafts": 1.65,
             "prefill_tok_per_s": 5757.3,
             "decode_tok_per_s": 394.0,
@@ -145,10 +294,24 @@ class BenchRegressionsTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             md = md_path.read_text(encoding="utf-8")
+            self.assertIn("`rtx_3090_ti`", md)
             self.assertIn("`4b_tp1_mtp_realistic`", md)
             self.assertIn("MTP-3", md)
             self.assertIn("`realistic`", md)
             self.assertIn("**PASS**", md)
+
+            rc_profile = bench_reg.main(
+                [
+                    "--profile",
+                    "rtx_3090",
+                    "--input",
+                    f"4b_tp1_mtp_realistic={json_path}",
+                    "--markdown-out",
+                    str(md_path),
+                ]
+            )
+            self.assertEqual(rc_profile, 0)
+            self.assertIn("`rtx_3090`", md_path.read_text(encoding="utf-8"))
 
     def test_build_bench_command_includes_realistic_and_lora_flags(self) -> None:
         cases = self.baselines["cases"]
@@ -168,30 +331,22 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertIn("--active-lora", cmd_lora)
         self.assertIn("cai", cmd_lora)
 
-    def test_multi_arch_baselines_cover_sm86_sm89(self) -> None:
+    def test_multi_card_baselines_cover_all_three_profiles(self) -> None:
         cases = self.baselines["cases"]
-        multi_arch_cases = (
-            "4b_tp1_plain",
-            "4b_tp1_mtp_synth",
-            "4b_tp2_plain",
-            "4b_tp2_mtp_synth",
-            "9b_tp1_lora_heretic",
-            "sensenova_9b_tp1_plain",
-            "sensenova_9b_tp1_mtp_synth",
-            "sensenova_9b_tp1_dflash2_synth",
-            "27b_tp2_plain",
-            "27b_tp2_mtp_synth",
-            "27b_tp2_dflash2_synth",
-            "35b_tp2_plain",
-            "35b_tp2_mtp_synth",
-            "flash_next_tp2_mtp_synth",
-        )
-        for cid in multi_arch_cases:
+        for cid in bench_reg.FULL_SUITE_CASES:
             hw = cases[cid]["hardware"]
-            for arch in ("sm_86", "sm_89"):
-                self.assertIn(arch, hw, f"{cid} missing {arch} baseline")
-                self.assertGreater(hw[arch]["decode_tok_per_s"], 0.0)
+            for profile in ("rtx_3090_ti", "rtx_3090", "rtx_4090"):
+                self.assertIn(profile, hw, f"{cid} missing {profile} baseline")
+                self.assertGreater(hw[profile]["decode_tok_per_s"], 0.0)
+                self.assertIn("gpu_label", hw[profile])
+            # rtx_3090 must track the exact same metric set as rtx_3090_ti
+            ti_metrics = {k for k in hw["rtx_3090_ti"] if k not in ("gpu_label", "note")}
+            r3090_metrics = {k for k in hw["rtx_3090"] if k not in ("gpu_label", "note")}
+            self.assertEqual(r3090_metrics, ti_metrics, f"{cid} rtx_3090 metric mismatch")
             self.assertNotIn("sm_80", hw, f"{cid} should not carry dropped sm_80 baseline")
+            self.assertNotIn("sm_86", hw, f"{cid} should use per-card profile keys")
+            self.assertNotIn("sm_89", hw, f"{cid} should use per-card profile keys")
+        self.assertIn("rtx_3090_ti", cases["4b_tp1_lora_cai"]["hardware"])
 
 
 if __name__ == "__main__":

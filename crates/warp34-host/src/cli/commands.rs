@@ -755,14 +755,36 @@ pub(crate) fn run_bench(
 
     let mut scheduler_summary = serde_json::Value::Null;
     if matches!(bench_stage.as_str(), "scheduler" | "all") {
+        let shared_prefix = make_prompt(64);
+        let max_spec_slots = engine
+            .speculative
+            .as_ref()
+            .map_or(8, |p| p.batch_slot_count());
+        let batch = BenchSchedulerBatch::new(batch_size, max_spec_slots);
         scheduler_summary = run_bench_scheduler_stage(
             &mut engine,
             &base_ids,
-            &make_prompt(64),
-            batch_size,
+            &shared_prefix,
+            batch,
             gen_len,
-            spec_config.as_ref(),
+            speculative_kind,
         )?;
+        if let Some(cap) = mtp_probe_width(
+            speculative_kind,
+            engine.cfg.num_experts,
+            batch.max_active_seqs,
+        ) {
+            // Keep throughput on the requested batch. Independently exercise scheduled
+            // MTP at the policy boundary, after the timed run and with reset state.
+            scheduler_summary["mtp_probe"] = run_bench_scheduler_stage(
+                &mut engine,
+                &base_ids,
+                &shared_prefix,
+                BenchSchedulerBatch::new(cap, max_spec_slots),
+                gen_len,
+                speculative_kind,
+            )?;
+        }
     }
 
     let mut vision_summary = serde_json::Value::Null;
@@ -901,14 +923,76 @@ pub(crate) fn run_bench(
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct BenchSchedulerBatch {
+    requested: usize,
+    max_active_seqs: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl BenchSchedulerBatch {
+    fn new(requested: usize, max_spec_slots: usize) -> Self {
+        Self {
+            requested,
+            max_active_seqs: requested.min(8).min(max_spec_slots.max(1)),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn sparse_mtp_cap(
+    kind: Option<crate::proposer::SpeculativeKind>,
+    num_experts: usize,
+) -> Option<usize> {
+    crate::engine_worker::sparse_moe_spec_batch_cap(num_experts)
+        .filter(|_| kind == Some(crate::proposer::SpeculativeKind::Mtp))
+}
+
+#[cfg(feature = "cuda")]
+fn mtp_probe_width(
+    kind: Option<crate::proposer::SpeculativeKind>,
+    num_experts: usize,
+    max_active_seqs: usize,
+) -> Option<usize> {
+    sparse_mtp_cap(kind, num_experts).filter(|&cap| max_active_seqs > cap)
+}
+
+#[cfg(feature = "cuda")]
+fn validate_bench_scheduler_rounds(
+    kind: Option<crate::proposer::SpeculativeKind>,
+    num_experts: usize,
+    max_active_seqs: usize,
+    turn_peak_active: [u64; 2],
+    verify_rounds: u64,
+) -> Result<(), String> {
+    if let Some(cap) = sparse_mtp_cap(kind, num_experts) {
+        if turn_peak_active != [max_active_seqs as u64; 2] {
+            return Err(format!(
+                "scheduler benchmark: both sparse MTP turns must reach B{max_active_seqs} (turn peaks: {turn_peak_active:?})"
+            ));
+        }
+        if max_active_seqs > cap {
+            return Ok(()); // The separately timed probe must exercise scheduled MTP.
+        }
+    }
+    if kind.is_some() && verify_rounds == 0 {
+        return Err(format!(
+            "scheduler benchmark: speculative B{max_active_seqs} executed 0 scheduled verify rounds (turn peaks: {turn_peak_active:?})"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 fn run_bench_scheduler_stage(
     engine: &mut Qwen3_5Engine,
     base_ids: &[i32],
     shared_prefix: &[i32],
-    batch_size: usize,
+    batch: BenchSchedulerBatch,
     gen_len: usize,
-    spec_config: Option<&crate::proposer::SpeculativeConfig>,
+    speculative_kind: Option<crate::proposer::SpeculativeKind>,
 ) -> Result<serde_json::Value, String> {
+    let batch_size = batch.requested;
     engine.reset_all_states().map_err(|e| e.to_string())?;
     let s_gen = gen_len.clamp(8, 32);
     let mut batch_prompts = Vec::with_capacity(batch_size);
@@ -923,12 +1007,8 @@ fn run_bench_scheduler_stage(
     let _ = engine
         .generate_with_radix_cache(&batch_prompts[0], 2, 64, false)
         .map_err(|e| e.to_string())?;
-    let max_spec_slots = engine
-        .speculative
-        .as_ref()
-        .map_or(8, |p| p.batch_slot_count().max(1));
     let sched_cfg = crate::scheduler::SchedulerConfig {
-        max_num_seqs: batch_size.min(8).min(max_spec_slots),
+        max_num_seqs: batch.max_active_seqs,
         ..Default::default()
     };
     let t0 = std::time::Instant::now();
@@ -974,12 +1054,15 @@ fn run_bench_scheduler_stage(
         + stats2
             .accepted_drafts
             .load(std::sync::atomic::Ordering::Relaxed);
-    if spec_config.is_some() && verify_rounds == 0 {
-        return Err(
-            "scheduler benchmark: speculative mode enabled but executed 0 scheduled verify rounds"
-                .into(),
-        );
-    }
+    let turn_peak_active =
+        [&stats1, &stats2].map(|s| s.peak_active.load(std::sync::atomic::Ordering::Relaxed));
+    validate_bench_scheduler_rounds(
+        speculative_kind,
+        engine.cfg.num_experts,
+        sched_cfg.max_num_seqs,
+        turn_peak_active,
+        verify_rounds,
+    )?;
     let mean_accepted_drafts =
         (verify_rounds > 0).then(|| accepted_drafts as f64 / verify_rounds as f64);
     let aggregate_decode_tok_per_s = if wall_ms > 0.0 {
@@ -995,6 +1078,7 @@ fn run_bench_scheduler_stage(
     Ok(serde_json::json!({
         "batch_size": batch_size,
         "max_active_seqs": sched_cfg.max_num_seqs,
+        "turn_peak_active": turn_peak_active,
         "turns": 2,
         "total_prompt_tokens": total_prompt_tokens,
         "total_cached_prefix_tokens": total_cached_tokens,
@@ -2219,6 +2303,62 @@ mod tests {
             select_bench_prompt_seed("ignored", false, false),
             ("synthetic", "The quick brown fox jumps over the lazy dog. ")
         );
+    }
+
+    #[test]
+    fn only_oversized_sparse_mtp_batches_get_a_smaller_probe() {
+        let mtp = Some(SpeculativeKind::Mtp);
+        assert_eq!(mtp_probe_width(mtp, 256, 8), Some(4));
+        assert_eq!(mtp_probe_width(mtp, 64, 5), Some(4));
+        assert_eq!(mtp_probe_width(mtp, 256, 4), None);
+        assert_eq!(mtp_probe_width(mtp, 63, 8), None);
+        assert_eq!(
+            mtp_probe_width(Some(SpeculativeKind::DFlash2), 256, 8),
+            None
+        );
+        assert_eq!(mtp_probe_width(None, 256, 8), None);
+    }
+
+    #[test]
+    fn zero_scheduler_rounds_require_both_turns_to_reach_the_sparse_mtp_fallback() {
+        let mtp = Some(SpeculativeKind::Mtp);
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 8, [8, 8], 0).is_ok());
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 8, [8, 4], 0).is_err());
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 4, [4, 4], 0).is_err());
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 4, [4, 4], 1).is_ok());
+        assert!(validate_bench_scheduler_rounds(mtp, 0, 8, [8, 8], 0).is_err());
+        assert!(validate_bench_scheduler_rounds(None, 0, 8, [8, 8], 0).is_ok());
+    }
+
+    #[test]
+    fn queued_sparse_mtp_requests_use_effective_scheduler_width() {
+        let mtp = Some(SpeculativeKind::Mtp);
+        for (slots, width, probe) in [
+            (16, 8, Some(4)),
+            (6, 6, Some(4)),
+            (4, 4, None),
+            (2, 2, None),
+        ] {
+            let batch = BenchSchedulerBatch::new(12, slots);
+            assert_eq!(batch.requested, 12);
+            assert_eq!(batch.max_active_seqs, width);
+            assert_eq!(mtp_probe_width(mtp, 256, width), probe);
+            assert_eq!(
+                validate_bench_scheduler_rounds(mtp, 256, width, [width as u64; 2], 0).is_ok(),
+                probe.is_some()
+            );
+        }
+        assert!(
+            validate_bench_scheduler_rounds(Some(SpeculativeKind::DFlash2), 256, 8, [8, 8], 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sparse_mtp_receipts_must_reach_the_effective_width_even_with_rounds() {
+        let mtp = Some(SpeculativeKind::Mtp);
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 6, [6, 5], 1).is_err());
+        assert!(validate_bench_scheduler_rounds(mtp, 256, 4, [3, 4], 1).is_err());
     }
 
     #[test]

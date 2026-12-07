@@ -411,7 +411,9 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
 /// Above 4 concurrent sequences, speculative verify activates nearly all routed experts per
 /// round (multiplying weight reads ~4×) and becomes slower than plain batched decode, while
 /// `try_promote_plain_active_to_mtp_batch` seamlessly resumes speculation once `B <= 4`.
-const MAX_MOE_SPEC_BATCH_SLOTS: usize = 4;
+pub(crate) fn sparse_moe_spec_batch_cap(num_experts: usize) -> Option<usize> {
+    (num_experts >= 64).then_some(4)
+}
 
 fn effective_spec_batch_limit(
     max_num_seqs: usize,
@@ -423,8 +425,8 @@ fn effective_spec_batch_limit(
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
-    if num_experts >= 64 {
-        kind_cap = kind_cap.min(MAX_MOE_SPEC_BATCH_SLOTS);
+    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts) {
+        kind_cap = kind_cap.min(cap);
     }
     max_num_seqs.min(proposer.batch_slot_count()).min(kind_cap)
 }
@@ -444,8 +446,8 @@ fn max_spec_batch_limit(
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
-    if num_experts >= 64 {
-        kind_cap = kind_cap.min(MAX_MOE_SPEC_BATCH_SLOTS);
+    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts) {
+        kind_cap = kind_cap.min(cap);
     }
     max_num_seqs
         .min(proposer.max_batch_slot_count())
