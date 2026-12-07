@@ -2718,139 +2718,141 @@ fn test_cuda_lora_moe_down_parity() {
     let num_experts = 8usize;
     let top_k = 4usize;
     let k_in = 64usize;
-    let n_out = 128usize;
     let num_adapters = 2usize;
-    let rank_pad = 4usize;
 
-    // Adapter 0: r=1 (padded to rank_pad=4 with zeros), Adapter 1: r=4.
-    let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * k_in];
-    let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * n_out];
-    for aid in 0..num_adapters {
-        let active_r = if aid == 0 { 1 } else { 4 };
-        for e in 0..num_experts {
-            for r in 0..active_r {
-                for k in 0..k_in {
-                    let idx = (((aid * num_experts + e) * rank_pad + r) * k_in) + k;
-                    a_f32[idx] = (((idx * 13 + 5) % 41) as f32 - 20.0) * 0.02;
-                }
-                for n in 0..n_out {
-                    let idx = (((aid * num_experts + e) * rank_pad + r) * n_out) + n;
-                    b_t_f32[idx] = (((idx * 19 + 7) % 37) as f32 - 18.0) * 0.02;
-                }
-            }
-        }
-    }
-
-    let packed = PackedMoeLoraHost {
-        num_adapters,
-        num_experts,
-        rank_pad,
-        size_k: k_in,
-        size_n: n_out,
-        adapter_mask: 0b11,
-        a_f32: a_f32.clone(),
-        b_t_f32: b_t_f32.clone(),
-    };
-
-    let mut arena = DeviceArena::new(0, packed.arena_bytes() + 4096).unwrap();
-    let state = std::sync::Arc::new(RankLoraState::new(0, 0));
-    // Test with H_64 Hadamard pre-rotation (matching Qwen4-35B-A3B-W4A16-HGPTQ).
-    let dev_stack = packed.upload(&mut arena, &stream, &state, 64).unwrap();
-
-    // Small scratch (1024 bytes) to also exercise token-chunking when num_tokens=130.
-    let d_scratch = DeviceBuffer::alloc(0, 1024).unwrap();
-    let ex = stream.exec(d_scratch.addr(), 1024);
-
-    for &num_tokens in &[1usize, 7, 130] {
-        let x_unrot: Vec<f32> = (0..num_tokens * top_k * k_in)
-            .map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.05)
-            .collect();
-        let mut x_rot = x_unrot.clone();
-        hadamard_rows_f32(&mut x_rot, k_in, 64);
-        let x_rot_f16: Vec<u16> = x_rot.iter().copied().map(f32_to_f16).collect();
-
-        let topk_ids: Vec<i32> = (0..num_tokens * top_k)
-            .map(|i| ((i * 3 + 1) % num_experts) as i32)
-            .collect();
-        let topk_weights: Vec<f32> = (0..num_tokens * top_k)
-            .map(|i| 0.1 + 0.05 * ((i % top_k) as f32))
-            .collect();
-        let token_lora_ids: Vec<i32> = (0..num_tokens)
-            .map(|t| match t % 3 {
-                0 => -1,
-                1 => 0,
-                _ => 1,
-            })
-            .collect();
-        let y_init_f16: Vec<u16> = (0..num_tokens * n_out)
-            .map(|i| f32_to_f16((((i * 7) % 23) as f32 - 11.0) * 0.1))
-            .collect();
-
-        let d_x = DeviceBuffer::alloc(0, x_rot_f16.len() * 2).unwrap();
-        d_x.copy_from_host(&x_rot_f16, &stream).unwrap();
-        let d_ids = DeviceBuffer::alloc(0, topk_ids.len() * 4).unwrap();
-        d_ids.copy_from_host(&topk_ids, &stream).unwrap();
-        let d_tw = DeviceBuffer::alloc(0, topk_weights.len() * 4).unwrap();
-        d_tw.copy_from_host(&topk_weights, &stream).unwrap();
-        let d_lids = DeviceBuffer::alloc(0, token_lora_ids.len() * 4).unwrap();
-        d_lids.copy_from_host(&token_lora_ids, &stream).unwrap();
-        let d_y = DeviceBuffer::alloc(0, y_init_f16.len() * 2).unwrap();
-        d_y.copy_from_host(&y_init_f16, &stream).unwrap();
-
-        state
-            .token_lora_ids_ptr
-            .store(d_lids.addr(), Ordering::Relaxed);
-        state.default_lora_id.store(-1, Ordering::Relaxed);
-
-        dev_stack
-            .forward(
-                &ex,
-                d_x.addr(),
-                d_y.addr(),
-                d_ids.addr(),
-                d_tw.addr(),
-                num_tokens,
-                top_k,
-            )
-            .unwrap();
-        let mut got_f16 = vec![0u16; num_tokens * n_out];
-        d_y.copy_to_host(&mut got_f16, &stream).unwrap();
-        stream.synchronize().unwrap();
-
-        // FP64 CPU reference in the unrotated basis (validates both kernel AND H_64 orthogonality!).
-        let mut max_abs = 0.0f64;
-        for t in 0..num_tokens {
-            let aid = token_lora_ids[t];
-            for n in 0..n_out {
-                let mut ref_v = f16_to_f32(y_init_f16[t * n_out + n]) as f64;
-                if aid >= 0 {
-                    let aid_u = aid as usize;
-                    for slot in 0..top_k {
-                        let pair = t * top_k + slot;
-                        let e = topk_ids[pair] as usize;
-                        let w = topk_weights[pair] as f64;
-                        for r in 0..rank_pad {
-                            let mut dot = 0.0f64;
-                            let a_off = ((aid_u * num_experts + e) * rank_pad + r) * k_in;
-                            for k in 0..k_in {
-                                dot +=
-                                    (x_unrot[pair * k_in + k] as f64) * (a_f32[a_off + k] as f64);
-                            }
-                            let b_off = ((aid_u * num_experts + e) * rank_pad + r) * n_out + n;
-                            ref_v += w * dot * (b_t_f32[b_off] as f64);
-                        }
+    // Exercise both vectorized (`n_out=128, rank_pad=4`) and scalar-fallback + 64-thread shrink
+    // (`n_out=100, rank_pad=2`, where `n_out & 7 != 0`) paths.
+    for &(n_out, rank_pad) in &[(128usize, 4usize), (100usize, 2usize)] {
+        // Adapter 0: r=1 (padded to rank_pad with zeros), Adapter 1: full rank_pad.
+        let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * k_in];
+        let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * n_out];
+        for aid in 0..num_adapters {
+            let active_r = if aid == 0 { 1 } else { rank_pad };
+            for e in 0..num_experts {
+                for r in 0..active_r {
+                    for k in 0..k_in {
+                        let idx = (((aid * num_experts + e) * rank_pad + r) * k_in) + k;
+                        a_f32[idx] = (((idx * 13 + 5) % 41) as f32 - 20.0) * 0.02;
+                    }
+                    for n in 0..n_out {
+                        let idx = (((aid * num_experts + e) * rank_pad + r) * n_out) + n;
+                        b_t_f32[idx] = (((idx * 19 + 7) % 37) as f32 - 18.0) * 0.02;
                     }
                 }
-                let got_v = f16_to_f32(got_f16[t * n_out + n]) as f64;
-                let err = (got_v - ref_v).abs();
-                if err > max_abs {
-                    max_abs = err;
-                }
             }
         }
-        assert!(
-            max_abs <= 1.5e-2,
-            "MoE routed LoRA parity failed for num_tokens={num_tokens}: max_abs={max_abs}"
-        );
+
+        let packed = PackedMoeLoraHost {
+            num_adapters,
+            num_experts,
+            rank_pad,
+            size_k: k_in,
+            size_n: n_out,
+            adapter_mask: 0b11,
+            a_f32: a_f32.clone(),
+            b_t_f32: b_t_f32.clone(),
+        };
+
+        let mut arena = DeviceArena::new(0, packed.arena_bytes() + 4096).unwrap();
+        let state = std::sync::Arc::new(RankLoraState::new(0, 0));
+        // Test with H_64 Hadamard pre-rotation (matching Qwen4-35B-A3B-W4A16-HGPTQ).
+        let dev_stack = packed.upload(&mut arena, &stream, &state, 64).unwrap();
+
+        // Small scratch (1024 bytes) to also exercise token-chunking when num_tokens=130.
+        let d_scratch = DeviceBuffer::alloc(0, 1024).unwrap();
+        let ex = stream.exec(d_scratch.addr(), 1024);
+
+        for &num_tokens in &[1usize, 7, 130] {
+            let x_unrot: Vec<f32> = (0..num_tokens * top_k * k_in)
+                .map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let mut x_rot = x_unrot.clone();
+            hadamard_rows_f32(&mut x_rot, k_in, 64);
+            let x_rot_f16: Vec<u16> = x_rot.iter().copied().map(f32_to_f16).collect();
+
+            let topk_ids: Vec<i32> = (0..num_tokens * top_k)
+                .map(|i| ((i * 3 + 1) % num_experts) as i32)
+                .collect();
+            let topk_weights: Vec<f32> = (0..num_tokens * top_k)
+                .map(|i| 0.1 + 0.05 * ((i % top_k) as f32))
+                .collect();
+            let token_lora_ids: Vec<i32> = (0..num_tokens)
+                .map(|t| match t % 3 {
+                    0 => -1,
+                    1 => 0,
+                    _ => 1,
+                })
+                .collect();
+            let y_init_f16: Vec<u16> = (0..num_tokens * n_out)
+                .map(|i| f32_to_f16((((i * 7) % 23) as f32 - 11.0) * 0.1))
+                .collect();
+
+            let d_x = DeviceBuffer::alloc(0, x_rot_f16.len() * 2).unwrap();
+            d_x.copy_from_host(&x_rot_f16, &stream).unwrap();
+            let d_ids = DeviceBuffer::alloc(0, topk_ids.len() * 4).unwrap();
+            d_ids.copy_from_host(&topk_ids, &stream).unwrap();
+            let d_tw = DeviceBuffer::alloc(0, topk_weights.len() * 4).unwrap();
+            d_tw.copy_from_host(&topk_weights, &stream).unwrap();
+            let d_lids = DeviceBuffer::alloc(0, token_lora_ids.len() * 4).unwrap();
+            d_lids.copy_from_host(&token_lora_ids, &stream).unwrap();
+            let d_y = DeviceBuffer::alloc(0, y_init_f16.len() * 2).unwrap();
+            d_y.copy_from_host(&y_init_f16, &stream).unwrap();
+
+            state
+                .token_lora_ids_ptr
+                .store(d_lids.addr(), Ordering::Relaxed);
+            state.default_lora_id.store(-1, Ordering::Relaxed);
+
+            dev_stack
+                .forward(
+                    &ex,
+                    d_x.addr(),
+                    d_y.addr(),
+                    d_ids.addr(),
+                    d_tw.addr(),
+                    num_tokens,
+                    top_k,
+                )
+                .unwrap();
+            let mut got_f16 = vec![0u16; num_tokens * n_out];
+            d_y.copy_to_host(&mut got_f16, &stream).unwrap();
+            stream.synchronize().unwrap();
+
+            // FP64 CPU reference in the unrotated basis (validates both kernel AND H_64 orthogonality!).
+            let mut max_abs = 0.0f64;
+            for t in 0..num_tokens {
+                let aid = token_lora_ids[t];
+                for n in 0..n_out {
+                    let mut ref_v = f16_to_f32(y_init_f16[t * n_out + n]) as f64;
+                    if aid >= 0 {
+                        let aid_u = aid as usize;
+                        for slot in 0..top_k {
+                            let pair = t * top_k + slot;
+                            let e = topk_ids[pair] as usize;
+                            let w = topk_weights[pair] as f64;
+                            for r in 0..rank_pad {
+                                let mut dot = 0.0f64;
+                                let a_off = ((aid_u * num_experts + e) * rank_pad + r) * k_in;
+                                for k in 0..k_in {
+                                    dot += (x_unrot[pair * k_in + k] as f64)
+                                        * (a_f32[a_off + k] as f64);
+                                }
+                                let b_off = ((aid_u * num_experts + e) * rank_pad + r) * n_out + n;
+                                ref_v += w * dot * (b_t_f32[b_off] as f64);
+                            }
+                        }
+                    }
+                    let got_v = f16_to_f32(got_f16[t * n_out + n]) as f64;
+                    let err = (got_v - ref_v).abs();
+                    if err > max_abs {
+                        max_abs = err;
+                    }
+                }
+            }
+            assert!(
+                max_abs <= 1.5e-2,
+                "MoE routed LoRA parity failed for n_out={n_out} rank_pad={rank_pad} num_tokens={num_tokens}: max_abs={max_abs}"
+            );
+        }
     }
 }

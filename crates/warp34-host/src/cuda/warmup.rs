@@ -2092,6 +2092,28 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
         ),
         "warmup warp34_lora_moe_down_f16"
     )?;
+    warmup_ffi!(
+        ffi::warp34_lora_moe_down_f16(
+            &ex,
+            buf_a as *const c_void,
+            buf_b as *const c_void,
+            buf_c as *const c_void,
+            buf_ws as *const i32,
+            buf_ws as *const f32,
+            core::ptr::null(),
+            buf_d as *mut c_void,
+            1,
+            1,
+            2,
+            16,
+            12,
+            1,
+            1,
+            0,
+            1u64,
+        ),
+        "warmup warp34_lora_moe_down_f16 (scalar)"
+    )?;
     warmup_vision_moe::warmup_vision_moe_and_qwen4(
         &mut arena,
         &stream,

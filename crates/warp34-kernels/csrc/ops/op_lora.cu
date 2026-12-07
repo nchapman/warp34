@@ -1255,13 +1255,34 @@ __global__ __launch_bounds__(128, 4) void lora_moe_down_shrink_f16_kernel(
                      (size_t)k_in;
     float* z_row = z_out + (size_t)pair * (size_t)rank_pad;
 
-    const bool vec4 = ((k_in & 3) == 0) &&
+    const bool vec8 = ((k_in & 7) == 0) &&
+                      (((uintptr_t)x_row & 15u) == 0) &&
+                      (((uintptr_t)a_exp & 15u) == 0);
+    const bool vec4 = !vec8 && ((k_in & 3) == 0) &&
                       (((uintptr_t)x_row & 7u) == 0) &&
                       (((uintptr_t)a_exp & 7u) == 0);
-    for (int r = warp_id; r < rank_pad; r += 4) {
+    const int num_warps = (int)blockDim.x >> 5;
+    for (int r = warp_id; r < rank_pad; r += num_warps) {
         const __half* a_row = a_exp + (size_t)r * (size_t)k_in;
         float acc = 0.0f;
-        if (vec4) {
+        if (vec8) {
+            const uint4* xv = reinterpret_cast<const uint4*>(x_row);
+            const uint4* av = reinterpret_cast<const uint4*>(a_row);
+            const int k8 = k_in >> 3;
+            for (int i = lane; i < k8; i += 32) {
+                const uint4 x4 = xv[i];
+                const uint4 a4 = av[i];
+                const __half2* xh = reinterpret_cast<const __half2*>(&x4);
+                const __half2* ah = reinterpret_cast<const __half2*>(&a4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __half22float2(xh[j]);
+                    const float2 af = __half22float2(ah[j]);
+                    acc = fmaf(xf.x, af.x, acc);
+                    acc = fmaf(xf.y, af.y, acc);
+                }
+            }
+        } else if (vec4) {
             const uint2* xv = reinterpret_cast<const uint2*>(x_row);
             const uint2* av = reinterpret_cast<const uint2*>(a_row);
             const int k4 = k_in >> 2;
@@ -1284,6 +1305,86 @@ __global__ __launch_bounds__(128, 4) void lora_moe_down_shrink_f16_kernel(
             z_row[r] = acc * weight;
         }
     }
+}
+
+// Vectorized (uint4 / 8-half per thread) per-expert routed MoE LoRA expand-and-add.
+// Grid: (n_out / 256, chunk_m), Block: 32 (1 warp, 256 contiguous halfs = 512 B per CTA).
+// Caches `topk_ids` and `z_in` in shared memory once per CTA to eliminate redundant global loads.
+__global__ __launch_bounds__(32, 8) void lora_moe_down_expand_add_vec8_f16_kernel(
+    const float* __restrict__ z_in,
+    const __half* __restrict__ lora_b_t,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ token_lora_ids,
+    __half* __restrict__ y_inout,
+    int chunk_m,
+    int top_k,
+    int num_experts,
+    int n_out,
+    int rank_pad,
+    int num_adapters,
+    int default_lora_id,
+    uint64_t adapter_mask) {
+    const int tok = (int)blockIdx.y;
+    const int col_vec8 = (int)blockIdx.x * 32 + (int)threadIdx.x;
+    const int n_out_vec8 = n_out >> 3;
+    if (tok >= chunk_m) return;
+
+    const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
+    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+
+    __shared__ int32_t s_experts[32];
+    __shared__ float s_z[256];
+    const int lane = (int)threadIdx.x;
+    const int tok_pair_base = tok * top_k;
+    if (lane < top_k) {
+        s_experts[lane] = topk_ids[tok_pair_base + lane];
+    }
+    const int total_z = top_k * rank_pad;
+    for (int i = lane; i < total_z; i += 32) {
+        s_z[i] = z_in[(size_t)tok_pair_base * (size_t)rank_pad + (size_t)i];
+    }
+    __syncwarp();
+    if (col_vec8 >= n_out_vec8) return;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    const size_t adapter_exp_base = (size_t)aid * (size_t)num_experts;
+    const uint4* b_vec = reinterpret_cast<const uint4*>(lora_b_t);
+
+    for (int slot = 0; slot < top_k; ++slot) {
+        const int expert = s_experts[slot];
+        if (expert < 0 || expert >= num_experts) continue;
+        const size_t exp_vec_base =
+            ((adapter_exp_base + (size_t)expert) * (size_t)rank_pad) * (size_t)n_out_vec8 +
+            (size_t)col_vec8;
+        const int z_off = slot * rank_pad;
+        for (int r = 0; r < rank_pad; ++r) {
+            const float zv = s_z[z_off + r];
+            const uint4 bv = b_vec[exp_vec_base + (size_t)r * (size_t)n_out_vec8];
+            const __half2* bh = reinterpret_cast<const __half2*>(&bv);
+            const float2 f0 = __half22float2(bh[0]);
+            const float2 f1 = __half22float2(bh[1]);
+            const float2 f2 = __half22float2(bh[2]);
+            const float2 f3 = __half22float2(bh[3]);
+            acc0 = fmaf(zv, f0.x, acc0);
+            acc1 = fmaf(zv, f0.y, acc1);
+            acc2 = fmaf(zv, f1.x, acc2);
+            acc3 = fmaf(zv, f1.y, acc3);
+            acc4 = fmaf(zv, f2.x, acc4);
+            acc5 = fmaf(zv, f2.y, acc5);
+            acc6 = fmaf(zv, f3.x, acc6);
+            acc7 = fmaf(zv, f3.y, acc7);
+        }
+    }
+
+    uint4* y_vec = reinterpret_cast<uint4*>(y_inout) + (size_t)tok * (size_t)n_out_vec8 +
+                   (size_t)col_vec8;
+    uint4 yv = *y_vec;
+    yv.x = add_f32x2_to_packed_f16x2(yv.x, acc0, acc1);
+    yv.y = add_f32x2_to_packed_f16x2(yv.y, acc2, acc3);
+    yv.z = add_f32x2_to_packed_f16x2(yv.z, acc4, acc5);
+    yv.w = add_f32x2_to_packed_f16x2(yv.w, acc6, acc7);
+    *y_vec = yv;
 }
 
 // Per-expert routed MoE LoRA expand-and-add:
@@ -1387,12 +1488,23 @@ extern "C" int warp34_lora_moe_down_f16(
             (token_lora_ids != nullptr) ? (token_lora_ids + tok_off) : nullptr;
         __half* y_c = y_ptr + (size_t)tok_off * (size_t)n_out;
 
-        lora_moe_down_shrink_f16_kernel<<<dim3(top_k, cm), 128, 0, stream>>>(
+        const int shrink_threads = (rank_pad <= 1) ? 32 : ((rank_pad <= 2) ? 64 : 128);
+        lora_moe_down_shrink_f16_kernel<<<dim3(top_k, cm), shrink_threads, 0, stream>>>(
             x_c, a_ptr, ids_c, tw_c, lid_c, z_ws, cm, top_k, num_experts, k_in, rank_pad,
             num_adapters, default_lora_id, adapter_mask);
-        lora_moe_down_expand_add_f16_kernel<<<dim3((n_out + 127) / 128, cm), 128, 0, stream>>>(
-            z_ws, b_t_ptr, ids_c, lid_c, y_c, cm, top_k, num_experts, n_out, rank_pad, num_adapters,
-            default_lora_id, adapter_mask);
+        const bool expand_vec8 =
+            ((n_out & 7) == 0) && (top_k <= 32) && (top_k * rank_pad <= 256) &&
+            (((uintptr_t)b_t_ptr & 15u) == 0u) && (((uintptr_t)y_c & 15u) == 0u);
+        if (expand_vec8) {
+            const int n_vec8 = n_out >> 3;
+            lora_moe_down_expand_add_vec8_f16_kernel<<<dim3((n_vec8 + 31) / 32, cm), 32, 0, stream>>>(
+                z_ws, b_t_ptr, ids_c, lid_c, y_c, cm, top_k, num_experts, n_out, rank_pad,
+                num_adapters, default_lora_id, adapter_mask);
+        } else {
+            lora_moe_down_expand_add_f16_kernel<<<dim3((n_out + 127) / 128, cm), 128, 0, stream>>>(
+                z_ws, b_t_ptr, ids_c, lid_c, y_c, cm, top_k, num_experts, n_out, rank_pad,
+                num_adapters, default_lora_id, adapter_mask);
+        }
     }
     return (int)cudaGetLastError();
 }
