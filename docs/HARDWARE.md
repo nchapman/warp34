@@ -31,6 +31,34 @@ Sources are tagged inline:
 
 ---
 
+### Selecting repeatable Vast benchmark hosts
+
+Keep independent lanes for **2× RTX 3090**, **2× RTX 4090**, and the local
+**2× RTX 3090 Ti**. An `sm_86` match alone does not make a cloud 3090 result
+comparable to a local 3090 Ti result. Running one lane does not verify the others.
+
+- **Cloud search:** verified on-demand, exactly two identical 24 GB cards,
+  x86-64, a CUDA 13-compatible driver, direct SSH, at least 8 effective CPU
+  cores, 60 GB advertised host RAM, and 260 GB allocatable disk. Prefer PCIe
+  4.0 ×16 without NVLink. Don't require a particular CPU SKU, board vendor,
+  host ID, or country. Use the same pinned `warp34-dev` image for both lanes.
+- **Availability:** a December 2026 snapshot had 19 distinct 3090 machines and
+  38 distinct 4090 machines offering pairs; none advertised NVLink. 450 W was
+  the most frequent advertised 4090 limit (22/38). There was no dominant 3090
+  power limit: only 4/19 advertised 350 W. Target **300 W/card on 3090** and
+  **450 W/card on 4090** for repeat rentals: 14/19 and 27/38 respectively
+  advertised at least those limits. An advertised maximum is not permission
+  to change it; qualify both cards at the chosen *enforced* limit, or label
+  that run separately.
+- **Before comparing:** save `nvidia-smi -q`, `nvidia-smi topo -m`, and
+  `nvidia-smi topo -p2p r` with the run. Record both cards' power limits,
+  negotiated link width/generation under load, actual TP=2 collective path,
+  driver, image, and model revisions. If power or topology differs, keep the
+  measurement but don't score it against the other profile. TP=1 throughput
+  alone does not validate TP=2. On a new host, compare release and candidate
+  on the same rental before promoting a reference; a rental is not itself a
+  new baseline.
+
 ## 1. Card identity
 
 | Property | Value | Source |
