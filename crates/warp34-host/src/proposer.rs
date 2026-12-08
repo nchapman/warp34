@@ -449,123 +449,129 @@ impl NativeProposer {
         let h = engine.cfg.hidden_size;
         let mtp_row_bytes = engine.cfg.hyper_hidden_size() * 2;
         let use_graph = engine.use_cuda_graph;
-        let (ranks, taps, tap_final_postnorm, k, row_bytes, tap_row_bytes) = match config.kind {
-            SpeculativeKind::Mtp => {
-                let model_dir = &engine.model_dir;
-                let ranks = if engine.ranks.len() <= 1 {
-                    engine
-                        .ranks
-                        .iter()
-                        .map(|t| {
-                            let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
-                            r.use_cuda_graph = use_graph && r.supports_single_propose_cuda_graph();
-                            Ok(r)
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    std::thread::scope(|s| -> Result<Vec<Qwen3_5MtpRank>> {
-                        let handles: Vec<_> = engine
+        let (ranks, taps, tap_final_postnorm, hc_tap_next_attn_mix, k, row_bytes, tap_row_bytes) =
+            match config.kind {
+                SpeculativeKind::Mtp => {
+                    let model_dir = &engine.model_dir;
+                    let ranks = if engine.ranks.len() <= 1 {
+                        engine
                             .ranks
                             .iter()
                             .map(|t| {
-                                s.spawn(move || {
-                                    let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
-                                    r.use_cuda_graph =
-                                        use_graph && r.supports_single_propose_cuda_graph();
-                                    Ok(r)
-                                })
+                                let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
+                                r.use_cuda_graph =
+                                    use_graph && r.supports_single_propose_cuda_graph();
+                                Ok(r)
                             })
-                            .collect();
-                        let mut out = Vec::with_capacity(handles.len());
-                        for h in handles {
-                            out.push(
-                                h.join()
-                                    .map_err(|_| loader_err("MTP rank loader thread panicked"))??,
-                            );
-                        }
-                        Ok(out)
-                    })?
-                };
-                (
-                    Ranks::Mtp(ranks),
-                    vec![],
-                    false,
-                    config.mtp_k,
-                    mtp_row_bytes,
-                    mtp_row_bytes,
-                )
-            }
-            SpeculativeKind::DFlash2 => {
-                let name = config
-                    .draft_model
-                    .as_ref()
-                    .ok_or_else(|| loader_err("DFlash2 requires --draft-model"))?;
-                let dir = resolve_hf_model_dir(name)
-                    .map_err(|_| loader_err("resolve DFlash2 checkpoint"))?;
-                let dflash_max_rows = max_rows.min(DFLASH2_MAX_BATCH_ROWS);
-                let block_override = config.dflash_block_size;
-                let ranks = if engine.ranks.len() <= 1 {
-                    engine
-                        .ranks
-                        .iter()
-                        .map(|t| {
-                            let mut r = DFlash2Rank::load(
-                                t,
-                                &dir,
-                                capacity,
-                                dflash_max_rows,
-                                block_override,
-                            )?;
-                            r.use_cuda_graph = use_graph;
-                            Ok(r)
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    let dir_ref = &dir;
-                    std::thread::scope(|s| -> Result<Vec<DFlash2Rank>> {
-                        let handles: Vec<_> = engine
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        std::thread::scope(|s| -> Result<Vec<Qwen3_5MtpRank>> {
+                            let handles: Vec<_> = engine
+                                .ranks
+                                .iter()
+                                .map(|t| {
+                                    s.spawn(move || {
+                                        let mut r = Qwen3_5MtpRank::load(t, model_dir, capacity)?;
+                                        r.use_cuda_graph =
+                                            use_graph && r.supports_single_propose_cuda_graph();
+                                        Ok(r)
+                                    })
+                                })
+                                .collect();
+                            let mut out = Vec::with_capacity(handles.len());
+                            for h in handles {
+                                out.push(h.join().map_err(|_| {
+                                    loader_err("MTP rank loader thread panicked")
+                                })??);
+                            }
+                            Ok(out)
+                        })?
+                    };
+                    (
+                        Ranks::Mtp(ranks),
+                        vec![],
+                        false,
+                        false,
+                        config.mtp_k,
+                        mtp_row_bytes,
+                        mtp_row_bytes,
+                    )
+                }
+                SpeculativeKind::DFlash2 => {
+                    let name = config
+                        .draft_model
+                        .as_ref()
+                        .ok_or_else(|| loader_err("DFlash2 requires --draft-model"))?;
+                    let dir = resolve_hf_model_dir(name)
+                        .map_err(|_| loader_err("resolve DFlash2 checkpoint"))?;
+                    let dflash_max_rows = max_rows.min(DFLASH2_MAX_BATCH_ROWS);
+                    let block_override = config.dflash_block_size;
+                    let ranks = if engine.ranks.len() <= 1 {
+                        engine
                             .ranks
                             .iter()
                             .map(|t| {
-                                s.spawn(move || {
-                                    let mut r = DFlash2Rank::load(
-                                        t,
-                                        dir_ref,
-                                        capacity,
-                                        dflash_max_rows,
-                                        block_override,
-                                    )?;
-                                    r.use_cuda_graph = use_graph;
-                                    Ok(r)
-                                })
+                                let mut r = DFlash2Rank::load(
+                                    t,
+                                    &dir,
+                                    capacity,
+                                    dflash_max_rows,
+                                    block_override,
+                                )?;
+                                r.use_cuda_graph = use_graph;
+                                Ok(r)
                             })
-                            .collect();
-                        let mut out = Vec::with_capacity(handles.len());
-                        for h in handles {
-                            out.push(h.join().map_err(|_| {
-                                loader_err("DFlash2 rank loader thread panicked")
-                            })??);
-                        }
-                        Ok(out)
-                    })?
-                };
-                let taps = ranks[0].cfg.target_layers.clone();
-                let tap_final_postnorm = ranks[0].cfg.tap_final_postnorm;
-                let k = ranks[0].cfg.block_size - 1;
-                // Host memos store projected `ctx = rms_norm(fc(tap_aux))` (`1 × H × 2B`, 5× smaller
-                // than raw `tap_aux_bf16` and 0-ULP exact); `tap_row_bytes` tracks raw GPU tap stride.
-                let row_bytes = h * 2;
-                let tap_row_bytes = h * ranks[0].cfg.feature_count() * 2;
-                (
-                    Ranks::DFlash(ranks),
-                    taps,
-                    tap_final_postnorm,
-                    k,
-                    row_bytes,
-                    tap_row_bytes,
-                )
-            }
-        };
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        let dir_ref = &dir;
+                        std::thread::scope(|s| -> Result<Vec<DFlash2Rank>> {
+                            let handles: Vec<_> = engine
+                                .ranks
+                                .iter()
+                                .map(|t| {
+                                    s.spawn(move || {
+                                        let mut r = DFlash2Rank::load(
+                                            t,
+                                            dir_ref,
+                                            capacity,
+                                            dflash_max_rows,
+                                            block_override,
+                                        )?;
+                                        r.use_cuda_graph = use_graph;
+                                        Ok(r)
+                                    })
+                                })
+                                .collect();
+                            let mut out = Vec::with_capacity(handles.len());
+                            for h in handles {
+                                out.push(h.join().map_err(|_| {
+                                    loader_err("DFlash2 rank loader thread panicked")
+                                })??);
+                            }
+                            Ok(out)
+                        })?
+                    };
+                    let taps = ranks[0].cfg.target_layers.clone();
+                    let tap_final_postnorm = ranks[0].cfg.tap_final_postnorm;
+                    let hc_tap_next_attn_mix = engine.cfg.hc_count > 1
+                        && ranks[0].cfg.resolve_target_hidden_reduction(&engine.cfg)
+                            == crate::dflash::DFlashTargetHiddenReduction::NextBlockAttnMix;
+                    let k = ranks[0].cfg.block_size - 1;
+                    // Host memos store projected `ctx = rms_norm(fc(tap_aux))` (`1 × H × 2B`, 5× smaller
+                    // than raw `tap_aux_bf16` and 0-ULP exact); `tap_row_bytes` tracks raw GPU tap stride.
+                    let row_bytes = h * 2;
+                    let tap_row_bytes = h * ranks[0].cfg.feature_count() * 2;
+                    (
+                        Ranks::DFlash(ranks),
+                        taps,
+                        tap_final_postnorm,
+                        hc_tap_next_attn_mix,
+                        k,
+                        row_bytes,
+                        tap_row_bytes,
+                    )
+                }
+            };
         let tail = engine
             .ranks
             .iter()
@@ -585,9 +591,10 @@ impl NativeProposer {
             .collect::<Result<Vec<_>>>()?;
         let try_configure_taps = |engine: &mut Qwen3_5Engine, rows: usize| -> Result<()> {
             for rank in 0..engine.ranks.len() {
-                if let Err(e) = engine.ranks[rank].configure_speculative_taps(
+                if let Err(e) = engine.ranks[rank].configure_speculative_taps_with_reduction(
                     &taps,
                     tap_final_postnorm,
+                    hc_tap_next_attn_mix,
                     config.kind == SpeculativeKind::Mtp,
                     rows,
                 ) {

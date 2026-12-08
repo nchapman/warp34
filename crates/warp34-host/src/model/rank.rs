@@ -95,6 +95,7 @@ pub struct Qwen3_5ModelRank {
     pub capacity_plan: CapacityPlan,
     pub tap_layer_ids: Vec<usize>,
     pub tap_final_postnorm: bool,
+    pub hc_tap_next_attn_mix: bool,
     pub tap_aux_bf16: Option<DeviceBuffer>,
     /// Selected-row local-vocabulary logits for native processed verification.
     pub speculative_logits: Option<DeviceBuffer>,
@@ -2642,6 +2643,7 @@ impl PrePoolModelRank {
             capacity_plan,
             tap_layer_ids: Vec::new(),
             tap_final_postnorm: false,
+            hc_tap_next_attn_mix: false,
             tap_aux_bf16: None,
             speculative_logits: None,
             speculative_logits_rows: 0,

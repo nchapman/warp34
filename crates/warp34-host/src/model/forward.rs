@@ -1116,9 +1116,21 @@ impl Qwen3_5ModelRank {
             };
             let allow_h512_norm =
                 tp2.is_none() && layer.residual.single_stream_input_norm_ptr().is_some();
-            let (pre_attn_targets, pre_attn_had_block) = layer
+            let (mut pre_attn_targets, pre_attn_had_block) = layer
                 .block
                 .pre_attn_norm_targets_with_block(s.normed, ex, rows, h, allow_h512_norm);
+            let prev_attn_mix_tap = if self.hc_tap_next_attn_mix
+                && exec_idx > 0
+                && active_midloop
+                    .is_none_or(|(a, _, _, pass_idx)| !(layer_idx == a && pass_idx > 0))
+            {
+                self.layer_tap_target(exec_idx - 1, rows, h)
+            } else {
+                (0, 0, 0)
+            };
+            if prev_attn_mix_tap.0 != 0 && pre_attn_targets[0] == 0 {
+                pre_attn_targets[0] = s.mlp;
+            }
             layer.residual.pre_attn_with_targets_block(
                 norm_layer_idx,
                 hc_pre_normed,
@@ -1126,6 +1138,25 @@ impl Qwen3_5ModelRank {
                 pre_attn_targets,
                 pre_attn_had_block,
             )?;
+            if prev_attn_mix_tap.0 != 0 {
+                let (tap_dst, tap_stride, tap_offset) = prev_attn_mix_tap;
+                check_rc(
+                    // SAFETY: pre_attn_targets[0] holds rows * h FP16s; tap_dst holds rows * tap_stride BF16s.
+                    unsafe {
+                        ffi::warp34_tap_add_f16_to_bf16(
+                            ex,
+                            pre_attn_targets[0] as *const c_void,
+                            core::ptr::null(),
+                            tap_dst as *mut c_void,
+                            rows as i32,
+                            h as i32,
+                            tap_stride,
+                            tap_offset,
+                        )
+                    },
+                    "hc next_block_attn_mix layer tap",
+                )?;
+            }
             self.run_attention_block(
                 ex,
                 layer_idx,
@@ -1221,7 +1252,7 @@ impl Qwen3_5ModelRank {
                 };
             let is_final_midloop_pass =
                 active_midloop.is_none_or(|(_, _, passes, pass_idx)| pass_idx + 1 == passes);
-            let (dst, stride, offset) = if is_final_midloop_pass {
+            let (dst, stride, offset) = if is_final_midloop_pass && !self.hc_tap_next_attn_mix {
                 self.layer_tap_target(exec_idx, rows, h)
             } else {
                 (0, 0, 0)
@@ -1391,6 +1422,28 @@ impl Qwen3_5ModelRank {
             },
             final_hc_pre_normed,
         )?;
+        if self.hc_tap_next_attn_mix && !self.execution_plan.is_empty() {
+            let (tap_dst, tap_stride, tap_offset) =
+                self.layer_tap_target(self.execution_plan.len() - 1, rows, h);
+            if tap_dst != 0 {
+                check_rc(
+                    // SAFETY: final_out holds rows * h FP16s; tap_dst holds rows * tap_stride BF16s.
+                    unsafe {
+                        ffi::warp34_tap_add_f16_to_bf16(
+                            ex,
+                            final_out as *const c_void,
+                            core::ptr::null(),
+                            tap_dst as *mut c_void,
+                            rows as i32,
+                            h as i32,
+                            tap_stride,
+                            tap_offset,
+                        )
+                    },
+                    "hc final_mixer layer tap",
+                )?;
+            }
+        }
         if self.tap_final_postnorm
             && rows <= self.max_tap_rows
             && let Some(buf) = &self.tap_aux_bf16

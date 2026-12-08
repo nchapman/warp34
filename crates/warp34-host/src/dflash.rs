@@ -53,6 +53,20 @@ const DFLASH2_WEIGHT_ARENA_SLACK_BYTES: usize = 1024 * 1024;
 /// Fits up to `batch_size = 8, block_size = 8, vocab = 248320` (`~34 MiB`) with headroom.
 const DFLASH2_FORWARD_GRAPH_ARENA_BYTES: usize = 48 * 1024 * 1024;
 
+/// How a multi-stream HyperConnection target layer (`hc_count > 1`) is reduced to a
+/// single `[rows, hidden_size]` feature vector for a `DFlash` / `DFlash2` tap slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlashTargetHiddenReduction {
+    /// Unweighted mean across the `hc_count` residual streams at the end of block `l`
+    /// (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
+    /// Used by `Qwen3.8-Flash-Next-DFlash2`.
+    StreamMean,
+    /// Mixed pre-attention input (`attn_hyper_connection` output) of block `l + 1`
+    /// (or `hyper_connection_mixer` output when `l + 1 == num_hidden_layers`).
+    /// Used by `RadixArk/Qwen4-35B-A3B-Dflash2` (`feature_source: "post_next_hc_mix"` / `"attn_mix"`).
+    NextBlockAttnMix,
+}
+
 #[derive(Clone, Debug)]
 pub struct DFlash2Config {
     pub model: ModelConfig,
@@ -61,6 +75,10 @@ pub struct DFlash2Config {
     /// True when `target_feature_sources` appends `"final_postnorm"` as the final tap slot
     /// (e.g., `SenseNova-Loop-9B-DFlash2`: `[3, 27, 51, 54, "final_postnorm"]`).
     pub tap_final_postnorm: bool,
+    /// Optional explicit multi-stream HyperConnection reduction mode declared by `config.json`
+    /// (`target_hidden_reduction` or `feature_source`). When `None`, resolved against the target's
+    /// architecture via [`Self::resolve_target_hidden_reduction`].
+    pub target_hidden_reduction: Option<DFlashTargetHiddenReduction>,
     pub group: usize,
     pub taps: usize,
     pub selector_rank: usize,
@@ -128,6 +146,33 @@ impl DFlash2Config {
         self.target_layers.len() + usize::from(self.tap_final_postnorm)
     }
 
+    /// Resolves how a multi-stream HyperConnection target (`target_cfg.hc_count > 1`) should
+    /// reduce each tapped block into `[rows, hidden_size]` for this drafter.
+    ///
+    /// Explicit `target_hidden_reduction` / `feature_source` in `config.json` always wins.
+    /// When omitted, `Qwen4` (`hc_count > 1 && uses_qsa()`) with `DFlash2` (`has_conv()`) defaults
+    /// to [`DFlashTargetHiddenReduction::NextBlockAttnMix`] (matching `RadixArk/Qwen4-35B-A3B-Dflash2`),
+    /// while other HyperConnection targets (such as `Qwen3.8-Flash-Next`) default to
+    /// [`DFlashTargetHiddenReduction::StreamMean`].
+    #[inline]
+    pub fn resolve_target_hidden_reduction(
+        &self,
+        target_cfg: &ModelConfig,
+    ) -> DFlashTargetHiddenReduction {
+        if let Some(explicit) = self.target_hidden_reduction {
+            return explicit;
+        }
+        if target_cfg.hc_count > 1
+            && target_cfg.uses_qsa()
+            && !target_cfg.uses_ple()
+            && self.has_conv()
+        {
+            DFlashTargetHiddenReduction::NextBlockAttnMix
+        } else {
+            DFlashTargetHiddenReduction::StreamMean
+        }
+    }
+
     /// True only when `sliding_window > 0` AND every drafter layer is `"sliding_attention"`.
     /// When any layer is `"full_attention"` (e.g., `SenseNova-Loop-9B-DFlash2` layer 4),
     /// physical KV ring-wrapping and sliding-window prefix truncation would overwrite
@@ -155,6 +200,13 @@ impl DFlash2Config {
     }
 
     pub fn validate_target_taps(&self, target: &ModelConfig) -> Result<()> {
+        if self.target_hidden_reduction == Some(DFlashTargetHiddenReduction::NextBlockAttnMix)
+            && (target.hc_count <= 1 || target.mhc.is_some())
+        {
+            return Err(loader_err(
+                "DFlash next_block_attn_mix requires a multi-stream HyperConnection target",
+            ));
+        }
         let exec_plan = target.execution_plan();
         for &l in &self.target_layers {
             if l >= exec_plan.len() {
@@ -352,6 +404,27 @@ impl DFlash2Config {
                 ));
             }
         }
+        let target_hidden_reduction = match dc
+            .get("target_hidden_reduction")
+            .or_else(|| root.get("target_hidden_reduction"))
+            .or_else(|| dc.get("feature_source"))
+            .or_else(|| root.get("feature_source"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_str() {
+                Some("stream_mean" | "mean" | "hyper_connection_stream_mean" | "none") => {
+                    Some(DFlashTargetHiddenReduction::StreamMean)
+                }
+                Some("post_next_hc_mix" | "attn_in_next" | "attn_mix") => {
+                    Some(DFlashTargetHiddenReduction::NextBlockAttnMix)
+                }
+                _ => {
+                    return Err(loader_err(
+                        "unsupported DFlash target_hidden_reduction / feature_source",
+                    ));
+                }
+            },
+        };
         let is_dflash2 = root["architectures"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == "DFlash2DraftModel"));
@@ -368,6 +441,7 @@ impl DFlash2Config {
             block_size: integer("block_size")?,
             target_layers,
             tap_final_postnorm,
+            target_hidden_reduction,
             group,
             taps,
             selector_rank,
@@ -4863,6 +4937,7 @@ mod memory_tests {
             block_size: 8,
             target_layers: vec![0, 1, 2, 3, 4],
             tap_final_postnorm: false,
+            target_hidden_reduction: None,
             group: 8,
             taps: 4,
             selector_rank: 128,
@@ -5287,6 +5362,152 @@ mod memory_tests {
         )
         .unwrap();
         assert!(DFlash2Config::load(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn dflash2_hyper_connection_reduction_resolution_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 9216,
+            "vocab_size": 248320,
+            "use_sliding_window": true,
+            "sliding_window": 512,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "conv_group_size": 8,
+                "conv_kernel_size": 4,
+                "selector_rank": 128,
+                "selector_top_k": 8,
+                "mask_token_id": 248070
+            }
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&base_cfg).unwrap(),
+        )
+        .unwrap();
+        let parsed = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(parsed.target_hidden_reduction, None);
+
+        let qwen4_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            qwen4_dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "architectures": ["Qwen4ForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "intermediate_size": 512,
+                    "vocab_size": 248320,
+                    "hc_count": 4,
+                    "indexer_n_heads": 16,
+                    "indexer_head_dim": 128
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let qwen4_target = ModelConfig::from_dir(qwen4_dir.path()).unwrap();
+        assert_eq!(
+            parsed.resolve_target_hidden_reduction(&qwen4_target),
+            DFlashTargetHiddenReduction::NextBlockAttnMix
+        );
+
+        let qwen38_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            qwen38_dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "hidden_size": 2560,
+                    "num_hidden_layers": 48,
+                    "num_attention_heads": 24,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "intermediate_size": 640,
+                    "vocab_size": 248320,
+                    "hc_count": 4,
+                    "indexer_n_heads": 4,
+                    "indexer_head_dim": 128,
+                    "ple_embed_dim": 2560,
+                    "ple_layer_ids": [2]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let qwen38_target = ModelConfig::from_dir(qwen38_dir.path()).unwrap();
+        assert_eq!(
+            parsed.resolve_target_hidden_reduction(&qwen38_target),
+            DFlashTargetHiddenReduction::StreamMean
+        );
+
+        for (key, val, expected) in [
+            (
+                "target_hidden_reduction",
+                "stream_mean",
+                DFlashTargetHiddenReduction::StreamMean,
+            ),
+            (
+                "feature_source",
+                "mean",
+                DFlashTargetHiddenReduction::StreamMean,
+            ),
+            (
+                "target_hidden_reduction",
+                "post_next_hc_mix",
+                DFlashTargetHiddenReduction::NextBlockAttnMix,
+            ),
+            (
+                "feature_source",
+                "attn_in_next",
+                DFlashTargetHiddenReduction::NextBlockAttnMix,
+            ),
+            (
+                "feature_source",
+                "attn_mix",
+                DFlashTargetHiddenReduction::NextBlockAttnMix,
+            ),
+        ] {
+            let mut cfg = base_cfg.clone();
+            cfg["dflash_config"][key] = serde_json::json!(val);
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+            let loaded = DFlash2Config::load(dir.path()).unwrap();
+            assert_eq!(loaded.target_hidden_reduction, Some(expected));
+            assert_eq!(
+                loaded.resolve_target_hidden_reduction(&qwen4_target),
+                expected
+            );
+            assert_eq!(
+                loaded.resolve_target_hidden_reduction(&qwen38_target),
+                expected
+            );
+        }
+
+        let mut bad_cfg = base_cfg;
+        bad_cfg["dflash_config"]["feature_source"] = serde_json::json!("bogus_mode");
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&bad_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(DFlash2Config::load(dir.path()).is_err());
     }
 
     #[test]

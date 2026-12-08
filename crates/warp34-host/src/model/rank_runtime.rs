@@ -401,6 +401,23 @@ impl Qwen3_5ModelRank {
         export_final_hidden: bool,
         max_tap_rows: usize,
     ) -> Result<()> {
+        self.configure_speculative_taps_with_reduction(
+            tap_layer_ids,
+            tap_final_postnorm,
+            false,
+            export_final_hidden,
+            max_tap_rows,
+        )
+    }
+
+    pub fn configure_speculative_taps_with_reduction(
+        &mut self,
+        tap_layer_ids: &[usize],
+        tap_final_postnorm: bool,
+        hc_tap_next_attn_mix: bool,
+        export_final_hidden: bool,
+        max_tap_rows: usize,
+    ) -> Result<()> {
         // Captured graphs own these destination addresses and the tap geometry.
         // Require configuration before capture rather than freeing live targets.
         if !self.decode_graph.is_empty()
@@ -415,6 +432,18 @@ impl Qwen3_5ModelRank {
         let total_taps = tap_layer_ids.len() + usize::from(tap_final_postnorm);
         if (export_final_hidden || total_taps > 0) && max_tap_rows == 0 {
             return Err(loader_err("speculative tap capacity must be positive"));
+        }
+        if hc_tap_next_attn_mix && (!tap_layer_ids.is_empty() || tap_final_postnorm) {
+            if self.cfg.hc_count <= 1 {
+                return Err(loader_err(
+                    "next_block_attn_mix speculative tap requires multi-stream HyperConnection target",
+                ));
+            }
+            if self.cfg.mhc.is_some() {
+                return Err(loader_err(
+                    "next_block_attn_mix speculative tap is incompatible with mHC target",
+                ));
+            }
         }
         if tap_layer_ids
             .iter()
@@ -464,6 +493,7 @@ impl Qwen3_5ModelRank {
         };
         self.tap_layer_ids = tap_layer_ids.to_vec();
         self.tap_final_postnorm = tap_final_postnorm;
+        self.hc_tap_next_attn_mix = hc_tap_next_attn_mix && total_taps > 0;
         self.max_tap_rows = max_tap_rows;
         self.tap_aux_bf16 = tap_aux_bf16;
         self.last_final_hidden_f16 = last_final_hidden_f16;
