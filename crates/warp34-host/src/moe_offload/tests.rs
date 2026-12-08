@@ -111,6 +111,130 @@ fn plan_layer_capacities_preserves_dynamic_lru_floor_at_mean_64() {
     assert_eq!(caps_66, vec![64, 68]);
 }
 
+#[test]
+fn plan_pinned_host_budget_bytes_respects_cgroup_and_avoids_double_counting() {
+    let gib = 1024usize * 1024 * 1024;
+    assert_eq!(
+        super::plan_pinned_host_budget_bytes(None, 0),
+        super::MAX_PROCESS_PINNED_BYTES
+    );
+    // 60 GiB cgroup leaves 8 GiB headroom => 52 GiB budget, invariant as rank 0 allocates 14 GiB.
+    assert_eq!(
+        super::plan_pinned_host_budget_bytes(Some(60 * gib), 0),
+        52 * gib
+    );
+    assert_eq!(
+        super::plan_pinned_host_budget_bytes(Some(46 * gib), 14 * gib),
+        52 * gib
+    );
+    // Large hosts cap at MAX_PROCESS_PINNED_BYTES (80 GiB).
+    assert_eq!(
+        super::plan_pinned_host_budget_bytes(Some(140 * gib), 0),
+        super::MAX_PROCESS_PINNED_BYTES
+    );
+    // Small hosts reserve 25% headroom rather than zeroing out the budget.
+    assert_eq!(
+        super::plan_pinned_host_budget_bytes(Some(16 * gib), 0),
+        12 * gib
+    );
+    assert_eq!(super::plan_pinned_host_budget_bytes(Some(0), 0), 0);
+}
+
+#[test]
+fn plan_static_vram_experts_reserves_dynamic_lru_tail_and_handles_all_tiers() {
+    assert_eq!(super::plan_static_vram_experts(256, 256, true), 256);
+    assert_eq!(super::plan_static_vram_experts(300, 256, false), 256);
+    // Flash-Next TP=2 (256 local experts, k_hot=160) => 136 static VRAM-only + 24 dynamic LRU.
+    assert_eq!(
+        super::plan_static_vram_experts(160, 256, true),
+        160 - super::TIERED_MOE_DYNAMIC_LRU_SLOTS
+    );
+    // Flash-Next TP=1 (512 local experts, k_hot=88) => 64 static + 24 dynamic LRU.
+    assert_eq!(
+        super::plan_static_vram_experts(88, 512, true),
+        88 - super::TIERED_MOE_DYNAMIC_LRU_SLOTS
+    );
+    assert_eq!(
+        super::plan_static_vram_experts(64, 512, false),
+        64 - super::TIERED_MOE_DYNAMIC_LRU_SLOTS
+    );
+    // Below 64 hot experts: CPU bridge pins all k_hot static; non-bridge leaves 16 dynamic slots.
+    assert_eq!(super::plan_static_vram_experts(40, 512, true), 40);
+    assert_eq!(super::plan_static_vram_experts(40, 512, false), 24);
+    assert_eq!(super::plan_static_vram_experts(8, 16, false), 0);
+}
+
+#[test]
+fn build_cold_host_slot_map_packs_cold_experts_and_excludes_static_vram_ids() {
+    // EP=2 rank 1 (local global IDs 256..264) with non-contiguous, duplicated, and out-of-range static IDs.
+    let (map, cold_ids) = super::build_cold_host_slot_map(256..264, &[260, 257, 260, 42, 263]);
+    assert_eq!(map.len(), 8);
+    // Static: 257 (le=1), 260 (le=4), 263 (le=7) => -1.
+    // Cold: 256 (0), 258 (1), 259 (2), 261 (3), 262 (4).
+    assert_eq!(map, vec![0, -1, 1, 2, -1, 3, 4, -1]);
+    assert_eq!(cold_ids, vec![256, 258, 259, 261, 262]);
+    for (le, &host_slot) in map.iter().enumerate() {
+        if host_slot >= 0 {
+            assert_eq!(cold_ids[host_slot as usize], 256 + le);
+        }
+    }
+
+    // Fully resident => all -1 and empty cold list (0 bytes host store).
+    let all_local: Vec<usize> = (0..4).collect();
+    let (full_map, full_cold) = super::build_cold_host_slot_map(0..4, &all_local);
+    assert_eq!(full_map, vec![-1, -1, -1, -1]);
+    assert!(full_cold.is_empty());
+
+    // No static experts => identity host slot mapping.
+    let (id_map, id_cold) = super::build_cold_host_slot_map(10..14, &[]);
+    assert_eq!(id_map, vec![0, 1, 2, 3]);
+    assert_eq!(id_cold, vec![10, 11, 12, 13]);
+}
+
+#[test]
+fn prefill_hot_limit_clamps_to_k_static_pinned_for_cold_only_non_bridge_store() {
+    for (k_hot, local_experts) in [(64, 512), (88, 512), (160, 256), (48, 256)] {
+        let k_static_pinned = super::plan_static_vram_experts(k_hot, local_experts, false);
+        assert!(
+            k_static_pinned > k_hot.saturating_sub(super::TIERED_MOE_GPU_LRU_TAIL_SLOTS),
+            "test case k_hot={k_hot} should exercise k_static_pinned > k_hot - 40"
+        );
+        let static_ids: Vec<usize> = (0..k_static_pinned).collect();
+        let (local_to_host_slot, cold_ids) =
+            super::build_cold_host_slot_map(0..local_experts, &static_ids);
+        assert_eq!(cold_ids.len(), local_experts - k_static_pinned);
+
+        let limit = super::compute_prefill_hot_limit(
+            k_hot,
+            local_experts,
+            false,
+            k_static_pinned,
+            k_static_pinned,
+        );
+        assert!(
+            limit >= k_static_pinned,
+            "prefill_hot_limit ({limit}) must be >= k_static_pinned ({k_static_pinned}) for k_hot={k_hot}"
+        );
+        assert!(limit <= k_hot);
+
+        // Every statically pinned VRAM-only expert (absent from the cold-only host store)
+        // must be classified as a prefill hit (`slot < limit`), never a miss.
+        for (slot, &ge) in static_ids.iter().enumerate() {
+            assert_eq!(local_to_host_slot[ge], -1);
+            assert!(
+                slot < limit,
+                "pinned static expert {ge} in slot {slot} would be treated as a prefill miss (limit={limit})"
+            );
+        }
+    }
+
+    // Without cold-only static pinning (`k_static_pinned == 0`), non-bridge keeps the 40-slot tail.
+    assert_eq!(
+        super::compute_prefill_hot_limit(64, 512, false, 0, 0),
+        64 - super::TIERED_MOE_GPU_LRU_TAIL_SLOTS
+    );
+}
+
 #[cfg(feature = "cuda")]
 mod cuda_tests {
     use super::super::*;

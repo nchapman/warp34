@@ -670,12 +670,15 @@ extern "C" int warp34_moe_hybrid_submit_and_pull(
         return (int)cudaErrorInvalidValue;
     }
 
+    const int eff_host_experts =
+        (desc->host_num_experts > 0) ? desc->host_num_experts : desc->local_num_experts;
     const float effective_gpu_share =
         (desc->mapped_host_packs != nullptr) ? desc->gpu_share_frac : 0.0f;
     const int max_pull = warp34_moe_bridge::hybrid_max_gpu_pull(
         desc->k_static, desc->k_hot, desc->num_tokens, effective_gpu_share);
     const bool can_pull =
-        (max_pull > 0 && desc->mapped_host_packs != nullptr && effective_gpu_share > 0.0f);
+        (max_pull > 0 && desc->mapped_host_packs != nullptr && effective_gpu_share > 0.0f &&
+         (desc->local_to_host_slot == nullptr || desc->host_num_experts > 0));
     const bool use_overlapped_pull =
         (can_pull && desc->pulled_topk_ids != nullptr && desc->pull_stream != nullptr &&
          desc->plan_event != nullptr && desc->pull_done_event != nullptr);
@@ -748,6 +751,7 @@ extern "C" int warp34_moe_hybrid_submit_and_pull(
             const int rc = warp34_moe_pull_mapped_experts_with_count(
                 &pull_ex,
                 desc->mapped_host_packs,
+                desc->local_to_host_slot,
                 desc->miss_local_experts,
                 desc->miss_victim_slots,
                 desc->num_misses_buf,
@@ -757,6 +761,7 @@ extern "C" int warp34_moe_hybrid_submit_and_pull(
                 desc->down_scales_base,
                 max_pull,
                 desc->local_num_experts,
+                eff_host_experts,
                 desc->k_hot,
                 desc->pack_stride_bytes,
                 desc->n_interm,
@@ -771,6 +776,7 @@ extern "C" int warp34_moe_hybrid_submit_and_pull(
         return warp34_moe_pull_mapped_experts_with_count(
             ex,
             desc->mapped_host_packs,
+            desc->local_to_host_slot,
             desc->miss_local_experts,
             desc->miss_victim_slots,
             desc->num_misses_buf,
@@ -780,6 +786,7 @@ extern "C" int warp34_moe_hybrid_submit_and_pull(
             desc->down_scales_base,
             max_pull,
             desc->local_num_experts,
+            eff_host_experts,
             desc->k_hot,
             desc->pack_stride_bytes,
             desc->n_interm,

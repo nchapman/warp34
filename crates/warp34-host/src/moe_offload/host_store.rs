@@ -17,12 +17,18 @@ pub(super) fn require(valid: bool, message: impl Into<String>) -> Result<()> {
 static TOTAL_PINNED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WARNED_HEAP_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-const MAX_PROCESS_PINNED_BYTES: usize = 80 * 1024 * 1024 * 1024;
+
+fn current_pinned_budget_bytes(_current_pinned: usize) -> usize {
+    // Budget from the effective host/cgroup total RAM limit (not `cgroup.max - memory.current`),
+    // because checkpoint `pread`s fill reclaimable page cache in `memory.current` mid-load and
+    // would otherwise falsely demote `HostExpertStore` to pageable heap.
+    plan_pinned_host_budget_bytes(crate::cache::detect_total_host_ram_bytes(), 0)
+}
 
 fn warn_pinned_heap_fallback_once() {
     if !WARNED_HEAP_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
-            "warning: pinned host MoE allocation fell back to pageable heap (check memlock / ulimit -l or 80 GiB pinned limit); H2D expert streaming may be slower"
+            "warning: pinned host MoE allocation fell back to pageable heap (check memlock / ulimit -l or available host RAM / cgroup limit); H2D expert streaming may be slower"
         );
     }
 }
@@ -71,6 +77,9 @@ impl PinnedSlabPool {
         }
         self.current = None;
         let mut try_layers = remaining_layers.clamp(1, self.max_slab_layers);
+        let budget_bytes = current_pinned_budget_bytes(
+            TOTAL_PINNED_BYTES.load(std::sync::atomic::Ordering::Acquire),
+        );
         while try_layers >= 1 {
             if let Some(slab_bytes) = layer_bytes.checked_mul(try_layers) {
                 let reserved = TOTAL_PINNED_BYTES
@@ -79,7 +88,7 @@ impl PinnedSlabPool {
                         std::sync::atomic::Ordering::Acquire,
                         |cur| {
                             let next = cur.checked_add(slab_bytes)?;
-                            (next <= MAX_PROCESS_PINNED_BYTES).then_some(next)
+                            (next <= budget_bytes).then_some(next)
                         },
                     )
                     .is_ok();
@@ -130,10 +139,11 @@ impl HostPackStorage {
     /// Allocates unzeroed pinned storage (or zeroed heap fallback).
     /// Callers MUST initialize all `0..bytes` via `raw_mut_ptr()` before calling `as_slice()`.
     fn alloc_unzeroed(bytes: usize, prefer_mapped: bool) -> Self {
-        let cur = TOTAL_PINNED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let cur = TOTAL_PINNED_BYTES.load(std::sync::atomic::Ordering::Acquire);
+        let budget_bytes = current_pinned_budget_bytes(cur);
         if prefer_mapped
             && bytes > 0
-            && cur.saturating_add(bytes) <= MAX_PROCESS_PINNED_BYTES
+            && cur.saturating_add(bytes) <= budget_bytes
             && let Ok(m) = MappedHostBuffer::alloc_unzeroed(bytes)
         {
             TOTAL_PINNED_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -197,11 +207,29 @@ struct SendMutPtr(*mut u8);
 // across scoped loader worker threads.
 unsafe impl Send for SendMutPtr {}
 
+pub(super) struct ResolvedExpertsMeta {
+    pub(super) layout: ExpertPackLayout,
+    pub(super) expert_ids: Range<usize>,
+    pub(super) experts_prefix: String,
+    pub(super) resolved_prefix: String,
+    pub(super) is_compressed_tensors: bool,
+    pub(super) gate_had: usize,
+    pub(super) up_had: usize,
+    pub(super) down_had: usize,
+    pub(super) check_hadamard_all: bool,
+    pub(super) num_experts: usize,
+}
+
 #[derive(Clone)]
 pub struct HostExpertStore {
     storage: std::sync::Arc<HostPackStorage>,
     layout: ExpertPackLayout,
     expert_ids: Range<usize>,
+    /// Maps local expert index `le = global_id - expert_ids.start` to packed slot index in
+    /// `storage` (`0..host_num_experts`), or `-1` if statically VRAM-resident with no host copy.
+    /// `None` means identity mapping (`host_slot == le`, all `expert_ids.len()` experts stored).
+    local_to_host_slot: Option<std::sync::Arc<[i32]>>,
+    host_num_experts: usize,
 }
 
 impl HostExpertStore {
@@ -259,8 +287,7 @@ impl HostExpertStore {
         Ok(store)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn load_with_storage(
+    pub(super) fn resolve_experts_meta(
         archive: &SafetensorsArchive,
         experts_prefix: &str,
         quant: &QuantScheme,
@@ -268,10 +295,7 @@ impl HostExpertStore {
         num_experts: usize,
         ep_rank: usize,
         ep_size: usize,
-        max_pinned_bytes: usize,
-        prefer_mapped: bool,
-        preallocated: Option<HostPackStorage>,
-    ) -> Result<Self> {
+    ) -> Result<ResolvedExpertsMeta> {
         require(
             matches!(ep_size, 1 | 2 | 4)
                 && ep_rank < ep_size
@@ -342,19 +366,6 @@ impl HostExpertStore {
             expert_quant.symmetric_gptq_u2_or_u4_group_size() == Some(layout.group_size),
             "host expert store requires symmetric 2-bit/4-bit GPTQ/AutoRound/CompressedTensors W2A16/W4A16",
         )?;
-        let bytes = layout
-            .stride
-            .checked_mul(count)
-            .ok_or_else(|| io::Error::other("expert store size overflow"))?;
-        require(
-            bytes <= max_pinned_bytes,
-            format!("expert store needs {bytes} pinned bytes, budget is {max_pinned_bytes}"),
-        )?;
-        let mut storage = match preallocated {
-            Some(pre) if pre.len_bytes() == bytes => pre,
-            _ => HostPackStorage::alloc_unzeroed(bytes, prefer_mapped),
-        };
-        let dst_base_ptr = storage.raw_mut_ptr();
 
         // Validate qzeros and g_idx on the first local expert (plus dimensions on all experts in parallel).
         if let Some(first_expert_id) = expert_ids.clone().next() {
@@ -384,24 +395,92 @@ impl HostExpertStore {
             }
         }
 
+        Ok(ResolvedExpertsMeta {
+            layout,
+            expert_ids,
+            experts_prefix: experts_prefix.to_string(),
+            resolved_prefix,
+            is_compressed_tensors,
+            gate_had,
+            up_had,
+            down_had,
+            check_hadamard_all,
+            num_experts,
+        })
+    }
+
+    /// Unpacks `global_expert_ids` into `dst_base_ptr` (at sequential `i * meta.layout.stride`
+    /// offsets) in parallel across scoped loader worker threads.
+    ///
+    /// # Safety
+    /// `dst_base_ptr` must point to at least `global_expert_ids.len() * meta.layout.stride`
+    /// writable bytes that are not aliased for the duration of this call.
+    unsafe fn pack_experts_into_ptr(
+        archive: &SafetensorsArchive,
+        meta: &ResolvedExpertsMeta,
+        quant: &QuantScheme,
+        global_expert_ids: &[usize],
+        dst_base_ptr: *mut u8,
+        ep_size: usize,
+        validate_hadamard: bool,
+    ) -> Result<()> {
+        let count = global_expert_ids.len();
+        if count == 0 {
+            if validate_hadamard && meta.check_hadamard_all {
+                use std::fmt::Write as _;
+                let mut key_buf = String::with_capacity(96);
+                for expert_id in 0..meta.num_experts {
+                    key_buf.clear();
+                    let _ = write!(
+                        &mut key_buf,
+                        "{}.{expert_id}.gate_proj",
+                        meta.resolved_prefix
+                    );
+                    let e_gate = quant.input_hadamard(&key_buf)?.unwrap_or(0);
+                    key_buf.clear();
+                    let _ = write!(&mut key_buf, "{}.{expert_id}.up_proj", meta.resolved_prefix);
+                    let e_up = quant.input_hadamard(&key_buf)?.unwrap_or(0);
+                    key_buf.clear();
+                    let _ = write!(
+                        &mut key_buf,
+                        "{}.{expert_id}.down_proj",
+                        meta.resolved_prefix
+                    );
+                    let e_down = quant.input_hadamard(&key_buf)?.unwrap_or(0);
+                    require(
+                        e_gate == meta.gate_had && e_up == meta.up_had && e_down == meta.down_had,
+                        "routed MoE experts within a layer must share uniform input Hadamard transforms",
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let num_threads = std::thread::available_parallelism()
             .map_or(8, |n| (n.get() / ep_size.max(1)).clamp(1, 16))
             .min(count.max(1));
         let experts_per_chunk = count.div_ceil(num_threads).max(1);
         let num_chunks = count.div_ceil(experts_per_chunk);
-        let had_experts_per_chunk = num_experts.div_ceil(num_chunks.max(1));
-        let stride = layout.stride;
-        let base_expert = expert_ids.start;
-        let layout_ref = &layout;
-        let gu_half_packed = layout.gate_up_packed.len() / 2;
-        let gu_half_scales = layout.gate_up_scales.len() / 2;
+        let had_experts_per_chunk = meta.num_experts.div_ceil(num_chunks.max(1));
+        let stride = meta.layout.stride;
+        let layout_ref = &meta.layout;
+        let resolved_prefix_ref = meta.resolved_prefix.as_str();
+        let experts_prefix = meta.experts_prefix.as_str();
+        let is_compressed_tensors = meta.is_compressed_tensors;
+        let check_hadamard_all = validate_hadamard && meta.check_hadamard_all;
+        let gate_had = meta.gate_had;
+        let up_had = meta.up_had;
+        let down_had = meta.down_had;
+        let num_experts = meta.num_experts;
+        let gu_half_packed = layout_ref.gate_up_packed.len() / 2;
+        let gu_half_scales = layout_ref.gate_up_scales.len() / 2;
 
         std::thread::scope(|s| -> Result<()> {
             let mut handles = Vec::with_capacity(num_chunks);
             for chunk_idx in 0..num_chunks {
                 let local_start = chunk_idx * experts_per_chunk;
                 let chunk_count = (count - local_start).min(experts_per_chunk);
-                // SAFETY: `local_start * stride + chunk_count * stride <= bytes`, and chunks are disjoint.
+                let chunk_ids = &global_expert_ids[local_start..local_start + chunk_count];
+                // SAFETY: `local_start * stride + chunk_count * stride <= count * stride`, and chunks are disjoint.
                 let chunk_ptr = SendMutPtr(unsafe { dst_base_ptr.add(local_start * stride) });
                 let had_start = chunk_idx * had_experts_per_chunk;
                 let had_end = (had_start + had_experts_per_chunk).min(num_experts);
@@ -442,9 +521,7 @@ impl HostExpertStore {
                     } else {
                         vec![0u8; gu_half_scales.max(layout_ref.down_scales.len())]
                     };
-                    for i in 0..chunk_count {
-                        let local_id = local_start + i;
-                        let expert_id = base_expert + local_id;
+                    for (i, &expert_id) in chunk_ids.iter().enumerate() {
                         // SAFETY: `i < chunk_count`, so `pack_ptr..pack_ptr + stride` is exclusively owned by this thread.
                         let pack_ptr = unsafe { chunk_ptr.0.add(i * stride) };
                         // SAFETY: `down_scales.end <= stride` by `ExpertPackLayout`, and `pack_ptr` owns `stride` writable bytes.
@@ -696,12 +773,209 @@ impl HostExpertStore {
                     .map_err(|_| io::Error::other("HostExpertStore loader thread panicked"))??;
             }
             Ok(())
-        })?;
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_with_storage(
+        archive: &SafetensorsArchive,
+        experts_prefix: &str,
+        quant: &QuantScheme,
+        layout: ExpertPackLayout,
+        num_experts: usize,
+        ep_rank: usize,
+        ep_size: usize,
+        max_pinned_bytes: usize,
+        prefer_mapped: bool,
+        preallocated: Option<HostPackStorage>,
+    ) -> Result<Self> {
+        let meta = Self::resolve_experts_meta(
+            archive,
+            experts_prefix,
+            quant,
+            layout,
+            num_experts,
+            ep_rank,
+            ep_size,
+        )?;
+        let count = meta.expert_ids.len();
+        let bytes = meta
+            .layout
+            .stride
+            .checked_mul(count)
+            .ok_or_else(|| io::Error::other("expert store size overflow"))?;
+        require(
+            bytes <= max_pinned_bytes,
+            format!("expert store needs {bytes} pinned bytes, budget is {max_pinned_bytes}"),
+        )?;
+        let mut storage = match preallocated {
+            Some(pre) if pre.len_bytes() == bytes => pre,
+            _ => HostPackStorage::alloc_unzeroed(bytes, prefer_mapped),
+        };
+        let all_ids: Vec<usize> = meta.expert_ids.clone().collect();
+        // SAFETY: `storage` owns `count * meta.layout.stride == bytes` writable bytes.
+        unsafe {
+            Self::pack_experts_into_ptr(
+                archive,
+                &meta,
+                quant,
+                &all_ids,
+                storage.raw_mut_ptr(),
+                ep_size,
+                true,
+            )?;
+        }
         Ok(Self {
             storage: std::sync::Arc::new(storage),
-            layout,
-            expert_ids,
+            layout: meta.layout,
+            expert_ids: meta.expert_ids,
+            local_to_host_slot: None,
+            host_num_experts: count,
         })
+    }
+
+    /// Loads only the cold subset of this EP rank's experts (excluding `static_experts` that
+    /// are streamed directly into GPU VRAM), storing a compact `local_to_host_slot[le]` table.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_cold_with_meta(
+        archive: &SafetensorsArchive,
+        meta: &ResolvedExpertsMeta,
+        quant: &QuantScheme,
+        ep_size: usize,
+        local_to_host_slot: Vec<i32>,
+        cold_global_ids: &[usize],
+        prefer_mapped: bool,
+        preallocated: Option<HostPackStorage>,
+    ) -> Result<Self> {
+        let cold_count = cold_global_ids.len();
+        let bytes = meta
+            .layout
+            .stride
+            .checked_mul(cold_count)
+            .ok_or_else(|| io::Error::other("cold expert store size overflow"))?;
+        let mut storage = if cold_count == 0 {
+            HostPackStorage::Heap(Vec::new())
+        } else {
+            match preallocated {
+                Some(pre) if pre.len_bytes() == bytes => pre,
+                _ => HostPackStorage::alloc_unzeroed(bytes, prefer_mapped),
+            }
+        };
+        // SAFETY: `storage` owns `cold_count * meta.layout.stride == bytes` writable bytes.
+        unsafe {
+            Self::pack_experts_into_ptr(
+                archive,
+                meta,
+                quant,
+                cold_global_ids,
+                storage.raw_mut_ptr(),
+                ep_size,
+                true,
+            )?;
+        }
+        Ok(Self {
+            storage: std::sync::Arc::new(storage),
+            layout: meta.layout.clone(),
+            expert_ids: meta.expert_ids.clone(),
+            local_to_host_slot: Some(std::sync::Arc::from(local_to_host_slot)),
+            host_num_experts: cold_count,
+        })
+    }
+
+    /// Streams `static_experts` directly from `archive` into `dst_table` slots `0..static_experts.len()`
+    /// via `ws` staging buffers without retaining any duplicate copy in host RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stream_static_experts_to_vram_async(
+        archive: &SafetensorsArchive,
+        meta: &ResolvedExpertsMeta,
+        quant: &QuantScheme,
+        ep_size: usize,
+        static_experts: &[usize],
+        ws: &TieredMoeWorkspace,
+        dst_table: &DeviceExpertSlotTable,
+        stream: &crate::cuda::CudaStream,
+    ) -> crate::cuda::Result<()> {
+        if static_experts.is_empty() {
+            return Ok(());
+        }
+        let stride = meta.layout.stride;
+        let chunk_cap = ws.stage_capacity;
+        let mut fallback_buf: Vec<u8> = Vec::new();
+        for (chunk_idx, chunk) in static_experts.chunks(chunk_cap).enumerate() {
+            let chunk_start = chunk_idx * chunk_cap;
+            let n = chunk.len();
+            let total_bytes = n * stride;
+            let buf_idx = chunk_idx & 1;
+            let dst_slots: Vec<i32> = (chunk_start as i32..(chunk_start + n) as i32).collect();
+            if let Some(ref h_stage) = ws.h_stage_packs {
+                ws.compute_done_events[buf_idx].synchronize()?;
+                // SAFETY: `compute_done_events[buf_idx]` completed and `h_stage[buf_idx]` holds
+                // at least `chunk_cap * stride >= total_bytes` writable bytes.
+                unsafe {
+                    Self::pack_experts_into_ptr(
+                        archive,
+                        meta,
+                        quant,
+                        chunk,
+                        h_stage[buf_idx].host_ptr.cast::<u8>(),
+                        ep_size,
+                        false,
+                    )
+                    .map_err(|e| {
+                        crate::cuda::CudaError::with_detail(
+                            -1,
+                            "stream_static_experts_to_vram_async",
+                            e.to_string(),
+                        )
+                    })?;
+                    let pinned_src = std::slice::from_raw_parts(
+                        h_stage[buf_idx].host_ptr.cast::<u8>(),
+                        total_bytes,
+                    );
+                    ws.d_stage_packs[buf_idx].copy_from_host(pinned_src, stream)?;
+                }
+                ws.d_miss_victim_slots.copy_from_host(&dst_slots, stream)?;
+                dst_table.unpack_staged(
+                    stream,
+                    ws.d_stage_packs[buf_idx].addr(),
+                    ws.d_miss_victim_slots.addr(),
+                    n,
+                )?;
+                ws.compute_done_events[buf_idx].record(stream)?;
+            } else {
+                fallback_buf.resize(total_bytes, 0);
+                // SAFETY: `fallback_buf` has `total_bytes == n * stride` writable bytes.
+                unsafe {
+                    Self::pack_experts_into_ptr(
+                        archive,
+                        meta,
+                        quant,
+                        chunk,
+                        fallback_buf.as_mut_ptr(),
+                        ep_size,
+                        false,
+                    )
+                    .map_err(|e| {
+                        crate::cuda::CudaError::with_detail(
+                            -1,
+                            "stream_static_experts_to_vram_async",
+                            e.to_string(),
+                        )
+                    })?;
+                }
+                ws.d_stage_packs[0].copy_from_host(&fallback_buf, stream)?;
+                ws.d_miss_victim_slots.copy_from_host(&dst_slots, stream)?;
+                dst_table.unpack_staged(
+                    stream,
+                    ws.d_stage_packs[0].addr(),
+                    ws.d_miss_victim_slots.addr(),
+                    n,
+                )?;
+                // Must synchronize before `fallback_buf` is overwritten or dropped.
+                stream.synchronize()?;
+            }
+        }
+        Ok(())
     }
 
     /// Constructs a `HostExpertStore` directly from pre-packed contiguous expert slots.
@@ -744,6 +1018,8 @@ impl HostExpertStore {
             storage: std::sync::Arc::new(storage),
             layout,
             expert_ids,
+            local_to_host_slot: None,
+            host_num_experts: count,
         })
     }
 
@@ -762,18 +1038,47 @@ impl HostExpertStore {
     pub fn raw_packs_ptr(&self) -> *const u8 {
         self.storage.as_slice().as_ptr()
     }
+    pub fn local_to_host_slot(&self) -> Option<&[i32]> {
+        self.local_to_host_slot.as_deref()
+    }
+    pub fn host_num_experts(&self) -> usize {
+        self.host_num_experts
+    }
+    pub fn is_cold_only(&self) -> bool {
+        self.local_to_host_slot.is_some()
+    }
+
+    /// Maps `global_id` to its packed slot index in host storage (`0..host_num_experts`),
+    /// returning `None` if `global_id` is out of range or statically VRAM-resident only.
+    #[inline]
+    pub fn host_slot(&self, global_id: usize) -> Option<usize> {
+        if !self.expert_ids.contains(&global_id) {
+            return None;
+        }
+        let le = global_id - self.expert_ids.start;
+        let slot = match &self.local_to_host_slot {
+            Some(map) => {
+                let s = *map.get(le)?;
+                if s < 0 {
+                    return None;
+                }
+                s as usize
+            }
+            None => le,
+        };
+        (slot < self.host_num_experts).then_some(slot)
+    }
 
     /// Releases the host backing buffer once all local experts are permanently resident in VRAM.
     pub fn release_host_storage(&mut self) {
         self.storage = std::sync::Arc::new(HostPackStorage::Heap(Vec::new()));
+        self.host_num_experts = 0;
     }
 
     /// Read-only bytes, also suitable as a source for a synchronized H2D copy.
     pub fn expert_pack(&self, global_id: usize) -> Option<&[u8]> {
-        if !self.expert_ids.contains(&global_id) {
-            return None;
-        }
-        let offset = (global_id - self.expert_ids.start) * self.layout.stride;
+        let slot = self.host_slot(global_id)?;
+        let offset = slot * self.layout.stride;
         let slice = self.storage.as_slice();
         if offset.saturating_add(self.layout.stride) > slice.len() {
             return None;
@@ -979,14 +1284,17 @@ impl DeviceExpertSlotTable {
 
     /// Pulls `num_staged` experts directly from zero-copy mapped host memory (`mapped_packs_addr`)
     /// at `src_local_experts_addr` into `dst_slots_addr` on `stream`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pull_mapped(
         &self,
         stream: &crate::cuda::CudaStream,
         mapped_packs_addr: u64,
+        local_to_host_slot_addr: u64,
         src_local_experts_addr: u64,
         dst_slots_addr: u64,
         num_staged: usize,
         local_num_experts: usize,
+        host_num_experts: usize,
     ) -> crate::cuda::Result<()> {
         if num_staged == 0 {
             return Ok(());
@@ -998,6 +1306,7 @@ impl DeviceExpertSlotTable {
                 warp34_kernels::ffi::warp34_moe_pull_mapped_experts(
                     &ex,
                     mapped_packs_addr as *const core::ffi::c_void,
+                    local_to_host_slot_addr as *const i32,
                     src_local_experts_addr as *const i32,
                     dst_slots_addr as *const i32,
                     self.gate_up_packed.addr() as *mut u32,
@@ -1006,6 +1315,7 @@ impl DeviceExpertSlotTable {
                     self.down_scales.addr() as *mut core::ffi::c_void,
                     num_staged as i32,
                     local_num_experts as i32,
+                    host_num_experts as i32,
                     self.capacity as i32,
                     self.layout.stride,
                     self.layout.intermediate as i32,
@@ -1220,10 +1530,16 @@ pub struct HotExpertCache {
     pub d_slot_last_used: crate::cuda::DeviceBuffer,
     pub d_step_counter: crate::cuda::DeviceBuffer,
     pub d_expert_freq: crate::cuda::DeviceBuffer,
+    /// Optional device indirection table `d_local_to_host_slot[le]` mapping local expert index to
+    /// compact cold-only `HostExpertStore` slot (`-1` for permanently VRAM-resident static experts).
+    pub d_local_to_host_slot: Option<crate::cuda::DeviceBuffer>,
     pub(crate) bridge_runtime: Option<std::sync::Arc<crate::moe_cpu_bridge::Runtime>>,
     pub(crate) bridge_mailbox: Option<std::sync::Arc<crate::moe_cpu_bridge::Mailbox>>,
     pub ep_size: usize,
     pub k_static: usize,
+    /// Number of permanently VRAM-resident static slots (`0..k_static_pinned`) excluded from
+    /// `HostExpertStore` that must never be evicted.
+    pub k_static_pinned: usize,
     pub initial_slot_to_expert: Vec<i32>,
     pub adapted_slots_dirty: bool,
     pub device_lru_dirty: bool,
@@ -1275,10 +1591,12 @@ impl HotExpertCache {
             d_slot_last_used,
             d_step_counter,
             d_expert_freq,
+            d_local_to_host_slot: None,
             bridge_runtime: None,
             bridge_mailbox: None,
             ep_size: 1,
             k_static: k_hot,
+            k_static_pinned: 0,
             initial_slot_to_expert: Vec::new(),
             adapted_slots_dirty: false,
             device_lru_dirty: false,
@@ -1347,10 +1665,12 @@ impl HotExpertCache {
             d_slot_last_used,
             d_step_counter,
             d_expert_freq,
+            d_local_to_host_slot: None,
             bridge_runtime: None,
             bridge_mailbox: None,
             ep_size: 1,
             k_static: k_hot,
+            k_static_pinned: 0,
             initial_slot_to_expert: Vec::new(),
             adapted_slots_dirty: false,
             device_lru_dirty: false,
@@ -1367,6 +1687,36 @@ impl HotExpertCache {
     #[inline]
     pub fn has_cpu_bridge(&self) -> bool {
         self.bridge_mailbox.is_some()
+    }
+
+    /// Returns the device pointer to `d_local_to_host_slot[le]`, or null for identity indexing.
+    #[inline]
+    pub fn local_to_host_slot_dev_ptr(&self) -> *const i32 {
+        self.d_local_to_host_slot
+            .as_ref()
+            .map_or(core::ptr::null(), |b| b.addr() as *const i32)
+    }
+
+    pub(super) fn sync_local_to_host_slot_async(
+        &mut self,
+        store: &HostExpertStore,
+        stream: &crate::cuda::CudaStream,
+    ) -> crate::cuda::Result<()> {
+        if let Some(map) = store.local_to_host_slot() {
+            let bytes = core::mem::size_of_val(map);
+            let buf = crate::cuda::DeviceBuffer::alloc_on_stream(
+                self.slots.device_id,
+                bytes.max(4),
+                stream,
+            )?;
+            if !map.is_empty() {
+                buf.copy_from_host(map, stream)?;
+            }
+            self.d_local_to_host_slot = Some(buf);
+        } else {
+            self.d_local_to_host_slot = None;
+        }
+        Ok(())
     }
 
     /// Uploads the current host LRU metadata (`expert_to_slot`, `prefill_expert_to_slot`,
@@ -1462,6 +1812,71 @@ impl HotExpertCache {
                 stream,
             )?;
         }
+        self.sync_local_to_host_slot_async(store, stream)?;
+        self.upload_lru_metadata(stream)?;
+        self.device_lru_dirty = false;
+        Ok(())
+    }
+
+    /// Initializes LRU metadata for `chosen[0..k_hot]` when `chosen[0..static_count]` were
+    /// already streamed directly into VRAM slots `0..static_count` (and excluded from `store`),
+    /// uploading only the dynamic tail `chosen[static_count..k_hot]` from `store`.
+    pub(super) fn populate_initial_with_preloaded_static_async(
+        &mut self,
+        store: &HostExpertStore,
+        chosen: &[usize],
+        static_count: usize,
+        ws: &TieredMoeWorkspace,
+        stream: &crate::cuda::CudaStream,
+    ) -> crate::cuda::Result<()> {
+        let k_hot = self.slots.capacity;
+        if chosen.len() != k_hot
+            || static_count > k_hot
+            || chosen.iter().any(|id| !self.expert_ids.contains(id))
+        {
+            return Err(crate::cuda::CudaError::new(
+                -1,
+                "invalid chosen/static_count for HotExpertCache",
+            ));
+        }
+        self.initial_slot_to_expert = chosen.iter().map(|&ge| ge as i32).collect();
+        self.adapted_slots_dirty = false;
+        self.k_static = static_count;
+        self.k_static_pinned = static_count;
+        self.expert_to_slot.fill(-1);
+        self.expert_freq.fill(0);
+        for (slot, &ge) in chosen.iter().enumerate() {
+            let le = ge - self.expert_ids.start;
+            self.expert_to_slot[le] = slot as i32;
+            self.slot_to_expert[slot] = ge as i32;
+            self.expert_freq[le] = if slot == 0 {
+                16
+            } else if slot < 24 {
+                8
+            } else if slot < 56 {
+                5
+            } else if slot < 88 {
+                3
+            } else {
+                1
+            };
+            self.slot_last_used[slot] = (k_hot - slot) as u64;
+        }
+        self.step_clock = (k_hot as u64) + 40;
+
+        let chunk_cap = ws.stage_capacity;
+        for chunk_start in (static_count..k_hot).step_by(chunk_cap) {
+            let chunk_end = (chunk_start + chunk_cap).min(k_hot);
+            ws.stage_experts_to_slots(
+                0,
+                store,
+                &chosen[chunk_start..chunk_end],
+                &(chunk_start as i32..chunk_end as i32).collect::<Vec<_>>(),
+                &self.slots,
+                stream,
+            )?;
+        }
+        self.sync_local_to_host_slot_async(store, stream)?;
         self.upload_lru_metadata(stream)?;
         self.device_lru_dirty = false;
         Ok(())
@@ -1469,19 +1884,13 @@ impl HotExpertCache {
 
     #[inline]
     pub fn prefill_hot_limit(&self) -> usize {
-        if self.slots.capacity >= self.expert_ids.len() {
-            self.slots.capacity
-        } else if self.has_cpu_bridge() {
-            if self.k_static <= 1 {
-                self.slots.capacity
-            } else {
-                self.k_static
-            }
-        } else if self.slots.capacity > TIERED_MOE_GPU_LRU_TAIL_SLOTS {
-            self.slots.capacity - TIERED_MOE_GPU_LRU_TAIL_SLOTS
-        } else {
-            self.slots.capacity
-        }
+        compute_prefill_hot_limit(
+            self.slots.capacity,
+            self.expert_ids.len(),
+            self.has_cpu_bridge(),
+            self.k_static,
+            self.k_static_pinned,
+        )
     }
 
     pub fn sync_prefill_expert_to_slot(
@@ -1578,7 +1987,11 @@ impl HotExpertCache {
         stream.synchronize()?;
         self.step_clock = step_arr[0].saturating_add(1).max(1);
         let check_limit = if self.has_cpu_bridge() {
-            if self.k_static <= 1 { 0 } else { self.k_static }
+            if self.k_static <= 1 {
+                self.k_static_pinned
+            } else {
+                self.k_static.max(self.k_static_pinned)
+            }
         } else {
             self.prefill_hot_limit()
         }
@@ -1611,9 +2024,11 @@ impl HotExpertCache {
         let local_start = self.expert_ids.start;
         let mut restore_ges = Vec::new();
         let mut restore_slots = Vec::new();
-        for slot in 0..restore_limit {
+        for slot in self.k_static_pinned..restore_limit {
             let init_ge_i32 = self.initial_slot_to_expert[slot];
-            if self.slot_to_expert[slot] != init_ge_i32 {
+            if self.slot_to_expert[slot] != init_ge_i32
+                && store.expert_pack(init_ge_i32 as usize).is_some()
+            {
                 let old_ge_i32 = self.slot_to_expert[slot];
                 if old_ge_i32 >= 0 {
                     let old_ge = old_ge_i32 as usize;
@@ -1681,7 +2096,7 @@ pub struct TieredMoeWorkspace {
     pub stage_capacity: usize,
     pub max_tokens: usize,
     pub top_k: usize,
-    pub h_stage_packs: [MappedHostBuffer; 2],
+    pub h_stage_packs: Option<[MappedHostBuffer; 2]>,
     pub d_stage_packs: [crate::cuda::DeviceBuffer; 2],
     pub d_stage_src_local_experts: [crate::cuda::DeviceBuffer; 2],
     pub d_stage_slots: [crate::cuda::DeviceBuffer; 2],
@@ -1722,15 +2137,30 @@ impl TieredMoeWorkspace {
         max_tokens: usize,
         top_k: usize,
     ) -> crate::cuda::Result<Self> {
+        Self::new_with_host_staging(device_id, layout, stage_capacity, max_tokens, top_k, true)
+    }
+
+    pub fn new_with_host_staging(
+        device_id: i32,
+        layout: ExpertPackLayout,
+        stage_capacity: usize,
+        max_tokens: usize,
+        top_k: usize,
+        alloc_host_stage_packs: bool,
+    ) -> crate::cuda::Result<Self> {
         use crate::cuda::{CudaEvent, CudaStream, DeviceBuffer};
         let stage_cap = stage_capacity.max(1);
         let stage_bytes = stage_cap * layout.stride;
         let pairs = (max_tokens * top_k).max(1);
         let h2d_stream = CudaStream::new(device_id)?;
-        let h_stage_packs = [
-            MappedHostBuffer::alloc(stage_bytes)?,
-            MappedHostBuffer::alloc(stage_bytes)?,
-        ];
+        let h_stage_packs = if alloc_host_stage_packs {
+            Some([
+                MappedHostBuffer::alloc(stage_bytes)?,
+                MappedHostBuffer::alloc(stage_bytes)?,
+            ])
+        } else {
+            None
+        };
         let d_stage_packs = [
             DeviceBuffer::alloc_on_stream(device_id, stage_bytes, &h2d_stream)?,
             DeviceBuffer::alloc_on_stream(device_id, stage_bytes, &h2d_stream)?,
@@ -1874,6 +2304,19 @@ impl TieredMoeWorkspace {
         })
     }
 
+    /// Lazily allocates `h_stage_packs` when a workspace initialized without host staging
+    /// later requires pageable-to-pinned H2D staging (e.g., partial-residency MTP fallback).
+    pub fn ensure_host_stage_packs(&mut self) -> crate::cuda::Result<()> {
+        if self.h_stage_packs.is_none() {
+            let stage_bytes = self.stage_capacity * self.layout.stride;
+            self.h_stage_packs = Some([
+                MappedHostBuffer::alloc(stage_bytes)?,
+                MappedHostBuffer::alloc(stage_bytes)?,
+            ]);
+        }
+        Ok(())
+    }
+
     /// Copies `global_expert_ids` into pinned `h_stage_packs[buf_idx]`, DMAs them to
     /// `d_stage_packs[buf_idx]`, and scatters them into `dst_table` at `dst_slots`.
     pub fn stage_experts_to_slots(
@@ -1894,47 +2337,83 @@ impl TieredMoeWorkspace {
         let stride = store.layout().stride;
         assert!(stride <= self.layout.stride);
         if store.mapped_dev_ptr() != 0 {
-            let start = store.expert_ids().start;
-            let local_ids: Vec<i32> = global_expert_ids
+            let host_slots: Vec<i32> = global_expert_ids
                 .iter()
-                .map(|&ge| (ge - start) as i32)
-                .collect();
-            self.d_stage_src_local_experts[buf_idx].copy_from_host(&local_ids, stream)?;
+                .map(|&ge| {
+                    store.host_slot(ge).map(|s| s as i32).ok_or_else(|| {
+                        crate::cuda::CudaError::with_detail(
+                            -1,
+                            "stage_experts_to_slots",
+                            format!("expert {ge} not present in HostExpertStore"),
+                        )
+                    })
+                })
+                .collect::<crate::cuda::Result<Vec<_>>>()?;
+            let host_count = store.host_num_experts();
+            self.d_stage_src_local_experts[buf_idx].copy_from_host(&host_slots, stream)?;
             self.d_miss_victim_slots.copy_from_host(dst_slots, stream)?;
             dst_table.pull_mapped(
                 stream,
                 store.mapped_dev_ptr(),
+                0,
                 self.d_stage_src_local_experts[buf_idx].addr(),
                 self.d_miss_victim_slots.addr(),
                 n,
-                store.expert_ids().len(),
+                host_count,
+                host_count,
             )?;
             return self.compute_done_events[buf_idx].record(stream);
         }
-        self.compute_done_events[buf_idx].synchronize()?;
         let total_bytes = n * stride;
-        // SAFETY: caller ensures previous DMA from `h_stage_packs[buf_idx]` has completed.
-        let pinned_dst = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.h_stage_packs[buf_idx].host_ptr.cast::<u8>(),
-                total_bytes,
-            )
-        };
-        for (i, &ge) in global_expert_ids.iter().enumerate() {
-            let src = store
-                .expert_pack(ge)
-                .expect("expert not owned by local HostExpertStore");
-            pinned_dst[i * stride..(i + 1) * stride].copy_from_slice(src);
+        if let Some(ref h_stage) = self.h_stage_packs {
+            self.compute_done_events[buf_idx].synchronize()?;
+            // SAFETY: caller ensures previous DMA from `h_stage[buf_idx]` has completed.
+            let pinned_dst = unsafe {
+                std::slice::from_raw_parts_mut(h_stage[buf_idx].host_ptr.cast::<u8>(), total_bytes)
+            };
+            for (i, &ge) in global_expert_ids.iter().enumerate() {
+                let src = store.expert_pack(ge).ok_or_else(|| {
+                    crate::cuda::CudaError::with_detail(
+                        -1,
+                        "stage_experts_to_slots",
+                        format!("expert {ge} not present in HostExpertStore"),
+                    )
+                })?;
+                pinned_dst[i * stride..(i + 1) * stride].copy_from_slice(src);
+            }
+            self.d_stage_packs[buf_idx].copy_from_host(pinned_dst, stream)?;
+            self.d_miss_victim_slots.copy_from_host(dst_slots, stream)?;
+            dst_table.unpack_staged(
+                stream,
+                self.d_stage_packs[buf_idx].addr(),
+                self.d_miss_victim_slots.addr(),
+                n,
+            )?;
+            self.compute_done_events[buf_idx].record(stream)
+        } else {
+            let mut tmp = vec![0u8; total_bytes];
+            for (i, &ge) in global_expert_ids.iter().enumerate() {
+                let src = store.expert_pack(ge).ok_or_else(|| {
+                    crate::cuda::CudaError::with_detail(
+                        -1,
+                        "stage_experts_to_slots",
+                        format!("expert {ge} not present in HostExpertStore"),
+                    )
+                })?;
+                tmp[i * stride..(i + 1) * stride].copy_from_slice(src);
+            }
+            self.d_stage_packs[buf_idx].copy_from_host(&tmp, stream)?;
+            self.d_miss_victim_slots.copy_from_host(dst_slots, stream)?;
+            dst_table.unpack_staged(
+                stream,
+                self.d_stage_packs[buf_idx].addr(),
+                self.d_miss_victim_slots.addr(),
+                n,
+            )?;
+            // Must synchronize before pageable `tmp` is dropped.
+            stream.synchronize()?;
+            self.compute_done_events[buf_idx].record(stream)
         }
-        self.d_stage_packs[buf_idx].copy_from_host(pinned_dst, stream)?;
-        self.d_miss_victim_slots.copy_from_host(dst_slots, stream)?;
-        dst_table.unpack_staged(
-            stream,
-            self.d_stage_packs[buf_idx].addr(),
-            self.d_miss_victim_slots.addr(),
-            n,
-        )?;
-        self.compute_done_events[buf_idx].record(stream)
     }
 
     /// Enqueues asynchronous H2D DMA of `global_expert_ids` into `d_stage_packs[buf_idx]`
@@ -1963,15 +2442,30 @@ impl TieredMoeWorkspace {
             );
             let mut i = 0;
             while i < n {
+                let ge = global_expert_ids[i];
+                let base_host_slot = store.host_slot(ge).ok_or_else(|| {
+                    crate::cuda::CudaError::with_detail(
+                        -1,
+                        "stage_experts_h2d_dma",
+                        format!("expert {ge} not present in HostExpertStore"),
+                    )
+                })?;
                 let mut run_len = 1;
                 while i + run_len < n
-                    && global_expert_ids[i + run_len] == global_expert_ids[i] + run_len
+                    && store.host_slot(global_expert_ids[i + run_len])
+                        == Some(base_host_slot + run_len)
                 {
                     run_len += 1;
                 }
                 let src_ptr = store
-                    .expert_pack(global_expert_ids[i])
-                    .expect("expert not owned by local HostExpertStore")
+                    .expert_pack(ge)
+                    .ok_or_else(|| {
+                        crate::cuda::CudaError::with_detail(
+                            -1,
+                            "stage_experts_h2d_dma",
+                            format!("expert {ge} not present in HostExpertStore"),
+                        )
+                    })?
                     .as_ptr();
                 let dst_addr = self.d_stage_packs[buf_idx].addr() + ((i * stride) as u64);
                 crate::cuda::check_rc(
@@ -1990,22 +2484,40 @@ impl TieredMoeWorkspace {
             }
             return Ok(());
         }
-        self.compute_done_events[buf_idx].synchronize()?;
         let total_bytes = n * stride;
-        // SAFETY: caller ensures previous DMA from `h_stage_packs[buf_idx]` has completed.
-        let pinned_dst = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.h_stage_packs[buf_idx].host_ptr.cast::<u8>(),
-                total_bytes,
-            )
-        };
-        for (i, &ge) in global_expert_ids.iter().enumerate() {
-            let src = store
-                .expert_pack(ge)
-                .expect("expert not owned by local HostExpertStore");
-            pinned_dst[i * stride..(i + 1) * stride].copy_from_slice(src);
+        if let Some(ref h_stage) = self.h_stage_packs {
+            self.compute_done_events[buf_idx].synchronize()?;
+            // SAFETY: caller ensures previous DMA from `h_stage[buf_idx]` has completed.
+            let pinned_dst = unsafe {
+                std::slice::from_raw_parts_mut(h_stage[buf_idx].host_ptr.cast::<u8>(), total_bytes)
+            };
+            for (i, &ge) in global_expert_ids.iter().enumerate() {
+                let src = store.expert_pack(ge).ok_or_else(|| {
+                    crate::cuda::CudaError::with_detail(
+                        -1,
+                        "stage_experts_h2d_dma",
+                        format!("expert {ge} not present in HostExpertStore"),
+                    )
+                })?;
+                pinned_dst[i * stride..(i + 1) * stride].copy_from_slice(src);
+            }
+            self.d_stage_packs[buf_idx].copy_from_host(pinned_dst, h2d_stream)?;
+            self.d_stage_slots[buf_idx].copy_from_host(dst_slots, h2d_stream)
+        } else {
+            let mut tmp = vec![0u8; total_bytes];
+            for (i, &ge) in global_expert_ids.iter().enumerate() {
+                let src = store.expert_pack(ge).ok_or_else(|| {
+                    crate::cuda::CudaError::with_detail(
+                        -1,
+                        "stage_experts_h2d_dma",
+                        format!("expert {ge} not present in HostExpertStore"),
+                    )
+                })?;
+                tmp[i * stride..(i + 1) * stride].copy_from_slice(src);
+            }
+            self.d_stage_packs[buf_idx].copy_from_host(&tmp, h2d_stream)?;
+            self.d_stage_slots[buf_idx].copy_from_host(dst_slots, h2d_stream)?;
+            h2d_stream.synchronize()
         }
-        self.d_stage_packs[buf_idx].copy_from_host(pinned_dst, h2d_stream)?;
-        self.d_stage_slots[buf_idx].copy_from_host(dst_slots, h2d_stream)
     }
 }

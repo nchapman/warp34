@@ -132,7 +132,9 @@ impl TieredMoeEngine {
         if let Some(ref mailbox) = cache.bridge_mailbox
             && num_tokens <= TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS
             && top_k <= TIERED_MOE_CPU_BRIDGE_MAX_TOP_K
-            && (cache.ep_size <= 1 || num_tokens >= 2)
+            && (cache.ep_size <= 1
+                || num_tokens >= 2
+                || cache.slots.capacity.saturating_sub(cache.k_static_pinned) < num_tokens * top_k)
         {
             if cache.k_static < k_hot && store.mapped_dev_ptr() != 0 {
                 cache.device_lru_dirty = true;
@@ -174,6 +176,7 @@ impl TieredMoeEngine {
                 miss_victim_slots: ws.d_miss_victim_slots.addr() as *mut i32,
                 num_misses_buf: ws.d_num_misses.addr() as *mut i32,
                 mapped_host_packs: store.mapped_dev_ptr() as *const core::ffi::c_void,
+                local_to_host_slot: cache.local_to_host_slot_dev_ptr(),
                 gate_up_packed_base: cache.slots.gate_up_packed.addr() as *mut u32,
                 gate_up_scales_base: cache.slots.gate_up_scales.addr() as *mut core::ffi::c_void,
                 down_packed_base: cache.slots.down_packed.addr() as *mut u32,
@@ -205,7 +208,7 @@ impl TieredMoeEngine {
                 group_size: store.layout().group_size as i32,
                 bits: store.layout().bits as i32,
                 gpu_share_frac: gpu_share,
-                reserved: 0,
+                host_num_experts: store.host_num_experts() as i32,
             };
             crate::cuda::check_rc(
                 // SAFETY: device pointers and capacities are owned and validated by `cache` and `ws`.
@@ -291,6 +294,7 @@ impl TieredMoeEngine {
                     ws.d_miss_victim_slots.addr() as *mut i32,
                     ws.d_num_misses.addr() as *mut i32,
                     store.mapped_dev_ptr() as *const core::ffi::c_void,
+                    cache.local_to_host_slot_dev_ptr(),
                     cache.slots.gate_up_packed.addr() as *mut u32,
                     cache.slots.gate_up_scales.addr() as *mut core::ffi::c_void,
                     cache.slots.down_packed.addr() as *mut u32,
@@ -298,6 +302,8 @@ impl TieredMoeEngine {
                     total_pairs as i32,
                     cache.expert_ids.start as i32,
                     cache.expert_ids.len() as i32,
+                    store.host_num_experts() as i32,
+                    cache.k_static_pinned as i32,
                     k_hot as i32,
                     max_misses as i32,
                     store.layout().stride,
@@ -393,7 +399,9 @@ impl TieredMoeEngine {
             cache.prefill_hot_limit()
         } else {
             cache.slots.capacity
-        };
+        }
+        .max(cache.k_static_pinned)
+        .min(cache.slots.capacity);
         let mut seen_local = vec![false; local_len];
         let mut active_local: Vec<usize> = Vec::new();
         let mut hits_in_step: Vec<usize> = Vec::new();
@@ -426,24 +434,27 @@ impl TieredMoeEngine {
             }
         }
 
+        let evictable_slots = cache.slots.capacity.saturating_sub(cache.k_static_pinned);
+        let active_dynamic_hits = hits_in_step
+            .iter()
+            .filter(|&&ge| (cache.slot_of(ge).unwrap() as usize) >= cache.k_static_pinned)
+            .count();
+        let fits_gpu_lru = active_local.len() <= cache.slots.capacity
+            && active_dynamic_hits + misses_in_step.len() <= evictable_slots
+            && misses_in_step.len() <= ws.stage_capacity;
         let effective_mode = if cache.has_cpu_bridge() {
             MoeOffloadMode::StreamedPrefill
         } else {
             match mode {
                 MoeOffloadMode::Auto => {
-                    if num_tokens <= TIERED_MOE_AUTO_GPU_LRU_MAX_TOKENS
-                        && active_local.len() <= cache.slots.capacity
-                        && misses_in_step.len() <= ws.stage_capacity
-                    {
+                    if num_tokens <= TIERED_MOE_AUTO_GPU_LRU_MAX_TOKENS && fits_gpu_lru {
                         MoeOffloadMode::GpuLru
                     } else {
                         MoeOffloadMode::StreamedPrefill
                     }
                 }
                 MoeOffloadMode::GpuLru => {
-                    if active_local.len() <= cache.slots.capacity
-                        && misses_in_step.len() <= ws.stage_capacity
-                    {
+                    if fits_gpu_lru {
                         MoeOffloadMode::GpuLru
                     } else {
                         MoeOffloadMode::StreamedPrefill
@@ -480,15 +491,17 @@ impl TieredMoeEngine {
         match effective_mode {
             MoeOffloadMode::GpuLru => {
                 if !misses_in_step.is_empty() {
+                    let min_evict = cache.k_static_pinned;
                     let lru_start = cache
                         .slots
                         .capacity
-                        .saturating_sub(TIERED_MOE_GPU_LRU_TAIL_SLOTS);
+                        .saturating_sub(TIERED_MOE_GPU_LRU_TAIL_SLOTS)
+                        .max(min_evict);
                     let mut victim_slots = Vec::with_capacity(misses_in_step.len());
                     for &ge in &misses_in_step {
                         // Choose the non-active slot with the smallest `slot_last_used` timestamp,
-                        // preferring `lru_start..k_hot` and spilling to `0..lru_start` if every
-                        // tail slot is already active in this step.
+                        // preferring `lru_start..k_hot` and spilling to `min_evict..lru_start` if every
+                        // tail slot is already active in this step (never evicting `0..min_evict`).
                         let victim_slot = cache
                             .slot_last_used
                             .iter()
@@ -497,13 +510,14 @@ impl TieredMoeEngine {
                             .filter(|&(s, _)| !active_slot[s])
                             .min_by_key(|&(_, &ts)| ts)
                             .or_else(|| {
-                                cache.slot_last_used[..lru_start]
+                                cache.slot_last_used[min_evict..lru_start]
                                     .iter()
                                     .enumerate()
+                                    .map(|(off, ts)| (min_evict + off, ts))
                                     .filter(|&(s, _)| !active_slot[s])
                                     .min_by_key(|&(_, &ts)| ts)
                             })
-                            .expect("active_local.len() <= cache.slots.capacity guarantees an inactive slot")
+                            .expect("fits_gpu_lru guarantees an inactive evictable slot")
                             .0;
                         let old_ge = cache.slot_to_expert[victim_slot];
                         if old_ge >= 0 {
@@ -601,6 +615,7 @@ impl TieredMoeEngine {
                 // so multi-chunk long-context prefills (`code-context-r64`, 2048-tok chunks) do not
                 // overwrite the hot decode cache with high-`expert_freq` prompt-only experts.
                 let dynamic_short_adapt = cache.k_static <= 1
+                    && cache.k_static_pinned == 0
                     && cache.slots.capacity >= 64
                     && (32..TIERED_MOE_LONG_PROMPT_ADAPT_MIN_TOKENS).contains(&num_tokens);
                 let want_freq_stats = use_cpu_bridge
@@ -821,12 +836,14 @@ impl TieredMoeEngine {
                     // from `gpu_misses` that are >= 3x more frequent in this prompt than the
                     // lowest-frequency resident tail slots, unpacking them directly from
                     // `ws.d_stage_packs[0]` during Chunk 0 at zero extra PCIe DMA cost.
+                    let victim_start = adapt_end.saturating_sub(24).max(cache.k_static_pinned);
                     if !dynamic_short_adapt
                         && num_tokens >= TIERED_MOE_LONG_PROMPT_ADAPT_MIN_TOKENS
                         && adapt_end >= 64
+                        && victim_start < adapt_end
                         && !gpu_misses.is_empty()
                     {
-                        let victim_range = (adapt_end - 24)..adapt_end;
+                        let victim_range = victim_start..adapt_end;
                         let mut victim_cands: Vec<(usize, u64, usize)> = victim_range
                             .map(|slot| {
                                 let ge_i32 = cache.slot_to_expert[slot];
@@ -1208,10 +1225,11 @@ impl TieredMoeEngine {
         num_tokens: usize,
         top_k: usize,
     ) -> bool {
+        let evictable_slots = cache.slots.capacity.saturating_sub(cache.k_static_pinned);
         cache.slots.capacity >= cache.expert_ids.len()
             || (!cache.has_cpu_bridge()
                 && num_tokens <= TIERED_MOE_GPU_LRU_MAX_DECODE_TOKENS
-                && num_tokens * top_k <= cache.slots.capacity
+                && num_tokens * top_k <= evictable_slots
                 && store.mapped_dev_ptr() != 0)
             || (num_tokens <= TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS
                 && top_k <= TIERED_MOE_CPU_BRIDGE_MAX_TOP_K
@@ -1569,7 +1587,7 @@ impl RankTieredMoe {
                 e.to_string(),
             )
         })?;
-        let mut ws = TieredMoeWorkspace::new(
+        let ws = TieredMoeWorkspace::new(
             device_id,
             base_layout.clone(),
             stage_capacity,
@@ -1606,20 +1624,46 @@ impl RankTieredMoe {
         } else {
             vec![k_hot; cfg.num_hidden_layers]
         };
+        let cpu_bridge_enabled = !fully_resident
+            && k_hot >= TIERED_MOE_CPU_BRIDGE_MIN_HOT_EXPERTS
+            && HotExpertCache::auto_cpu_bridge_preferred();
         let mut slab_pool = host_store::PinnedSlabPool::new(cfg.num_hidden_layers.max(1));
         for (layer_id, &layer_k_hot) in layer_k_hots.iter().enumerate() {
-            let layer_fully_resident = layer_k_hot >= local_experts;
             let prefix = format!("model.layers.{layer_id}.mlp.experts");
             let layer_layout = cfg
                 .layer_moe_expert_pack_layout(layer_id)
                 .unwrap_or_else(|| base_layout.clone());
+            let meta = HostExpertStore::resolve_experts_meta(
+                archive,
+                &prefix,
+                &cfg.quant,
+                layer_layout,
+                cfg.num_experts,
+                ep_rank,
+                ep_size,
+            )
+            .map_err(|e| {
+                crate::cuda::CudaError::with_detail(-1, "HostExpertStore::load", e.to_string())
+            })?;
+            let chosen: Vec<usize> = rankings
+                .as_ref()
+                .and_then(|r| r.select_for_layer(layer_id, meta.expert_ids.clone(), layer_k_hot))
+                .unwrap_or_else(|| meta.expert_ids.clone().take(layer_k_hot).collect());
+            let k_static = plan_static_vram_experts(
+                layer_k_hot,
+                local_experts,
+                cpu_bridge_enabled && meta.layout.supports_cpu_bridge(),
+            );
+            let (local_to_host_slot, cold_global_ids) =
+                build_cold_host_slot_map(meta.expert_ids.clone(), &chosen[..k_static]);
             let remaining_layers = cfg.num_hidden_layers - layer_id;
-            let preallocated = if layer_fully_resident {
+            let preallocated = if cold_global_ids.is_empty() {
                 None
             } else {
-                let bytes = layer_layout
+                let bytes = meta
+                    .layout
                     .stride
-                    .checked_mul(local_experts)
+                    .checked_mul(cold_global_ids.len())
                     .ok_or_else(|| {
                         crate::cuda::CudaError::new(-1, "tiered MoE layer size overflow")
                     })?;
@@ -1635,16 +1679,14 @@ impl RankTieredMoe {
                         })?,
                 )
             };
-            let mut store = HostExpertStore::load_with_storage(
+            let store = HostExpertStore::load_cold_with_meta(
                 archive,
-                &prefix,
+                &meta,
                 &cfg.quant,
-                layer_layout,
-                cfg.num_experts,
-                ep_rank,
                 ep_size,
-                usize::MAX,
-                !layer_fully_resident,
+                local_to_host_slot,
+                &cold_global_ids,
+                !cold_global_ids.is_empty(),
                 preallocated,
             )
             .map_err(|e| {
@@ -1657,14 +1699,19 @@ impl RankTieredMoe {
                 store.layout().clone(),
                 stream,
             )?;
-            let initial = rankings
-                .as_ref()
-                .and_then(|r| r.select_for_layer(layer_id, store.expert_ids(), layer_k_hot));
-            cache.populate_initial_async(&store, initial.as_deref(), &mut ws, stream)?;
-            if layer_fully_resident {
-                stream.synchronize()?;
-                store.release_host_storage();
-            }
+            HostExpertStore::stream_static_experts_to_vram_async(
+                archive,
+                &meta,
+                &cfg.quant,
+                ep_size,
+                &chosen[..k_static],
+                &ws,
+                &cache.slots,
+                stream,
+            )?;
+            cache.populate_initial_with_preloaded_static_async(
+                &store, &chosen, k_static, &ws, stream,
+            )?;
             stores.push(store);
             caches.push(cache);
         }
@@ -1680,21 +1727,14 @@ impl RankTieredMoe {
         let eff_dp = dp_size.max(1);
         let global_cpu_rank = dp_rank.min(eff_dp - 1) * ep_size.max(1) + ep_rank;
         let global_cpu_ranks = eff_dp * ep_size.max(1);
-        if !fully_resident
-            && k_hot >= TIERED_MOE_CPU_BRIDGE_MIN_HOT_EXPERTS
-            && HotExpertCache::auto_cpu_bridge_preferred()
-        {
+        if cpu_bridge_enabled {
             let mut bridge_runtime = None;
             for (store, cache) in stores.iter().zip(&mut caches) {
                 let ck_hot = cache.slots.capacity;
                 if ck_hot >= store.expert_ids().len() || !store.layout().supports_cpu_bridge() {
                     continue;
                 }
-                let k_static = if ck_hot >= crate::model::TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS {
-                    1
-                } else {
-                    ck_hot
-                };
+                let k_static = cache.k_static.max(cache.k_static_pinned);
                 if bridge_runtime.is_none() {
                     bridge_runtime = Some(crate::moe_cpu_bridge::Runtime::new_for_ep(
                         stream,
@@ -1862,7 +1902,11 @@ impl RankTieredMoe {
                     c.step_clock = step_val.saturating_add(1).max(1);
                 }
                 let check_limit = if c.has_cpu_bridge() {
-                    if c.k_static <= 1 { 0 } else { c.k_static }
+                    if c.k_static <= 1 {
+                        c.k_static_pinned
+                    } else {
+                        c.k_static.max(c.k_static_pinned)
+                    }
                 } else {
                     c.prefill_hot_limit()
                 }

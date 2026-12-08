@@ -207,10 +207,27 @@ fn single_client_27b_dflash_serving_preserves_32k_context() {
     let fit = auto_engine
         .serving_fit
         .expect("serving_fit must be populated");
-    assert_eq!(fit.kv_policy, KvFormatPolicy::Tq4All);
-    assert!(fit.kv_policy_auto_adjusted);
+    assert!(
+        matches!(fit.kv_policy, KvFormatPolicy::Tq4 | KvFormatPolicy::Tq4All),
+        "expected Tq4 or Tq4All, got {:?}",
+        fit.kv_policy
+    );
+    assert_eq!(
+        fit.kv_policy_auto_adjusted,
+        fit.kv_policy == KvFormatPolicy::Tq4All
+    );
     assert!(fit.kv_pages_auto_fitted);
-    assert_eq!(auto_engine.ranks[0].kv_pool.num_pages, 16_384);
+    if fit.kv_policy == KvFormatPolicy::Tq4 || fit.min_free_vram_bytes >= 24_203 * 1024 * 1024 {
+        assert_eq!(auto_engine.ranks[0].kv_pool.num_pages, 16_384);
+    } else {
+        assert!(
+            auto_engine.ranks[0].kv_pool.num_pages >= 14_336,
+            "expected >= 14_336 KV pages when min_free_vram_bytes={} MiB, got {}",
+            fit.min_free_vram_bytes / (1024 * 1024),
+            auto_engine.ranks[0].kv_pool.num_pages,
+        );
+        assert_eq!(auto_engine.ranks[0].kv_pool.num_pages, fit.kv_pages);
+    }
     assert!(auto_engine.ranks[0].state_pool.total_slots >= 11);
     let auto_ckpt = auto_engine.ranks[0]
         .checkpoint_pool

@@ -1024,6 +1024,7 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             (buf_c + 1792) as *mut i32,
             (buf_c + 2048) as *mut i32,
             buf_a as *const c_void,
+            core::ptr::null(),
             buf_b as *mut u32,
             (buf_b + 16384) as *mut c_void,
             (buf_b + 32768) as *mut u32,
@@ -1031,6 +1032,8 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             1,
             0,
             16,
+            16,
+            0,
             8,
             1,
             28672,
@@ -1090,6 +1093,7 @@ pub(super) fn warmup_vision_moe_and_qwen4(
         miss_victim_slots: (hybrid_state + 2048) as *mut i32,
         num_misses_buf: (hybrid_state + 2304) as *mut i32,
         mapped_host_packs: core::ptr::null(),
+        local_to_host_slot: core::ptr::null(),
         gate_up_packed_base: buf_b as *mut u32,
         gate_up_scales_base: (buf_b + 16384) as *mut c_void,
         down_packed_base: (buf_b + 32768) as *mut u32,
@@ -1109,7 +1113,7 @@ pub(super) fn warmup_vision_moe_and_qwen4(
         group_size: 128,
         bits: 4,
         gpu_share_frac: 0.0,
-        reserved: 0,
+        host_num_experts: 16,
     };
     warmup_ffi!(
         ffi::warp34_moe_hybrid_submit_and_pull(&ex_ws, &hybrid_desc),

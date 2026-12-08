@@ -975,18 +975,20 @@ int warp34_moe_unpack_staged_experts(const warp34_exec* ex, const void* staged_p
                                   size_t pack_stride_bytes, int n_interm, int k_hidden,
                                   int group_size, int bits);
 int warp34_moe_pull_mapped_experts(const warp34_exec* ex, const void* mapped_host_packs,
+                                const int32_t* local_to_host_slot,
                                 const int32_t* src_local_experts, const int32_t* dst_slots,
                                 uint32_t* gate_up_packed_base, void* gate_up_scales_base,
                                 uint32_t* down_packed_base, void* down_scales_base,
-                                int num_staged, int local_num_experts, int dst_capacity,
-                                size_t pack_stride_bytes, int n_interm, int k_hidden,
-                                int group_size, int bits);
+                                int num_staged, int local_num_experts, int host_num_experts,
+                                int dst_capacity, size_t pack_stride_bytes, int n_interm,
+                                int k_hidden, int group_size, int bits);
 int warp34_moe_pull_mapped_experts_with_count(
-    const warp34_exec* ex, const void* mapped_host_packs, const int32_t* src_local_experts,
-    const int32_t* dst_slots, const int32_t* num_staged_buf, uint32_t* gate_up_packed_base,
-    void* gate_up_scales_base, uint32_t* down_packed_base, void* down_scales_base,
-    int max_staged, int local_num_experts, int dst_capacity, size_t pack_stride_bytes,
-    int n_interm, int k_hidden, int group_size, int bits);
+    const warp34_exec* ex, const void* mapped_host_packs, const int32_t* local_to_host_slot,
+    const int32_t* src_local_experts, const int32_t* dst_slots, const int32_t* num_staged_buf,
+    uint32_t* gate_up_packed_base, void* gate_up_scales_base, uint32_t* down_packed_base,
+    void* down_scales_base, int max_staged, int local_num_experts, int host_num_experts,
+    int dst_capacity, size_t pack_stride_bytes, int n_interm, int k_hidden, int group_size,
+    int bits);
 int warp34_moe_remap_topk_ids_i32(const warp34_exec* ex, const int32_t* global_topk_ids,
                                const int32_t* expert_to_slot, int32_t* remapped_topk_ids,
                                int total_pairs, int global_expert_offset,
@@ -1002,11 +1004,12 @@ int warp34_moe_gpu_lru_update_and_pull(
     int32_t* slot_to_expert, uint64_t* slot_last_used, uint64_t* step_counter,
     int32_t* remapped_topk_ids, int32_t* miss_local_experts,
     int32_t* miss_victim_slots, int32_t* num_misses_buf,
-    const void* mapped_host_packs, uint32_t* gate_up_packed_base,
-    void* gate_up_scales_base, uint32_t* down_packed_base,
+    const void* mapped_host_packs, const int32_t* local_to_host_slot,
+    uint32_t* gate_up_packed_base, void* gate_up_scales_base, uint32_t* down_packed_base,
     void* down_scales_base, int total_pairs, int global_expert_offset,
-    int local_num_experts, int k_hot, int max_misses,
-    size_t pack_stride_bytes, int n_interm, int k_hidden, int group_size, int bits);
+    int local_num_experts, int host_num_experts, int k_static_pinned, int k_hot,
+    int max_misses, size_t pack_stride_bytes, int n_interm, int k_hidden, int group_size,
+    int bits);
 
 typedef struct {
     void*          d_req_slot;
@@ -1024,6 +1027,7 @@ typedef struct {
     int32_t*       miss_victim_slots;
     int32_t*       num_misses_buf;
     const void*    mapped_host_packs;
+    const int32_t* local_to_host_slot;
     uint32_t*      gate_up_packed_base;
     void*          gate_up_scales_base;
     uint32_t*      down_packed_base;
@@ -1043,10 +1047,10 @@ typedef struct {
     int32_t        group_size;
     int32_t        bits;
     float          gpu_share_frac;
-    int32_t        reserved;
+    int32_t        host_num_experts;
 } warp34_moe_hybrid_desc;
 
-static_assert(sizeof(warp34_moe_hybrid_desc) == 232, "warp34_moe_hybrid_desc ABI size mismatch");
+static_assert(sizeof(warp34_moe_hybrid_desc) == 240, "warp34_moe_hybrid_desc ABI size mismatch");
 
 int warp34_moe_hybrid_submit_and_pull(
     const warp34_exec* ex, const warp34_moe_hybrid_desc* desc);

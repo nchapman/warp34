@@ -3,7 +3,12 @@
 use super::*;
 
 #[cfg(feature = "cuda")]
-pub(super) type SharedVocabHost = std::sync::OnceLock<Result<Vec<u16>>>;
+#[derive(Default)]
+pub(super) struct SharedVocabHost {
+    pub(super) host_f16: std::sync::OnceLock<Result<Vec<u16>>>,
+    pub(super) mapped_embed:
+        std::sync::OnceLock<Result<std::sync::Arc<crate::cuda::MappedHostBuffer>>>,
+}
 
 pub use crate::lora::LoraCapacityReserve;
 

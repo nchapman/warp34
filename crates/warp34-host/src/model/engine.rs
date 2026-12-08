@@ -646,7 +646,7 @@ impl Qwen3_5Engine {
                     .is_some());
 
         let rank_capacity = capacity;
-        let shared_vocab: SharedVocabHost = std::sync::OnceLock::new();
+        let shared_vocab = SharedVocabHost::default();
         let shared_vocab_ref = Some(&shared_vocab);
         let archive_ref = &archive;
         let cfg_ref = &cfg;

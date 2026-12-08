@@ -191,6 +191,43 @@ pub fn parse_available_host_ram(
     usize::try_from(avail).ok()
 }
 
+/// Pure parser for Linux `/proc/meminfo` (`MemTotal:`) + cgroup v2/v1 (`memory.max` / `memory.limit_in_bytes`).
+///
+/// Unlike `parse_available_host_ram`, this ignores `memory.current` so reclaimable page cache
+/// from checkpoint `pread`s does not collapse the host memory ceiling mid-load.
+pub fn parse_total_host_ram(meminfo: &str, cgroup_max: Option<&str>) -> Option<usize> {
+    let mut mem_total_bytes: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib_str = rest.split_whitespace().next()?;
+            let kib: u64 = kib_str.parse().ok()?;
+            mem_total_bytes = Some(kib.saturating_mul(1024));
+            break;
+        }
+    }
+    let mut total = mem_total_bytes?;
+    if let Some(max_raw) = cgroup_max {
+        let max_trim = max_raw.trim();
+        if max_trim != "max"
+            && let Ok(max_b) = max_trim.parse::<u64>()
+            && max_b < (1u64 << 60)
+        {
+            total = total.min(max_b);
+        }
+    }
+    usize::try_from(total).ok()
+}
+
+/// Queries the effective total host RAM limit on Linux while respecting cgroup v2/v1 limits,
+/// without subtracting reclaimable page cache (`memory.current`).
+pub fn detect_total_host_ram_bytes() -> Option<usize> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .ok();
+    parse_total_host_ram(&meminfo, cgroup_max.as_deref())
+}
+
 /// Queries available host RAM on Linux while respecting container cgroup v2 and v1 limits.
 pub fn detect_available_host_ram_bytes() -> Option<usize> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;

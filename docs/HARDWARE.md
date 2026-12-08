@@ -39,13 +39,16 @@ comparable to a local 3090 Ti result. Running one lane does not verify the other
 
 - **Cloud search:** verified on-demand, exactly two identical 24 GB cards,
   x86-64, a CUDA 13-compatible driver, direct SSH, at least 8 effective CPU
-  cores, and 260 GB allocatable disk. For the full suite, verify the **container
-  memory limit**, not host total or advertised RAM: Flash-Next TP=2 was
-  OOM-killed at 60.1 GiB on the 4090 rental and completed on the 3090 rental
-  with a 139.4 GiB limit. Target about 140 GiB usable for repeat full-suite
-  rentals until the minimum is measured. Prefer PCIe
-  4.0 ×16 without NVLink. Don't require a particular CPU SKU, board vendor,
-  host ID, or country. Use the same pinned `warp34-dev` image for both lanes.
+  cores, and 260 GB allocatable disk. For the full suite, verify the effective
+  **container memory limit** (not just advertised host RAM): cold-only
+  `HostExpertStore` + shared `host_embed_tokens` reduced Flash-Next TP=2 peak
+  `VmRSS` from `66.73 GiB` to **`30.92 GiB`** (measured on 2× RTX 4090), so
+  60 GiB usable container RAM has ~29 GiB headroom. Always run a 5-second GPU
+  burn + `nvidia-smi` SM clock check (`>= 2500 MHz` sustained on 4090) before
+  capturing baselines — some Vast hosts advertise 450 W but silently clamp SM
+  clocks to ~1800 MHz after 2 seconds. Prefer PCIe 4.0 ×16 without NVLink.
+  Don't require a particular CPU SKU, board vendor, host ID, or country. Use
+  the same pinned `warp34-dev` image for both lanes.
 - **Availability:** a December 2026 snapshot had 19 distinct 3090 machines and
   38 distinct 4090 machines offering pairs; none advertised NVLink. 450 W was
   the most frequent advertised 4090 limit (22/38). There was no dominant 3090

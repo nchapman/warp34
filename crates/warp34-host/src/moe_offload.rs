@@ -595,8 +595,117 @@ pub const TIERED_MOE_CPU_BRIDGE_AVX2_GPU_SHARE_FRAC: f32 = 0.50;
 pub const TIERED_MOE_CPU_BRIDGE_MIN_HOT_EXPERTS: usize = 16;
 
 /// Minimum per-layer GPU hot expert capacity (`64`) required before enabling dynamic TinyLFU
-/// slot replacement (`k_static = 1`) and overlapped PCIe expert staging on the CPU MoE bridge.
+/// slot replacement and overlapped PCIe expert staging on the CPU MoE bridge.
 pub const TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS: usize = 64;
+
+/// Dynamic LRU tail slots (`24`) reserved per layer in `HotExpertCache` when permanently
+/// VRAM-resident static experts (`0..k_static`) are excluded from `HostExpertStore`.
+pub const TIERED_MOE_DYNAMIC_LRU_SLOTS: usize = 24;
+
+/// Hard upper ceiling (`80 GiB`) on process-wide CUDA pinned host RAM for `HostExpertStore`.
+pub const MAX_PROCESS_PINNED_BYTES: usize = 80 * 1024 * 1024 * 1024;
+
+/// Host RAM headroom (`8 GiB`, clamped to 25% of usable RAM on smaller hosts) reserved outside
+/// `HostExpertStore` pinned slabs for process heap, collectives, embed_tokens, and OS cache.
+const PINNED_HOST_RAM_HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
+/// Computes the process-wide pinned host RAM budget for `HostExpertStore` from live cgroup-aware
+/// available host RAM (`crate::cache::detect_available_host_ram_bytes()`) and already-reserved
+/// `current_pinned_bytes`.
+pub fn plan_pinned_host_budget_bytes(
+    available_ram_bytes: Option<usize>,
+    current_pinned_bytes: usize,
+) -> usize {
+    let Some(avail) = available_ram_bytes else {
+        return MAX_PROCESS_PINNED_BYTES;
+    };
+    let effective_total = avail.saturating_add(current_pinned_bytes);
+    let headroom = PINNED_HOST_RAM_HEADROOM_BYTES.min(effective_total / 4);
+    effective_total
+        .saturating_sub(headroom)
+        .min(MAX_PROCESS_PINNED_BYTES)
+}
+
+/// Plans the number of permanently VRAM-resident static experts (`k_static`) per layer that are
+/// streamed directly into GPU VRAM at load and excluded from `HostExpertStore`.
+///
+/// - When `k_hot >= local_experts` (fully resident): all `local_experts` are static VRAM-resident
+///   (`0` cold experts stored on host).
+/// - When `k_hot >= TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS` (64): keeps
+///   `k_hot - TIERED_MOE_DYNAMIC_LRU_SLOTS` static experts in VRAM, leaving `24` dynamic LRU slots.
+/// - When `k_hot < 64`: keeps all `k_hot` slots static when the CPU bridge handles cold misses,
+///   or leaves up to `16` dynamic LRU slots otherwise.
+pub fn plan_static_vram_experts(
+    k_hot: usize,
+    local_experts: usize,
+    cpu_bridge_enabled: bool,
+) -> usize {
+    if k_hot >= local_experts {
+        return local_experts;
+    }
+    if k_hot >= TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS {
+        k_hot - TIERED_MOE_DYNAMIC_LRU_SLOTS
+    } else if cpu_bridge_enabled {
+        k_hot
+    } else {
+        k_hot.saturating_sub(16)
+    }
+}
+
+/// Computes the resident hot-slot boundary (`0..limit`) treated as prefill hits in
+/// `HotExpertCache::prefill_hot_limit()`.
+///
+/// Always clamped to at least `k_static_pinned` (and at most `k_hot`) so permanently
+/// VRAM-resident static experts excluded from a cold-only `HostExpertStore` are never
+/// classified as prefill misses.
+#[inline]
+pub fn compute_prefill_hot_limit(
+    k_hot: usize,
+    local_experts: usize,
+    has_cpu_bridge: bool,
+    k_static: usize,
+    k_static_pinned: usize,
+) -> usize {
+    let limit = if k_hot >= local_experts {
+        k_hot
+    } else if has_cpu_bridge {
+        if k_static <= 1 { k_hot } else { k_static }
+    } else if k_hot > TIERED_MOE_GPU_LRU_TAIL_SLOTS {
+        k_hot - TIERED_MOE_GPU_LRU_TAIL_SLOTS
+    } else {
+        k_hot
+    };
+    limit.max(k_static_pinned).min(k_hot)
+}
+
+/// Builds the compact per-layer `local_to_host_slot[le]` indirection table and ordered list of
+/// cold global expert IDs to retain in `HostExpertStore`.
+///
+/// Experts listed in `static_experts` are mapped to `-1` (permanently resident in VRAM with no
+/// host copy); all remaining local experts in `expert_ids` are packed sequentially into host
+/// slots `0..cold_global_ids.len()`.
+pub fn build_cold_host_slot_map(
+    expert_ids: Range<usize>,
+    static_experts: &[usize],
+) -> (Vec<i32>, Vec<usize>) {
+    let local_count = expert_ids.len();
+    let local_start = expert_ids.start;
+    let mut is_static = vec![false; local_count];
+    for &ge in static_experts {
+        if expert_ids.contains(&ge) {
+            is_static[ge - local_start] = true;
+        }
+    }
+    let mut local_to_host_slot = vec![-1i32; local_count];
+    let mut cold_global_ids = Vec::with_capacity(local_count);
+    for (le, &st) in is_static.iter().enumerate() {
+        if !st {
+            local_to_host_slot[le] = cold_global_ids.len() as i32;
+            cold_global_ids.push(local_start + le);
+        }
+    }
+    (local_to_host_slot, cold_global_ids)
+}
 
 /// Execution policy for tiered 512-expert MoE layers on multi-token prefill batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

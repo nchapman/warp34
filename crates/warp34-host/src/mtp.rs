@@ -1012,12 +1012,15 @@ impl Qwen3_5MtpRank {
                     })?;
             let local_experts = c.num_experts / tp;
             let stage_cap = MTP_MOE_STAGE_CAPACITY.min(local_experts).max(1);
-            let mut ws = crate::moe_offload::TieredMoeWorkspace::new(
+            // Defer pinned `h_stage_packs` allocation until `fully_resident` is known so
+            // fully VRAM-resident MTP heads skip the `2 * stage_cap * stride` pinned host buffer.
+            let mut ws = crate::moe_offload::TieredMoeWorkspace::new_with_host_staging(
                 target.device.device_id,
                 layout.clone(),
                 stage_cap,
                 max_batch_rows.max(MTP_MOE_MIN_WORKSPACE_BATCH_ROWS),
                 c.num_experts_per_tok.max(1),
+                false,
             )?;
             let free_vram = target.device.mem_info().map_or(0, |(free, _)| free);
             let k_hot = crate::model::plan_mtp_tiered_moe_hot_experts(
@@ -1027,6 +1030,9 @@ impl Qwen3_5MtpRank {
                 free_vram,
             );
             let fully_resident = k_hot >= local_experts;
+            if !fully_resident {
+                ws.ensure_host_stage_packs()?;
+            }
             let mut store = crate::moe_offload::HostExpertStore::load_with_pin(
                 &archive,
                 "mtp.layers.0.mlp.experts",

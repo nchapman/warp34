@@ -63,7 +63,7 @@ pub struct Qwen3_5ModelRank {
     pub batch_meta_arena: DeviceArena,
     pub marlin_ws: DeviceBuffer,
     pub embed_tokens_ptr: u64,
-    pub host_embed_tokens: Option<crate::cuda::MappedHostBuffer>,
+    pub host_embed_tokens: Option<std::sync::Arc<crate::cuda::MappedHostBuffer>>,
     pub final_residual: FinalResidual,
     pub lm_head: Option<LinearProj>,
     pub local_vocab_size: usize,
@@ -405,7 +405,7 @@ pub(super) struct PrePoolModelRank {
     batch_meta_arena: DeviceArena,
     marlin_ws: DeviceBuffer,
     embed_tokens_ptr: u64,
-    host_embed_tokens: Option<crate::cuda::MappedHostBuffer>,
+    host_embed_tokens: Option<std::sync::Arc<crate::cuda::MappedHostBuffer>>,
     final_residual: FinalResidual,
     lm_head: Option<LinearProj>,
     layers: Vec<DecoderLayerWeights>,
@@ -1060,7 +1060,9 @@ impl Qwen3_5ModelRank {
         archive: &SafetensorsArchive,
         cfg: &ModelConfig,
     ) {
-        let _ = cell.get_or_init(|| Self::load_embed_tokens_f16(archive, cfg));
+        let _ = cell
+            .host_f16
+            .get_or_init(|| Self::load_embed_tokens_f16(archive, cfg));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1685,23 +1687,34 @@ impl Qwen3_5ModelRank {
             .any(|k| archive.resolve_name(k).is_some());
         let owned_vocab;
         let embed_f16: &[u16] = if let Some(cell) = shared_vocab {
-            let res = cell.get_or_init(|| Self::load_embed_tokens_f16(archive, cfg));
+            let res = cell
+                .host_f16
+                .get_or_init(|| Self::load_embed_tokens_f16(archive, cfg));
             res.as_ref().map_err(Clone::clone)?.as_slice()
         } else {
             owned_vocab = Self::load_embed_tokens_f16(archive, cfg)?;
             owned_vocab.as_slice()
         };
         let (embed_tokens_ptr, host_embed_tokens) = if use_host_embed {
-            let bytes = core::mem::size_of_val(embed_f16);
-            let buf = crate::cuda::MappedHostBuffer::alloc_unzeroed(bytes)?;
-            // SAFETY: `buf.host_ptr` is a freshly allocated pinned buffer of `bytes` bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    embed_f16.as_ptr().cast::<u8>(),
-                    buf.host_ptr.cast::<u8>(),
-                    bytes,
-                );
-            }
+            let alloc_mapped = || -> Result<std::sync::Arc<crate::cuda::MappedHostBuffer>> {
+                let bytes = core::mem::size_of_val(embed_f16);
+                let buf = crate::cuda::MappedHostBuffer::alloc_unzeroed(bytes)?;
+                // SAFETY: `buf.host_ptr` is a freshly allocated pinned buffer of `bytes` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        embed_f16.as_ptr().cast::<u8>(),
+                        buf.host_ptr.cast::<u8>(),
+                        bytes,
+                    );
+                }
+                Ok(std::sync::Arc::new(buf))
+            };
+            let buf = if let Some(cell) = shared_vocab {
+                let res = cell.mapped_embed.get_or_init(alloc_mapped);
+                std::sync::Arc::clone(res.as_ref().map_err(Clone::clone)?)
+            } else {
+                alloc_mapped()?
+            };
             (buf.dev_ptr as u64, Some(buf))
         } else {
             (

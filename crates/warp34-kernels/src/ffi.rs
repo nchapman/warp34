@@ -106,6 +106,7 @@ pub struct Warp34MoeHybridDesc {
     pub miss_victim_slots: *mut i32,
     pub num_misses_buf: *mut i32,
     pub mapped_host_packs: *const c_void,
+    pub local_to_host_slot: *const i32,
     pub gate_up_packed_base: *mut u32,
     pub gate_up_scales_base: *mut c_void,
     pub down_packed_base: *mut u32,
@@ -125,10 +126,10 @@ pub struct Warp34MoeHybridDesc {
     pub group_size: i32,
     pub bits: i32,
     pub gpu_share_frac: f32,
-    pub reserved: i32,
+    pub host_num_experts: i32,
 }
 
-const _: [(); 232] = [(); core::mem::size_of::<Warp34MoeHybridDesc>()];
+const _: [(); 240] = [(); core::mem::size_of::<Warp34MoeHybridDesc>()];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

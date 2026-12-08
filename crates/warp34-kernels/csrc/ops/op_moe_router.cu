@@ -721,6 +721,7 @@ __global__ void moe_gpu_lru_plan_and_remap_kernel(
     int total_pairs,
     int global_expert_offset,
     int local_num_experts,
+    int k_static_pinned,
     int k_hot,
     int max_misses) {
     const int lane = (int)threadIdx.x;
@@ -751,8 +752,11 @@ __global__ void moe_gpu_lru_plan_and_remap_kernel(
     // Protect the static hot prefix of `k_hot` during decode and speculative verify (`M=1..8`):
     // reserve up to `total_pairs` (`<= 40` for `M <= 4`, capped at `min(40, k_hot / 2)` for `M=8`)
     // tail slots for dynamic cold misses so speculative tree misses never evict anchor slots `0..k_protected`.
+    // Slots `0..k_static_pinned` are permanently VRAM-resident with no host backing and are never evicted.
     const int tail_budget = (total_pairs <= 40) ? 40 : ((40 < (k_hot / 2)) ? 40 : (k_hot / 2));
-    const int k_protected = (k_hot > tail_budget) ? (k_hot - tail_budget) : 0;
+    const int k_protected_raw = (k_hot > tail_budget) ? (k_hot - tail_budget) : 0;
+    const int k_protected =
+        (k_protected_raw > k_static_pinned) ? k_protected_raw : k_static_pinned;
 
     int n_miss = 0;
     for (int base = 0; base < total_pairs; base += 32) {
@@ -806,12 +810,13 @@ __global__ void moe_gpu_lru_plan_and_remap_kernel(
             best_ts = __shfl_sync(0xffffffffu, best_ts, 0);
 
             // If every slot in `k_protected .. k_hot` is already active in this step
-            // (`best_ts >= step`), spill to the oldest inactive slot in `0 .. k_protected`
-            // so an active expert in the current batch is never overwritten.
-            if (best_ts >= step && k_protected > 0) {
+            // (`best_ts >= step`), spill to the oldest inactive slot in `k_static_pinned .. k_protected`
+            // so an active expert in the current batch is never overwritten while `0 .. k_static_pinned`
+            // remains permanently pinned in VRAM.
+            if (best_ts >= step && k_protected > k_static_pinned) {
                 best_ts = UINT64_MAX;
-                best_slot = 0;
-                for (int s = lane; s < k_protected; s += 32) {
+                best_slot = k_static_pinned;
+                for (int s = k_static_pinned + lane; s < k_protected; s += 32) {
                     const uint64_t ts = slot_last_used[s];
                     if (ts < best_ts || (ts == best_ts && s < best_slot)) {
                         best_ts = ts;
@@ -859,6 +864,7 @@ __global__ void moe_gpu_lru_plan_and_remap_kernel(
 
 __global__ void moe_pull_mapped_experts_kernel(
     const uint8_t* __restrict__ mapped_host_packs,
+    const int32_t* __restrict__ local_to_host_slot,
     const int32_t* __restrict__ src_local_experts,
     const int32_t* __restrict__ dst_slots,
     const int32_t* __restrict__ num_staged_buf,
@@ -868,6 +874,7 @@ __global__ void moe_pull_mapped_experts_kernel(
     uint16_t* __restrict__ down_scales_base,
     int num_staged_imm,
     int local_num_experts,
+    int host_num_experts,
     int dst_capacity,
     size_t pack_stride_bytes,
     size_t gu_packed_bytes,
@@ -888,8 +895,10 @@ __global__ void moe_pull_mapped_experts_kernel(
         const int le = src_local_experts[s];
         const int dst_slot = dst_slots[s];
         if (le < 0 || le >= local_num_experts || dst_slot < 0 || dst_slot >= dst_capacity) continue;
+        const int host_slot = (local_to_host_slot != nullptr) ? local_to_host_slot[le] : le;
+        if (host_slot < 0 || host_slot >= host_num_experts) continue;
 
-        const uint8_t* src_pack = mapped_host_packs + (size_t)le * pack_stride_bytes;
+        const uint8_t* src_pack = mapped_host_packs + (size_t)host_slot * pack_stride_bytes;
 
         const uint4* src_gu_p = reinterpret_cast<const uint4*>(src_pack);
         uint4* dst_gu_p = reinterpret_cast<uint4*>(
@@ -1004,6 +1013,7 @@ extern "C" int warp34_moe_unpack_staged_experts(
 extern "C" int warp34_moe_pull_mapped_experts_with_count(
     const warp34_exec* ex,
     const void* mapped_host_packs,
+    const int32_t* local_to_host_slot,
     const int32_t* src_local_experts,
     const int32_t* dst_slots,
     const int32_t* num_staged_buf,
@@ -1013,6 +1023,7 @@ extern "C" int warp34_moe_pull_mapped_experts_with_count(
     void* down_scales_base,
     int max_staged,
     int local_num_experts,
+    int host_num_experts,
     int dst_capacity,
     size_t pack_stride_bytes,
     int n_interm,
@@ -1022,7 +1033,7 @@ extern "C" int warp34_moe_pull_mapped_experts_with_count(
     const int pack_factor = (bits == 2) ? 16 : 8;
     if (!ex || !mapped_host_packs || !src_local_experts || !dst_slots || !gate_up_packed_base ||
         !gate_up_scales_base || !down_packed_base || !down_scales_base || max_staged < 0 ||
-        local_num_experts <= 0 || dst_capacity <= 0 || n_interm <= 0 ||
+        local_num_experts <= 0 || host_num_experts <= 0 || dst_capacity <= 0 || n_interm <= 0 ||
         (bits != 2 && bits != 4) ||
         (((uintptr_t)mapped_host_packs | (uintptr_t)gate_up_packed_base |
           (uintptr_t)gate_up_scales_base | (uintptr_t)down_packed_base |
@@ -1064,6 +1075,7 @@ extern "C" int warp34_moe_pull_mapped_experts_with_count(
     dim3 grid((unsigned)grid_x, (unsigned)grid_y);
     warp34_moe::moe_pull_mapped_experts_kernel<<<grid, 256, 0, (cudaStream_t)ex->stream>>>(
         static_cast<const uint8_t*>(mapped_host_packs),
+        local_to_host_slot,
         src_local_experts,
         dst_slots,
         num_staged_buf,
@@ -1073,6 +1085,7 @@ extern "C" int warp34_moe_pull_mapped_experts_with_count(
         static_cast<uint16_t*>(down_scales_base),
         max_staged,
         local_num_experts,
+        host_num_experts,
         dst_capacity,
         pack_stride_bytes,
         gu_packed_bytes,
@@ -1085,6 +1098,7 @@ extern "C" int warp34_moe_pull_mapped_experts_with_count(
 extern "C" int warp34_moe_pull_mapped_experts(
     const warp34_exec* ex,
     const void* mapped_host_packs,
+    const int32_t* local_to_host_slot,
     const int32_t* src_local_experts,
     const int32_t* dst_slots,
     uint32_t* gate_up_packed_base,
@@ -1093,6 +1107,7 @@ extern "C" int warp34_moe_pull_mapped_experts(
     void* down_scales_base,
     int num_staged,
     int local_num_experts,
+    int host_num_experts,
     int dst_capacity,
     size_t pack_stride_bytes,
     int n_interm,
@@ -1102,6 +1117,7 @@ extern "C" int warp34_moe_pull_mapped_experts(
     return warp34_moe_pull_mapped_experts_with_count(
         ex,
         mapped_host_packs,
+        local_to_host_slot,
         src_local_experts,
         dst_slots,
         nullptr,
@@ -1111,6 +1127,7 @@ extern "C" int warp34_moe_pull_mapped_experts(
         down_scales_base,
         num_staged,
         local_num_experts,
+        host_num_experts,
         dst_capacity,
         pack_stride_bytes,
         n_interm,
@@ -1177,6 +1194,7 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
     int32_t* miss_victim_slots,
     int32_t* num_misses_buf,
     const void* mapped_host_packs,
+    const int32_t* local_to_host_slot,
     uint32_t* gate_up_packed_base,
     void* gate_up_scales_base,
     uint32_t* down_packed_base,
@@ -1184,6 +1202,8 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
     int total_pairs,
     int global_expert_offset,
     int local_num_experts,
+    int host_num_experts,
+    int k_static_pinned,
     int k_hot,
     int max_misses,
     size_t pack_stride_bytes,
@@ -1194,13 +1214,16 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
     if (!ex || !global_topk_ids || !expert_to_slot || !slot_to_expert || !slot_last_used ||
         !step_counter || !remapped_topk_ids || !miss_local_experts || !miss_victim_slots ||
         !num_misses_buf || total_pairs < 0 || local_num_experts <= 0 || k_hot <= 0 ||
+        k_static_pinned < 0 || k_static_pinned > k_hot ||
         max_misses < 0 || max_misses > 65535 || (max_misses > 0 && mapped_host_packs == nullptr)) {
         return (int)cudaErrorInvalidValue;
     }
+    const int eff_host_experts = (host_num_experts > 0) ? host_num_experts : local_num_experts;
     if (mapped_host_packs != nullptr && max_misses > 0) {
         const int pack_factor = (bits == 2) ? 16 : 8;
         if (!gate_up_packed_base || !gate_up_scales_base || !down_packed_base || !down_scales_base ||
             n_interm <= 0 || (bits != 2 && bits != 4) ||
+            (local_to_host_slot != nullptr && host_num_experts <= 0) ||
             (((uintptr_t)mapped_host_packs | (uintptr_t)gate_up_packed_base |
               (uintptr_t)gate_up_scales_base | (uintptr_t)down_packed_base |
               (uintptr_t)down_scales_base) & 15) != 0 ||
@@ -1240,6 +1263,7 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
         total_pairs,
         global_expert_offset,
         local_num_experts,
+        k_static_pinned,
         k_hot,
         max_misses);
     cudaError_t err = cudaGetLastError();
@@ -1249,6 +1273,7 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
         return warp34_moe_pull_mapped_experts_with_count(
             ex,
             mapped_host_packs,
+            local_to_host_slot,
             miss_local_experts,
             miss_victim_slots,
             num_misses_buf,
@@ -1258,6 +1283,7 @@ extern "C" int warp34_moe_gpu_lru_update_and_pull(
             down_scales_base,
             max_misses,
             local_num_experts,
+            eff_host_experts,
             k_hot,
             pack_stride_bytes,
             n_interm,
