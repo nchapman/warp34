@@ -559,52 +559,27 @@ pub(crate) fn run_bench(
     let min_stage_tokens =
         super::options::bench_required_stage_tokens(&bench_stage, prompt_len, gen_len);
     let min_stage_pages = min_stage_tokens.div_ceil(16);
-    let mut engine = if matches!(bench_stage.as_str(), "scheduler" | "all") {
-        let default_pages = if spec_config.is_some() {
-            Some(min_stage_pages.max(512))
-        } else if min_stage_pages > crate::model::DEFAULT_TARGET_KV_PAGES {
-            Some(min_stage_pages)
-        } else {
-            Some(crate::model::DEFAULT_SERVING_TARGET_KV_PAGES)
-        };
-        let pages = kv_pages.or(default_pages);
-        let state_slot_seqs = serve_state_slot_seqs(batch_size.max(8), spec_config.as_ref());
-        let mut eng = Qwen3_5Engine::load_for_serving_with_speculative_and_lora(
-            &resolved_model,
-            tp,
-            policy,
-            pages,
-            use_cuda_graph,
-            state_slot_seqs,
-            spec_config.as_ref(),
-            &lora_modules,
-        )
+    let (pages, state_slot_seqs) = bench_serving_loader_plan(
+        &bench_stage,
+        min_stage_pages,
+        batch_size,
+        kv_pages,
+        spec_config.as_ref(),
+    );
+    let mut engine = Qwen3_5Engine::load_for_serving_with_speculative_and_lora(
+        &resolved_model,
+        tp,
+        policy,
+        pages,
+        use_cuda_graph,
+        state_slot_seqs,
+        spec_config.as_ref(),
+        &lora_modules,
+    )
+    .map_err(|e| e.to_string())?;
+    attach_cli_lora(&mut engine, &lora_modules, active_lora.as_deref(), true)
         .map_err(|e| e.to_string())?;
-        attach_cli_lora(&mut eng, &lora_modules, active_lora.as_deref(), true)
-            .map_err(|e| e.to_string())?;
-        eng.set_adaptive_draft(adaptive_draft);
-        eng
-    } else {
-        let bench_kv_pages =
-            kv_pages.or(if min_stage_pages > crate::model::DEFAULT_TARGET_KV_PAGES {
-                Some(min_stage_pages)
-            } else {
-                None
-            });
-        let mut eng = load_cli_engine_with_lora(
-            &resolved_model,
-            tp,
-            policy,
-            bench_kv_pages,
-            use_cuda_graph,
-            &spec_config,
-            &lora_modules,
-            active_lora.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        eng.set_adaptive_draft(adaptive_draft);
-        eng
-    };
+    engine.set_adaptive_draft(adaptive_draft);
     let (prompt_source, seed_text) =
         select_bench_prompt_seed(prompt.as_str(), prompt_explicit, realistic_prompt);
     let base_ids = engine.encode(seed_text).map_err(|e| e.to_string())?;
@@ -1131,6 +1106,44 @@ pub(crate) fn serve_state_slot_seqs(
     } else {
         max_num_seqs
     }
+}
+
+/// Plan `(kv_pages, state_slot_seqs)` for `warp34 bench` so every stage loads through the serving
+/// loader (`load_for_serving_with_speculative_and_lora`) — matching `warp34 serve`'s VRAM planner,
+/// MoE residency decision, and DFlash2 state-slot reservation — without over-allocating 8-sequence
+/// GDN state on single-stream `--stage decode` runs.
+#[cfg(feature = "cuda")]
+pub(crate) fn bench_serving_loader_plan(
+    bench_stage: &str,
+    min_stage_pages: usize,
+    batch_size: usize,
+    kv_pages: Option<usize>,
+    spec_config: Option<&crate::proposer::SpeculativeConfig>,
+) -> (Option<usize>, usize) {
+    let multi_seq_stage = matches!(bench_stage, "scheduler" | "all");
+    let default_pages = if multi_seq_stage {
+        if spec_config.is_some() {
+            Some(min_stage_pages.max(512))
+        } else if min_stage_pages > crate::model::DEFAULT_TARGET_KV_PAGES {
+            Some(min_stage_pages)
+        } else {
+            Some(crate::model::DEFAULT_SERVING_TARGET_KV_PAGES)
+        }
+    } else if spec_config.is_some() {
+        Some(min_stage_pages.max(256))
+    } else if min_stage_pages > crate::model::DEFAULT_TARGET_KV_PAGES {
+        Some(min_stage_pages)
+    } else {
+        Some(crate::model::DEFAULT_TARGET_KV_PAGES)
+    };
+    let pages = kv_pages.or(default_pages);
+    let base_seqs = if multi_seq_stage {
+        batch_size.max(8)
+    } else {
+        1
+    };
+    let state_slot_seqs = serve_state_slot_seqs(base_seqs, spec_config);
+    (pages, state_slot_seqs)
 }
 
 #[cfg(feature = "cuda")]
@@ -2404,6 +2417,48 @@ mod tests {
         };
         assert_eq!(serve_state_slot_seqs(2, Some(&dflash)), 6);
         assert_eq!(serve_state_slot_seqs(12, Some(&dflash)), 12);
+    }
+
+    #[test]
+    fn bench_serving_loader_plan_sizes_decode_and_scheduler_stages() {
+        let mtp = SpeculativeConfig {
+            kind: SpeculativeKind::Mtp,
+            draft_model: None,
+            mtp_k: 3,
+            dflash_block_size: None,
+        };
+        let dflash = SpeculativeConfig {
+            kind: SpeculativeKind::DFlash2,
+            ..mtp.clone()
+        };
+        // Single-stream decode: 1 seq for plain/MTP, 6-seq DFlash2 floor so the serving planner
+        // reserves `dflash_min_state_slots` ahead of tiered MoE hot experts.
+        assert_eq!(
+            bench_serving_loader_plan("decode", 16, 8, None, None),
+            (Some(crate::model::DEFAULT_TARGET_KV_PAGES), 1)
+        );
+        assert_eq!(
+            bench_serving_loader_plan("decode", 16, 8, None, Some(&mtp)),
+            (Some(256), 1)
+        );
+        assert_eq!(
+            bench_serving_loader_plan("decode", 16, 8, None, Some(&dflash)),
+            (Some(256), 6)
+        );
+        // Explicit `--kv-pages` always wins.
+        assert_eq!(
+            bench_serving_loader_plan("decode", 16, 8, Some(512), Some(&dflash)),
+            (Some(512), 6)
+        );
+        // Scheduler / all stages preserve the >=8-seq budget and >=512 speculative page floor.
+        assert_eq!(
+            bench_serving_loader_plan("all", 16, 4, None, Some(&mtp)),
+            (Some(512), 8)
+        );
+        assert_eq!(
+            bench_serving_loader_plan("scheduler", 16, 12, None, Some(&dflash)),
+            (Some(512), 12)
+        );
     }
 
     #[test]
