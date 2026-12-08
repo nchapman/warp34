@@ -80,7 +80,7 @@ impl NativeProposer {
     pub(crate) fn abort_scheduled(&mut self) {
         self.commit_current_memo();
         self.current = None;
-        self.last_accepted.clear();
+        self.clear_round_log();
     }
 
     pub(crate) fn finish_scheduled(
@@ -331,10 +331,13 @@ impl NativeProposer {
         let mut tx = StateTx::new(seq.radix_state.active_state_slot);
         tx.commit_prefill(seq.radix_state.token_ids.len());
 
-        let k_budget = self.k.min(
-            seq.max_new_tokens
-                .saturating_sub(seq.generated_tokens.len() + 1),
-        );
+        let k_budget = self
+            .k
+            .min(
+                seq.max_new_tokens
+                    .saturating_sub(seq.generated_tokens.len() + 1),
+            )
+            .min(engine.available_spec_verify_rows());
         let lookup_min_ngram =
             if engine.cfg.uses_tiered_moe() && matches!(self.ranks, Ranks::DFlash(_)) {
                 Some(5)
@@ -510,6 +513,8 @@ impl NativeProposer {
         pending_ingest.extend_from_slice(&verify[..processed]);
         let accepted = decision.accepted_drafts();
         self.last_accepted.push(accepted);
+        self.last_verified_drafts.push(k);
+        self.last_verify_ms.push(verify_ms);
         if !used_lookup {
             self.adaptive_observe_single(
                 drafted_count,
@@ -1751,6 +1756,7 @@ impl NativeProposer {
 
         let verify_start = Instant::now();
         let mut batch_accepted: Vec<usize> = Vec::with_capacity(batch_len);
+        let mut batch_verified_drafts: Vec<usize> = Vec::with_capacity(batch_len);
         let res: Result<Vec<Vec<i32>>> = (|| {
             let outs = {
                 let slice_lids: Vec<i32> = items.iter().map(|(_, seq, _, _)| seq.lora_id).collect();
@@ -1847,8 +1853,8 @@ impl NativeProposer {
                     .commit_tokens(&prep.verify[..processed], &prep.planned);
                 pending_ingest.extend_from_slice(&prep.verify[..processed]);
                 let acc = decision.accepted_drafts();
-                self.last_accepted.push(acc);
                 batch_accepted.push(acc);
+                batch_verified_drafts.push(prep.drafts.len());
 
                 let emitted = decision.emitted_tokens().to_vec();
                 let mut pushed = 0usize;
@@ -1877,6 +1883,11 @@ impl NativeProposer {
 
         if res.is_ok() {
             let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+            self.last_accepted.extend_from_slice(&batch_accepted);
+            self.last_verified_drafts
+                .extend_from_slice(&batch_verified_drafts);
+            self.last_verify_ms
+                .extend(std::iter::repeat_n(verify_ms, batch_accepted.len()));
             self.last_verified_draft_tokens = prepared.iter().map(|prep| prep.drafts.len()).sum();
             if self.adaptive.is_enabled() {
                 let total_verify_tokens: usize = prepared.iter().map(|p| p.verify.len()).sum();

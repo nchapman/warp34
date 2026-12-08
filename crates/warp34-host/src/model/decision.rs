@@ -658,7 +658,22 @@ impl Qwen3_5Engine {
         if self.speculative.is_some() {
             return Err(loader_err("speculation is already configured"));
         }
-        self.speculative = Some(crate::proposer::NativeProposer::load(self, config)?);
+        let proposer = crate::proposer::NativeProposer::load(self, config)?;
+        // Pools are sized before the drafter is attached on the single-request loaders, so a
+        // VRAM-tight tier can leave fewer GDN state slots than a full-width verify block needs.
+        // Verify rows then fall back to whatever slots are free, silently shrinking `k`.
+        let pool_slots = self.ranks[0].state_pool.total_slots;
+        let needed = proposer.min_state_slots_for_full_block();
+        if pool_slots < needed {
+            eprintln!(
+                "warning: GDN state pool has {pool_slots} slots but full-width speculative verification needs {needed} \
+                 (3 request states + k={} verify rows + 1 radix checkpoint); verify width is limited to about \
+                 k <= {} per round, which lowers acceptance and leaves the adaptive controller a smaller range",
+                proposer.k,
+                pool_slots.saturating_sub(4),
+            );
+        }
+        self.speculative = Some(proposer);
         Ok(())
     }
 

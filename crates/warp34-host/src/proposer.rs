@@ -234,6 +234,11 @@ pub struct NativeProposer {
     batch_slot_tick_counter: u64,
     mtp_batch_slots: Vec<MtpBatchSlot>,
     pub last_accepted: Vec<usize>,
+    /// Draft rows verified per round (`k`, after adaptive pruning / budget trimming), aligned
+    /// 1:1 with `last_accepted` so the pair shows how often pruning cost acceptance.
+    pub last_verified_drafts: Vec<usize>,
+    /// Wall-clock target verify time per round in ms, aligned 1:1 with `last_accepted`.
+    pub last_verify_ms: Vec<f64>,
     /// Draft rows actually included in the last successful scheduled verify call
     /// (summed across requests for batched MTP), after budget/grammar/stop trimming.
     pub(crate) last_verified_draft_tokens: usize,
@@ -399,6 +404,13 @@ pub(crate) fn plan_proposer_max_rows(
 }
 
 impl NativeProposer {
+    /// GDN state slots one request needs to verify a full-width block: three private request
+    /// states (active + ping-pong checkpoints), `k` verification rows, and one locked radix
+    /// checkpoint.
+    pub(crate) fn min_state_slots_for_full_block(&self) -> usize {
+        self.k.saturating_add(4)
+    }
+
     pub fn set_mtp_k(&mut self, k: usize) -> Result<()> {
         if !matches!(self.ranks, Ranks::Mtp(_)) || !(1..=self.max_k).contains(&k) {
             return Err(loader_err(
@@ -701,6 +713,8 @@ impl NativeProposer {
             batch_slot_tick_counter: 0,
             mtp_batch_slots,
             last_accepted: vec![],
+            last_verified_drafts: vec![],
+            last_verify_ms: vec![],
             last_verified_draft_tokens: 0,
             last_restored_tokens: 0,
             adaptive,
@@ -757,6 +771,13 @@ impl NativeProposer {
         confs
     }
 
+    /// Resets the per-round verify log (`last_accepted` / `last_verified_drafts` / `last_verify_ms`).
+    fn clear_round_log(&mut self) {
+        self.last_accepted.clear();
+        self.last_verified_drafts.clear();
+        self.last_verify_ms.clear();
+    }
+
     pub(crate) fn adaptive_observe_single(
         &mut self,
         drafted_count: usize,
@@ -803,7 +824,7 @@ impl NativeProposer {
         self.resident_valid_from = 0;
         self.resident_sliding_valid_from = 0;
         self.processed = 0;
-        self.last_accepted.clear();
+        self.clear_round_log();
         self.last_restored_tokens = 0;
         match &mut self.ranks {
             Ranks::Mtp(rs) => {
@@ -1812,7 +1833,7 @@ impl NativeProposer {
             return Err(loader_err("missing DFlash2 resident prefix"));
         }
         self.processed = n;
-        self.last_accepted.clear();
+        self.clear_round_log();
         self.last_restored_tokens = n;
         Ok(())
     }
@@ -1907,7 +1928,7 @@ impl NativeProposer {
             }
             self.resident_tokens.truncate(n);
             self.processed = n;
-            self.last_accepted.clear();
+            self.clear_round_log();
             self.last_restored_tokens = n;
             // For long session-specific prefixes (> 4096 tokens) where `memo` is this turn's
             // own Mamba-chunk frontier (`memo.tokens.len() - n < 64`), move `memo` directly into
@@ -2059,7 +2080,7 @@ impl NativeProposer {
                 }
                 self.resident_tokens.truncate(reuse_lcp);
                 self.processed = reuse_lcp;
-                self.last_accepted.clear();
+                self.clear_round_log();
                 self.current = None;
                 return Ok(reuse_lcp);
             }
@@ -4009,7 +4030,10 @@ impl NativeProposer {
             while generated.len() < max_new
                 && !generation_stopped(&sampler, anchor, stop_eos, &engine.cfg.eos_token_ids)
             {
-                let k_cap = self.k.min(max_new - generated.len() - 1);
+                let k_cap = self
+                    .k
+                    .min(max_new - generated.len() - 1)
+                    .min(engine.available_spec_verify_rows());
                 let k_draft = self.adaptive.draft_budget_for_batch(1, k_cap);
                 let proposer_range = crate::profiling::Range::new(c"warp34.proposer");
                 let draft_start = Instant::now();
@@ -4137,6 +4161,8 @@ impl NativeProposer {
                 pending_ingest.extend_from_slice(&verify[..processed]);
                 let accepted = decision.accepted_drafts();
                 self.last_accepted.push(accepted);
+                self.last_verified_drafts.push(k);
+                self.last_verify_ms.push(verify_ms);
                 self.adaptive_observe_single(
                     drafted_count,
                     verify.len(),

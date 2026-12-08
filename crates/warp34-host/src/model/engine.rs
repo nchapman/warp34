@@ -394,16 +394,24 @@ impl Qwen3_5Engine {
         capacity.tiered_moe_override = cfg.tiered_moe_override;
         let (dflash_reserve_bytes, dflash_min_state_slots) = if let Some(ref draft) = resolved_draft
         {
-            if let Ok(exact) = crate::dflash::serving_reserve(
+            match crate::dflash::serving_reserve(
                 draft,
                 &cfg,
                 tp_size,
                 fit_plan.kv_pages * 16,
                 dflash_block_size,
             ) {
-                (exact.resident_bytes, exact.min_state_slots)
-            } else {
-                (dflash_reserve_bytes, dflash_min_state_slots)
+                Ok(exact) => (exact.resident_bytes, exact.min_state_slots),
+                Err(err) => {
+                    // The estimated floor only guarantees 1 + (block_size - 1) slots and omits the
+                    // two ping-pong checkpoint slots, so a silent fallback shrinks the full-width
+                    // DFlash2 verify (e.g. to k <= 4 for block_size 8) without any trace.
+                    eprintln!(
+                        "warning: DFlash2 exact serving reserve unavailable, falling back to the \
+                         estimated state-slot floor of {dflash_min_state_slots} ({err})"
+                    );
+                    (dflash_reserve_bytes, dflash_min_state_slots)
+                }
             }
         } else {
             (dflash_reserve_bytes, dflash_min_state_slots)

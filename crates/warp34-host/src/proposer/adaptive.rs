@@ -28,6 +28,9 @@ const ACCEPT_EMA_ALPHA: f64 = 0.20;
 const LATENCY_EMA_ALPHA: f64 = 0.15;
 /// Minimum predicted throughput gain required to prune a draft block below its full length.
 const VERIFY_TRIM_MARGIN: f64 = 0.05;
+/// Rounds between forced full-block rounds, keeping the reference shape's latency fresh across
+/// context-length regime shifts even while pruning (bounded `1 / N` throughput cost).
+const VERIFY_FULL_BLOCK_REFRESH_INTERVAL: u64 = 16;
 const CALIBRATION_EMA_ALPHA: f64 = 0.12;
 const CALIBRATION_MIN: f64 = 0.25;
 const CALIBRATION_MAX: f64 = 1.35;
@@ -381,6 +384,16 @@ impl AdaptiveDraftController {
             return confs.len();
         }
         let max_len = confs.len();
+        // Measure before pruning: the controller only observes shapes it verifies, so pricing the
+        // full block by extrapolation lets a run lock into a mis-priced smaller `k` for its whole
+        // duration. Until the full block has a measured latency, verify it.
+        if !self.estimated_verify_ms_is_measured(max_len + 1) {
+            return max_len;
+        }
+        let round = self.rounds_observed;
+        if round % VERIFY_FULL_BLOCK_REFRESH_INTERVAL == VERIFY_FULL_BLOCK_REFRESH_INTERVAL - 1 {
+            return max_len;
+        }
         let draft_ms = self.estimated_draft_ms(1);
         // `prob_calibration` is learned in `observe_round` as a *sum-level* ratio
         // (actual accepted / raw survival sum), so it must scale the accumulated survival sum.
@@ -426,6 +439,12 @@ impl AdaptiveDraftController {
         best_k.min(max_len)
     }
 
+    /// Whether `total_tokens` has a measured steady-state latency (vs. a prior extrapolation).
+    fn estimated_verify_ms_is_measured(&self, total_tokens: usize) -> bool {
+        let t = total_tokens.clamp(1, MAX_TRACKED_VERIFY_TOKENS);
+        self.verify_ms[t] > 0.0
+    }
+
     /// Option B batched verify-side pruning (vLLM `AdaptiveVerificationManager` global ranking):
     /// given per-request step confidences, returns the optimal number of draft tokens to keep
     /// for each request so that total verified tokens maximize batch `tok/s`.
@@ -441,6 +460,15 @@ impl AdaptiveDraftController {
         let total_candidates: usize = batch_confs.iter().map(|c| c.len()).sum();
         if total_candidates == 0 {
             return vec![0; num_reqs];
+        }
+        // Mirror the single-request measure-before-prune and periodic full-block refresh rules
+        // so batched pruning never locks into an unmeasured extrapolated shape.
+        let full_verify_tokens = num_reqs + total_candidates;
+        if !self.estimated_verify_ms_is_measured(full_verify_tokens)
+            || self.rounds_observed % VERIFY_FULL_BLOCK_REFRESH_INTERVAL
+                == VERIFY_FULL_BLOCK_REFRESH_INTERVAL - 1
+        {
+            return batch_confs.iter().map(|c| c.len()).collect();
         }
         let mut ranked: Vec<(f64, usize)> = Vec::with_capacity(total_candidates);
         for (req_idx, confs) in batch_confs.iter().enumerate() {
@@ -706,6 +734,50 @@ mod tests {
         );
     }
 
+    /// Regression: a run that only ever verified small shapes priced the full block by prior
+    /// extrapolation and locked into `k=5` for its whole duration on Qwen4-35B-A3B `TP=1`
+    /// (`-10.8%`), because the measured `M=8` was actually cheaper than `M=6`. The full block
+    /// must be measured before it may be pruned.
+    #[test]
+    fn option_b_measures_the_full_block_before_pruning() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        ctrl.draft_ms[1] = 1.0;
+        ctrl.verify_ms[2] = 4.2;
+        ctrl.verify_ms[4] = 5.5;
+        ctrl.verify_ms[6] = 10.4;
+        let hard = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1];
+        assert_eq!(
+            ctrl.choose_single_verify_len(&hard),
+            7,
+            "full block is still unmeasured"
+        );
+        ctrl.verify_ms[8] = 10.0;
+        assert_eq!(
+            ctrl.choose_single_verify_len(&hard),
+            1,
+            "measured full block may be pruned"
+        );
+    }
+
+    /// While pruning, the full block is re-verified on a bounded cadence so its latency tracks
+    /// context-length regime shifts instead of going stale for the rest of the run.
+    #[test]
+    fn option_b_refreshes_the_full_block_on_a_bounded_cadence() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        // Cheap drafting on a steep MoE verify: one confident draft is worth verifying, the rest
+        // are not, so steady state prunes to k=1 well outside the dead-band.
+        ctrl.draft_ms[1] = 0.1;
+        for t in 1..=8 {
+            ctrl.verify_ms[t] = 5.0 * (1.0 + 0.3 * (t - 1) as f64);
+        }
+        let hard = [0.6, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1];
+        assert_eq!(ctrl.choose_single_verify_len(&hard), 1);
+        ctrl.rounds_observed = VERIFY_FULL_BLOCK_REFRESH_INTERVAL - 1;
+        assert_eq!(ctrl.choose_single_verify_len(&hard), 7);
+        ctrl.rounds_observed = VERIFY_FULL_BLOCK_REFRESH_INTERVAL;
+        assert_eq!(ctrl.choose_single_verify_len(&hard), 1);
+    }
+
     #[test]
     fn option_b_mixed_batch_allocates_budget_to_predictable_request() {
         let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
@@ -719,6 +791,37 @@ mod tests {
         assert!(
             keep[0] >= 5 && keep[1] <= 1,
             "expected coding req to get >=5 drafts and chat req <=1, got {keep:?}"
+        );
+    }
+
+    #[test]
+    fn option_b_batch_measures_the_full_block_before_pruning_and_refreshes() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 7, true);
+        ctrl.draft_ms[2] = 0.5;
+        for t in 1..=15 {
+            ctrl.verify_ms[t] = 2.0 + 0.6 * t as f64;
+        }
+        let hard_a = [0.1f32; 7];
+        let hard_b = [0.1f32; 7];
+        // Full batch total_verify = 2 + 14 = 16 is unmeasured: must verify full block.
+        assert_eq!(
+            ctrl.choose_batch_verify_lens(&[&hard_a, &hard_b]),
+            vec![7, 7]
+        );
+
+        // Once measured, pruning trims both hard requests.
+        ctrl.verify_ms[16] = 2.0 + 0.6 * 16.0;
+        let pruned = ctrl.choose_batch_verify_lens(&[&hard_a, &hard_b]);
+        assert!(
+            pruned.iter().sum::<usize>() < 14,
+            "expected pruning, got {pruned:?}"
+        );
+
+        // On the refresh cadence round, full batch block is verified again.
+        ctrl.rounds_observed = VERIFY_FULL_BLOCK_REFRESH_INTERVAL - 1;
+        assert_eq!(
+            ctrl.choose_batch_verify_lens(&[&hard_a, &hard_b]),
+            vec![7, 7]
         );
     }
 

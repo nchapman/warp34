@@ -649,6 +649,14 @@ pub(crate) fn run_bench(
                 .map_err(|e| e.to_string())?
         };
         let accepted = engine.speculative.as_ref().map(|p| p.last_accepted.clone());
+        let verified = engine
+            .speculative
+            .as_ref()
+            .map(|p| p.last_verified_drafts.clone());
+        let verify_ms_rounds = engine
+            .speculative
+            .as_ref()
+            .map(|p| p.last_verify_ms.clone());
         let verify_rounds = accepted.as_ref().map(Vec::len);
         let total_accepted: usize = accepted.as_ref().map_or(0, |v| v.iter().copied().sum());
         let mean_accepted_drafts = verify_rounds.and_then(|r| {
@@ -690,6 +698,8 @@ pub(crate) fn run_bench(
             "adaptive_draft": adaptive_draft,
             "prompt_source": prompt_source,
             "accepted_drafts_per_round": accepted,
+            "verified_drafts_per_round": verified,
+            "verify_ms_per_round": verify_ms_rounds,
             "verify_rounds": verify_rounds,
             "measured_rounds": verify_rounds.unwrap_or(metrics.gen_len.saturating_sub(1)),
             "prompt_token_ids": synth_prompt,

@@ -317,6 +317,19 @@ impl Qwen3_5Engine {
         }
     }
 
+    /// Draft rows a verify step can currently allocate GDN state slots for. With a checkpoint
+    /// pool, slot allocation never evicts radix-cached states, so the free count is a hard cap
+    /// and drafting beyond it only produces rows that get truncated (leaving the adaptive
+    /// controller pricing a full block that is never verified). Without one, allocation may
+    /// evict, so nothing is capped up front.
+    pub fn available_spec_verify_rows(&self) -> usize {
+        if self.has_checkpoint_pool() {
+            self.ranks[0].state_pool.free_count()
+        } else {
+            usize::MAX
+        }
+    }
+
     pub fn alloc_state_slot(&mut self) -> Option<i32> {
         let mut radix = std::mem::replace(&mut self.radix, MambaRadixCache::new(16, 64));
         let out = self.alloc_state_slot_from(&mut radix);

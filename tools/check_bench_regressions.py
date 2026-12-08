@@ -40,26 +40,38 @@ DEFAULT_WARP34_BIN = REPO_ROOT / "target" / "release" / "warp34"
 QUICK_SUITE_CASES: tuple[str, ...] = (
     "4b_tp1_plain",
     "4b_tp1_mtp_synth",
+    "4b_tp1_mtp_synth_fixed",
     "4b_tp1_mtp_realistic",
+    "4b_tp1_mtp_realistic_fixed",
     "sensenova_9b_tp1_dflash2_synth",
+    "sensenova_9b_tp1_dflash2_synth_fixed",
 )
 
 FULL_SUITE_CASES: tuple[str, ...] = (
     "4b_tp1_plain",
     "4b_tp1_mtp_synth",
+    "4b_tp1_mtp_synth_fixed",
     "4b_tp1_mtp_realistic",
+    "4b_tp1_mtp_realistic_fixed",
     "4b_tp2_plain",
     "4b_tp2_mtp_synth",
+    "4b_tp2_mtp_synth_fixed",
     "9b_tp1_lora_heretic",
     "sensenova_9b_tp1_plain",
     "sensenova_9b_tp1_mtp_synth",
+    "sensenova_9b_tp1_mtp_synth_fixed",
     "sensenova_9b_tp1_dflash2_synth",
+    "sensenova_9b_tp1_dflash2_synth_fixed",
     "27b_tp2_plain",
     "27b_tp2_mtp_synth",
+    "27b_tp2_mtp_synth_fixed",
     "27b_tp2_dflash2_synth",
+    "27b_tp2_dflash2_synth_fixed",
     "35b_tp2_plain",
     "35b_tp2_mtp_synth",
+    "35b_tp2_mtp_synth_fixed",
     "flash_next_tp2_mtp_synth",
+    "flash_next_tp2_mtp_synth_fixed",
 )
 
 
@@ -92,6 +104,7 @@ class CaseEvaluation:
     competitor_summary: str
     metrics: tuple[MetricComparison, ...]
     invariant_failures: tuple[str, ...]
+    max_regression_pct: float = 12.0
 
     @property
     def profile(self) -> str:
@@ -271,12 +284,24 @@ def extract_decode_section(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+DEFAULT_MAX_REGRESSION_PCT: float = 12.0
+DEFAULT_ACCEPTANCE_TOLERANCE: float = 0.25
+
+
+def case_applies_to_profile(case_spec: dict[str, Any], profile: str) -> bool:
+    """A case with an explicit `profiles` list is deliberately scoped to those hardware profiles."""
+    declared = case_spec.get("profiles")
+    if not declared:
+        return True
+    return normalize_profile(profile) in {normalize_profile(str(p)) for p in declared}
+
+
 def format_mode_label(speculative: str | None, case_spec: dict[str, Any]) -> str:
-    if speculative == "mtp":
-        k = case_spec.get("mtp_k", 3)
-        return f"MTP-{k}"
-    if speculative == "dflash2":
-        return "DFlash2"
+    if speculative in ("mtp", "dflash2"):
+        label = f"MTP-{case_spec.get('mtp_k', 3)}" if speculative == "mtp" else "DFlash2"
+        # The latency-driven adaptive controller makes speculative results vary run to run, so
+        # the draft mode is part of a case's identity (fixed cases are bit-reproducible).
+        return f"{label} ({'adaptive' if case_spec.get('adaptive_draft', True) else 'fixed k'})"
     extra = case_spec.get("extra_args") or []
     if "--active-lora" in extra:
         idx = extra.index("--active-lora")
@@ -320,13 +345,30 @@ def evaluate_case(
     payload: dict[str, Any],
     baselines_doc: dict[str, Any],
     arch: str,
-    max_regression_pct: float = 12.0,
-    acceptance_tolerance: float = 0.25,
+    max_regression_pct: float | None = None,
+    acceptance_tolerance: float | None = None,
 ) -> CaseEvaluation:
     cases = baselines_doc.get("cases", {})
     if case_id not in cases:
         raise KeyError(f"unknown benchmark case {case_id!r} (known: {', '.join(sorted(cases))})")
     case_spec = cases[case_id]
+    # Adaptive cases key their `k*` off measured latency, so their baselines are single samples of
+    # a noisy process and declare a wider band than the bit-reproducible fixed-k twins. An explicit
+    # caller/CLI override takes precedence over per-case defaults so tightening `--max-regression-pct`
+    # is never silently ignored.
+    tolerance = case_spec.get("tolerance") or {}
+    eff_max_regression_pct = (
+        float(max_regression_pct)
+        if max_regression_pct is not None
+        else float(tolerance.get("max_regression_pct", DEFAULT_MAX_REGRESSION_PCT))
+    )
+    eff_acceptance_tolerance = (
+        float(acceptance_tolerance)
+        if acceptance_tolerance is not None
+        else float(tolerance.get("acceptance_tolerance", DEFAULT_ACCEPTANCE_TOLERANCE))
+    )
+    max_regression_pct = eff_max_regression_pct
+    acceptance_tolerance = eff_acceptance_tolerance
     hw_map = case_spec.get("hardware", {})
     norm_profile = normalize_profile(arch)
     hw_base = resolve_hardware_baseline(hw_map, norm_profile)
@@ -502,6 +544,7 @@ def evaluate_case(
         ),
         metrics=tuple(comparisons),
         invariant_failures=tuple(invariant_failures),
+        max_regression_pct=max_regression_pct,
     )
 
 
@@ -514,15 +557,24 @@ def _as_opt_float(val: Any) -> float | None:
 def render_markdown_report(
     evaluations: list[CaseEvaluation],
     arch: str,
-    max_regression_pct: float,
+    max_regression_pct: float | None = None,
 ) -> str:
     lines: list[str] = []
     passed_count = sum(1 for e in evaluations if e.passed)
     total_count = len(evaluations)
     status_badge = "PASS" if passed_count == total_count else "FAIL"
 
+    eff_bands = sorted({ev.max_regression_pct for ev in evaluations})
+    if len(eff_bands) > 1:
+        band_str = f"{eff_bands[0]:.1f}%–{eff_bands[-1]:.1f}%"
+    elif len(eff_bands) == 1:
+        band_str = f"{eff_bands[0]:.1f}%"
+    else:
+        fallback = DEFAULT_MAX_REGRESSION_PCT if max_regression_pct is None else max_regression_pct
+        band_str = f"{fallback:.1f}%"
+
     lines.append(
-        f"### `warp34 bench` Regression & Comparison Report (`{arch}`, `{status_badge}` {passed_count}/{total_count}, max regression `{max_regression_pct:.1f}%`)"
+        f"### `warp34 bench` Regression & Comparison Report (`{arch}`, `{status_badge}` {passed_count}/{total_count}, max regression `{band_str}`)"
     )
     lines.append("")
     lines.append(
@@ -616,6 +668,9 @@ def build_bench_command(
                 str(case_spec["draft_model"]),
             ]
         )
+    if spec in ("mtp", "dflash2"):
+        # Pin the draft mode instead of inheriting the product default (`--adaptive-draft`).
+        cmd.append("--adaptive-draft" if case_spec.get("adaptive_draft", True) else "--no-adaptive-draft")
     for arg in case_spec.get("extra_args", []):
         cmd.append(str(arg))
     cmd.extend(["--out", str(out_json)])
@@ -650,8 +705,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-regression-pct",
         type=float,
-        default=12.0,
-        help="Maximum allowed throughput regression percentage below baseline (default: 12.0)",
+        default=None,
+        help="Override maximum allowed throughput regression percentage below baseline for all cases (default: 12.0, or per-case tolerance when declared)",
     )
     parser.add_argument(
         "--input",
@@ -758,6 +813,14 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
                 case_spec = all_cases[case_id]
                 req_tp = int(case_spec.get("tp", 1))
+                if not case_applies_to_profile(case_spec, profile):
+                    # Deliberately scoped case (e.g. a fixed-k twin baselined on one card so
+                    # far): not applicable here, so not a `--strict` skip.
+                    print(
+                        f"[bench-gate] {case_id}: not applicable to {profile} (declared profiles: {case_spec.get('profiles')})",
+                        file=sys.stderr,
+                    )
+                    continue
                 if req_tp > gpu_count:
                     msg = f"{case_id}: requires TP={req_tp}, found {gpu_count} visible GPU(s)"
                     print(f"[bench-gate] skipping {msg}", file=sys.stderr)

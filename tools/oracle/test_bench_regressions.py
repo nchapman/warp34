@@ -179,7 +179,7 @@ class BenchRegressionsTests(unittest.TestCase):
             max_regression_pct=12.0,
         )
         self.assertTrue(ev.passed)
-        self.assertEqual(ev.mode_label, "MTP-3")
+        self.assertEqual(ev.mode_label, "MTP-3 (adaptive)")
         self.assertEqual(ev.prompt_source, "synthetic")
         self.assertIn("vLLM 0.31.0", ev.competitor_summary)
 
@@ -331,18 +331,109 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertIn("--active-lora", cmd_lora)
         self.assertIn("cai", cmd_lora)
 
+    def test_speculative_cases_pin_draft_mode_with_wider_adaptive_tolerance(self) -> None:
+        cases = self.baselines["cases"]
+        for cid, case in cases.items():
+            spec = case.get("speculative")
+            if spec not in ("mtp", "dflash2"):
+                self.assertNotIn("adaptive_draft", case, cid)
+                continue
+            self.assertIs(bool, type(case.get("adaptive_draft")), f"{cid} must pin adaptive_draft")
+            tol = case.get("tolerance") or {}
+            if case["adaptive_draft"]:
+                # Latency-driven `k*` is a noisy process; its single-sample baseline needs room.
+                self.assertGreater(tol.get("max_regression_pct", 0.0), 12.0, cid)
+                self.assertGreater(tol.get("acceptance_tolerance", 0.0), 0.25, cid)
+            else:
+                self.assertEqual(tol, {}, f"{cid} fixed-k cases keep the tight default band")
+            cmd = bench_reg.build_bench_command(
+                pathlib.Path("/bin/warp34"), case, pathlib.Path("/tmp/out.json")
+            )
+            flag = "--adaptive-draft" if case["adaptive_draft"] else "--no-adaptive-draft"
+            self.assertIn(flag, cmd, cid)
+            self.assertNotIn("--adaptive-draft" if flag == "--no-adaptive-draft" else "--no-adaptive-draft", cmd, cid)
+        # Every adaptive speculative case in a suite has a bit-reproducible fixed-k twin.
+        for cid in bench_reg.QUICK_SUITE_CASES + bench_reg.FULL_SUITE_CASES:
+            case = cases[cid]
+            if case.get("speculative") in ("mtp", "dflash2") and case.get("adaptive_draft"):
+                twin = cases[f"{cid}_fixed"]
+                self.assertFalse(twin["adaptive_draft"])
+                for key in ("model", "tp", "kv_format", "stage", "prompt_len", "gen_len", "batch_size", "speculative"):
+                    self.assertEqual(twin[key], case[key], f"{cid}_fixed: {key}")
+                self.assertEqual(twin.get("profiles"), ["rtx_3090_ti"], "twins are baselined on one card so far")
+                self.assertTrue(bench_reg.case_applies_to_profile(twin, "sm_86"))
+                self.assertFalse(bench_reg.case_applies_to_profile(twin, "rtx_4090"))
+                self.assertTrue(bench_reg.case_applies_to_profile(case, "rtx_4090"))
+                self.assertEqual(
+                    bench_reg.format_mode_label(case["speculative"], twin),
+                    bench_reg.format_mode_label(case["speculative"], case).replace("(adaptive)", "(fixed k)"),
+                )
+
+    def test_evaluate_case_uses_per_case_tolerance(self) -> None:
+        adaptive, fixed = "sensenova_9b_tp1_dflash2_synth", "sensenova_9b_tp1_dflash2_synth_fixed"
+
+        def payload(base: dict) -> dict:
+            return {
+                "tp": 1,
+                "speculative": "dflash2",
+                "decode": {
+                    "tp": 1,
+                    "cuda_graph": True,
+                    "speculative": "dflash2",
+                    "prompt_source": "synthetic",
+                    "verify_rounds": 30,
+                    "mean_accepted_drafts": round(base["mean_accepted_drafts"] - 0.45, 4),
+                    "prefill_tok_per_s": base["prefill_tok_per_s"],
+                    "decode_tok_per_s": round(base["decode_tok_per_s"] * 0.84, 1),
+                },
+            }
+
+        adaptive_base = self.baselines["cases"][adaptive]["hardware"]["rtx_3090_ti"]
+        fixed_base = self.baselines["cases"][fixed]["hardware"]["rtx_3090_ti"]
+        # 16% below baseline with 0.45 fewer accepted drafts: inside the adaptive band (20% / 0.5) ...
+        self.assertTrue(bench_reg.evaluate_case(adaptive, payload(adaptive_base), self.baselines, "sm_86").passed)
+        # ... but outside the fixed-k twin's default band (12% / 0.25).
+        ev = bench_reg.evaluate_case(fixed, payload(fixed_base), self.baselines, "sm_86")
+        self.assertFalse(ev.passed)
+        self.assertEqual(
+            {m.metric for m in ev.metrics if not m.passed},
+            {"decode_tok_per_s", "mean_accepted_drafts"},
+        )
+        # A 10% dip passes both: the adaptive band is wider, not a free pass for real regressions.
+        near = payload(fixed_base)
+        near["decode"]["decode_tok_per_s"] = round(fixed_base["decode_tok_per_s"] * 0.90, 1)
+        near["decode"]["mean_accepted_drafts"] = fixed_base["mean_accepted_drafts"] - 0.2
+        ev_fixed = bench_reg.evaluate_case(fixed, near, self.baselines, "sm_86")
+        ev_adapt = bench_reg.evaluate_case(adaptive, near, self.baselines, "sm_86")
+        self.assertTrue(ev_fixed.passed)
+        self.assertTrue(ev_adapt.passed)
+        # Explicit CLI/caller override takes precedence over per-case tolerance.
+        ev_tight = bench_reg.evaluate_case(
+            adaptive, near, self.baselines, "sm_86", max_regression_pct=5.0
+        )
+        self.assertFalse(ev_tight.passed)
+        self.assertEqual(ev_tight.max_regression_pct, 5.0)
+        # Mixed-band report header reflects the effective range, not a single ignored number.
+        md = bench_reg.render_markdown_report([ev_fixed, ev_adapt], "rtx_3090_ti")
+        self.assertIn("max regression `12.0%–20.0%`", md)
+        # Profile scoping normalizes both sides so aliases match canonical profiles.
+        self.assertTrue(bench_reg.case_applies_to_profile({"profiles": ["sm_86"]}, "rtx_3090_ti"))
+        self.assertFalse(bench_reg.case_applies_to_profile({"profiles": ["sm_86"]}, "rtx_4090"))
+
     def test_multi_card_baselines_cover_all_three_profiles(self) -> None:
         cases = self.baselines["cases"]
         for cid in bench_reg.FULL_SUITE_CASES:
             hw = cases[cid]["hardware"]
-            for profile in ("rtx_3090_ti", "rtx_3090", "rtx_4090"):
+            required = tuple(cases[cid].get("profiles") or ("rtx_3090_ti", "rtx_3090", "rtx_4090"))
+            for profile in required:
                 self.assertIn(profile, hw, f"{cid} missing {profile} baseline")
                 self.assertGreater(hw[profile]["decode_tok_per_s"], 0.0)
                 self.assertIn("gpu_label", hw[profile])
-            # rtx_3090 must track the exact same metric set as rtx_3090_ti
-            ti_metrics = {k for k in hw["rtx_3090_ti"] if k not in ("gpu_label", "note")}
-            r3090_metrics = {k for k in hw["rtx_3090"] if k not in ("gpu_label", "note")}
-            self.assertEqual(r3090_metrics, ti_metrics, f"{cid} rtx_3090 metric mismatch")
+            if "rtx_3090" in required:
+                # rtx_3090 must track the exact same metric set as rtx_3090_ti
+                ti_metrics = {k for k in hw["rtx_3090_ti"] if k not in ("gpu_label", "note")}
+                r3090_metrics = {k for k in hw["rtx_3090"] if k not in ("gpu_label", "note")}
+                self.assertEqual(r3090_metrics, ti_metrics, f"{cid} rtx_3090 metric mismatch")
             self.assertNotIn("sm_80", hw, f"{cid} should not carry dropped sm_80 baseline")
             self.assertNotIn("sm_86", hw, f"{cid} should use per-card profile keys")
             self.assertNotIn("sm_89", hw, f"{cid} should use per-card profile keys")
