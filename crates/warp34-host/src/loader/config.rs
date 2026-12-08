@@ -2085,23 +2085,6 @@ impl ModelConfig {
             })
     }
 
-    /// True for the official Qwen4 generation (`Qwen4Moe*` / dense `Qwen4*` architectures,
-    /// i.e. `qwen4_moe` / `qwen4` before `normalize_qwen4_model_type`), excluding
-    /// `Qwen4Exp` (Qwen3.8-Flash-Next). Both share the `qwen4_exp` config family and
-    /// carry PLE, so `architectures` is the only post-load discriminator. Used to pick
-    /// DFlash2 drafter defaults that differ between the two release lineages.
-    pub fn is_qwen4_release(&self) -> bool {
-        self.architectures.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "Qwen4MoeForConditionalGeneration"
-                    | "Qwen4MoeForCausalLM"
-                    | "Qwen4ForConditionalGeneration"
-                    | "Qwen4ForCausalLM"
-            )
-        })
-    }
-
     pub fn uses_hyper_connection(&self) -> bool {
         self.hc_count > 1
     }

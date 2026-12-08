@@ -2,7 +2,7 @@
 mod common;
 use warp34_host::{
     cache::KvFormatPolicy,
-    dflash::{DFlash2Config, DFlash2Rank, DraftCandidates},
+    dflash::{DFlash2Config, DFlash2Rank, DFlashTargetHiddenReduction, DraftCandidates},
     model::Qwen3_5Engine,
 };
 use warp34_kernels::ffi::{WARP34_KV_FORMAT_BF16, WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX};
@@ -33,6 +33,34 @@ fn cached_dflash_configs_and_candidate_merge() {
         assert_eq!(cfg.target_layers, vec![5, 15, 25, 35, 45]);
         assert_eq!(cfg.model.hidden_size, 2560);
         assert_eq!(cfg.model.head_dim, 128);
+    }
+    // Our HyperConnection drafters must declare the tap read-out they were trained on:
+    // neither upstream publisher does, `fc.weight` cannot disambiguate `StreamMean` from
+    // `NextBlockAttnMix`, and a silent mismatch collapses long-context acceptance.
+    for (repo, taps, declared) in [
+        (
+            "nchapman/Qwen3.8-Flash-Next-DFlash2-W4A16-HGPTQ",
+            vec![5, 15, 25, 35, 45],
+            DFlashTargetHiddenReduction::StreamMean,
+        ),
+        (
+            "nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+            vec![19, 23, 27, 31, 35],
+            DFlashTargetHiddenReduction::NextBlockAttnMix,
+        ),
+    ] {
+        let Some(dir) =
+            common::require_or_skip_cached_model(repo, "cached_dflash_configs_and_candidate_merge")
+        else {
+            continue;
+        };
+        let cfg = DFlash2Config::load(&dir).unwrap();
+        assert_eq!(cfg.target_layers, taps, "{repo}");
+        assert_eq!(
+            cfg.target_hidden_reduction,
+            Some(declared),
+            "{repo} must declare dflash_config.feature_source"
+        );
     }
     let a = DraftCandidates {
         ids: vec![0, 1, 2, 3],

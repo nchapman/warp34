@@ -55,11 +55,12 @@ const DFLASH2_FORWARD_GRAPH_ARENA_BYTES: usize = 48 * 1024 * 1024;
 
 /// How a multi-stream HyperConnection target layer (`hc_count > 1`) is reduced to a
 /// single `[rows, hidden_size]` feature vector for a `DFlash` / `DFlash2` tap slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DFlashTargetHiddenReduction {
     /// Unweighted mean across the `hc_count` residual streams at the end of block `l`
     /// (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
-    /// Used by `Qwen3.8-Flash-Next-DFlash2`.
+    /// The default for an undeclared read-out; declared by `Qwen3.8-Flash-Next-DFlash2`.
+    #[default]
     StreamMean,
     /// Mixed pre-attention input (`attn_hyper_connection` output) of block `l + 1`
     /// (or `hyper_connection_mixer` output when `l + 1 == num_hidden_layers`).
@@ -149,31 +150,15 @@ impl DFlash2Config {
     /// Resolves how a multi-stream HyperConnection target (`target_cfg.hc_count > 1`) should
     /// reduce each tapped block into `[rows, hidden_size]` for this drafter.
     ///
-    /// Explicit `target_hidden_reduction` / `feature_source` in `config.json` always wins.
-    /// When omitted, the official Qwen4 release lineage (`Qwen4Moe*` / dense `Qwen4*`, e.g.
-    /// `Qwen4-35B-A3B`) with QSA and a DFlash2 drafter (`has_conv()`) defaults to
-    /// [`DFlashTargetHiddenReduction::NextBlockAttnMix`] (matching the `RadixArk/Qwen4-35B-A3B-Dflash2`
-    /// training feature source, which that checkpoint does not declare), while `Qwen3.8-Flash-Next`
-    /// (`Qwen4Exp*`) and other HyperConnection targets default to
-    /// [`DFlashTargetHiddenReduction::StreamMean`]. Both lineages carry PLE, so `uses_ple()` is
-    /// deliberately not part of the guard.
+    /// The drafter `config.json` (`dflash_config.target_hidden_reduction` / `feature_source`)
+    /// is the only source of truth: `fc.weight` has the same shape under both read-outs, and the
+    /// two HyperConnection drafters in the fleet were trained on opposite ones
+    /// (`nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ` declares `attn_mix`,
+    /// `nchapman/Qwen3.8-Flash-Next-DFlash2-W4A16-HGPTQ` declares `stream_mean`), so the target
+    /// architecture is deliberately not consulted. An undeclared read-out is `StreamMean`.
     #[inline]
-    pub fn resolve_target_hidden_reduction(
-        &self,
-        target_cfg: &ModelConfig,
-    ) -> DFlashTargetHiddenReduction {
-        if let Some(explicit) = self.target_hidden_reduction {
-            return explicit;
-        }
-        if target_cfg.hc_count > 1
-            && target_cfg.uses_qsa()
-            && target_cfg.is_qwen4_release()
-            && self.has_conv()
-        {
-            DFlashTargetHiddenReduction::NextBlockAttnMix
-        } else {
-            DFlashTargetHiddenReduction::StreamMean
-        }
+    pub fn resolve_target_hidden_reduction(&self) -> DFlashTargetHiddenReduction {
+        self.target_hidden_reduction.unwrap_or_default()
     }
 
     /// True only when `sliding_window > 0` AND every drafter layer is `"sliding_attention"`.
@@ -5462,100 +5447,9 @@ mod memory_tests {
         let parsed = DFlash2Config::load(dir.path()).unwrap();
         assert_eq!(parsed.target_hidden_reduction, None);
 
-        // Mirrors the real `nchapman/Qwen4-35B-A3B-W4A16-HGPTQ` config: the official Qwen4 MoE
-        // release *does* carry PLE (`ple_layer_ids = [2]`), so a `!uses_ple()` guard here
-        // would silently fall back to `StreamMean` and collapse long-context acceptance.
-        let qwen4_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            qwen4_dir.path().join("config.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "architectures": ["Qwen4MoeForConditionalGeneration"],
-                "text_config": {
-                    "model_type": "qwen4_moe_text",
-                    "hidden_size": 2048,
-                    "num_hidden_layers": 40,
-                    "num_attention_heads": 32,
-                    "num_key_value_heads": 2,
-                    "head_dim": 256,
-                    "intermediate_size": 512,
-                    "vocab_size": 248320,
-                    "hc_count": 4,
-                    "hc_lowrank": 256,
-                    "ple_embed_dim": 2048,
-                    "ple_layer_ids": [2],
-                    "indexer_n_heads": 4,
-                    "indexer_head_dim": 128
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let qwen4_target = ModelConfig::from_dir(qwen4_dir.path()).unwrap();
-        assert!(
-            qwen4_target.uses_ple(),
-            "fixture must carry PLE like the real checkpoint"
-        );
+        // The read-out comes from the drafter config alone; the target architecture is never consulted.
         assert_eq!(
-            parsed.resolve_target_hidden_reduction(&qwen4_target),
-            DFlashTargetHiddenReduction::NextBlockAttnMix
-        );
-
-        // Dense Qwen4 (`Qwen4Exp` minus MoE and PLE) shares the official release lineage.
-        let qwen4_dense_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            qwen4_dense_dir.path().join("config.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "architectures": ["Qwen4ForConditionalGeneration"],
-                "text_config": {
-                    "model_type": "qwen4_text",
-                    "hidden_size": 2048,
-                    "num_hidden_layers": 40,
-                    "num_attention_heads": 32,
-                    "num_key_value_heads": 2,
-                    "head_dim": 256,
-                    "intermediate_size": 512,
-                    "vocab_size": 248320,
-                    "hc_count": 4,
-                    "indexer_n_heads": 16,
-                    "indexer_head_dim": 128
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let qwen4_dense_target = ModelConfig::from_dir(qwen4_dense_dir.path()).unwrap();
-        assert_eq!(
-            parsed.resolve_target_hidden_reduction(&qwen4_dense_target),
-            DFlashTargetHiddenReduction::NextBlockAttnMix
-        );
-
-        let qwen38_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            qwen38_dir.path().join("config.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "architectures": ["Qwen4ExpForConditionalGeneration"],
-                "text_config": {
-                    "model_type": "qwen4_exp_text",
-                    "hidden_size": 2560,
-                    "num_hidden_layers": 48,
-                    "num_attention_heads": 24,
-                    "num_key_value_heads": 2,
-                    "head_dim": 256,
-                    "intermediate_size": 640,
-                    "vocab_size": 248320,
-                    "hc_count": 4,
-                    "indexer_n_heads": 4,
-                    "indexer_head_dim": 128,
-                    "ple_embed_dim": 2560,
-                    "ple_layer_ids": [2]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let qwen38_target = ModelConfig::from_dir(qwen38_dir.path()).unwrap();
-        assert_eq!(
-            parsed.resolve_target_hidden_reduction(&qwen38_target),
+            parsed.resolve_target_hidden_reduction(),
             DFlashTargetHiddenReduction::StreamMean
         );
 
@@ -5595,14 +5489,7 @@ mod memory_tests {
             .unwrap();
             let loaded = DFlash2Config::load(dir.path()).unwrap();
             assert_eq!(loaded.target_hidden_reduction, Some(expected));
-            assert_eq!(
-                loaded.resolve_target_hidden_reduction(&qwen4_target),
-                expected
-            );
-            assert_eq!(
-                loaded.resolve_target_hidden_reduction(&qwen38_target),
-                expected
-            );
+            assert_eq!(loaded.resolve_target_hidden_reduction(), expected);
         }
 
         let mut bad_cfg = base_cfg;
