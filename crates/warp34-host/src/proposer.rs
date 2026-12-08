@@ -553,8 +553,27 @@ impl NativeProposer {
                     };
                     let taps = ranks[0].cfg.target_layers.clone();
                     let tap_final_postnorm = ranks[0].cfg.tap_final_postnorm;
+                    let target_hidden_reduction =
+                        ranks[0].cfg.resolve_target_hidden_reduction(&engine.cfg);
+                    if engine.cfg.hc_count > 1 {
+                        // Make the resolved tap feature source visible: an explicit config wins,
+                        // otherwise the Qwen4 release lineage defaults to `NextBlockAttnMix` and
+                        // every other HyperConnection target (e.g. Flash-Next) to `StreamMean`.
+                        let basis = if ranks[0].cfg.target_hidden_reduction.is_some() {
+                            "explicit dflash_config.feature_source"
+                        } else if target_hidden_reduction
+                            == crate::dflash::DFlashTargetHiddenReduction::NextBlockAttnMix
+                        {
+                            "default: Qwen4 release lineage"
+                        } else {
+                            "default: not a Qwen4 release; set dflash_config.feature_source to override"
+                        };
+                        eprintln!(
+                            "[warp34] DFlash2 target_hidden_reduction={target_hidden_reduction:?} ({basis})"
+                        );
+                    }
                     let hc_tap_next_attn_mix = engine.cfg.hc_count > 1
-                        && ranks[0].cfg.resolve_target_hidden_reduction(&engine.cfg)
+                        && target_hidden_reduction
                             == crate::dflash::DFlashTargetHiddenReduction::NextBlockAttnMix;
                     let k = ranks[0].cfg.block_size - 1;
                     // Host memos store projected `ctx = rms_norm(fc(tap_aux))` (`1 × H × 2B`, 5× smaller

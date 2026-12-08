@@ -245,6 +245,16 @@ pub(crate) struct Tp1VsTp2Summary {
     pub drafter_rel_l2: f64,
     pub drafter_cosine: f64,
     pub compared_drafter_hidden: bool,
+    /// Raw pre-projection drafter feature tap (`tap_aux_bf16`): the HyperConnection feature
+    /// (`StreamMean` mean or `NextBlockAttnMix` `attn_hyper_connection` output) before the
+    /// drafter's `fc` + `hidden_norm` collapse it into `drafter_hidden`. It is a small-norm raw
+    /// intermediate whose TP-sharded reduction-order drift inflates relative to its norm (the
+    /// same effect as the `_attn_or_gdn_out` raw streams above), so it is reported and gated at
+    /// the drafter tolerance rather than the strict target gate. The drafter's parity signals
+    /// remain `drafter_hidden` and the exact draft tokens.
+    pub tap_aux_rel_l2: f64,
+    pub tap_aux_cosine: f64,
+    pub compared_tap_aux: bool,
 }
 
 #[cfg(any(test, feature = "cuda"))]
@@ -260,6 +270,9 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
     let mut drafter_rel_l2 = 0.0f64;
     let mut drafter_cosine = 1.0f64;
     let mut compared_drafter_hidden = false;
+    let mut tap_aux_rel_l2 = 0.0f64;
+    let mut tap_aux_cosine = 1.0f64;
+    let mut compared_tap_aux = false;
     let mut names: Vec<&String> = tp1_tensors.keys().collect();
     names.sort_by_key(|name| {
         if *name == "embed" {
@@ -322,6 +335,13 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
             drafter_rel_l2 = rel;
             drafter_cosine = cos;
             compared_drafter_hidden = true;
+        } else if name == "tap_aux_bf16" {
+            // Drafter-side raw feature tap: measured, not put through the strict target gate
+            // (see `Tp1VsTp2Summary::tap_aux_rel_l2`).
+            let (_, rel, cos) = tensor_diff_metrics(vals1, vals2);
+            tap_aux_rel_l2 = rel;
+            tap_aux_cosine = cos;
+            compared_tap_aux = true;
         } else if !(is_multimodal
             && (name.ends_with("_attn_or_gdn_out") || name.ends_with("_mlp_out")))
         {
@@ -354,6 +374,9 @@ pub(crate) fn compare_tp1_vs_tp2_tensors(
         drafter_rel_l2,
         drafter_cosine,
         compared_drafter_hidden,
+        tap_aux_rel_l2,
+        tap_aux_cosine,
+        compared_tap_aux,
     })
 }
 
@@ -1082,6 +1105,9 @@ pub(crate) fn run_dump_diff(
             drafter_rel_l2,
             drafter_cosine,
             compared_drafter_hidden,
+            tap_aux_rel_l2,
+            tap_aux_cosine,
+            compared_tap_aux,
         } = compare_tp1_vs_tp2_tensors(
             &dump.tensors_f32,
             &dump_tp2.tensors_f32,
@@ -1108,12 +1134,13 @@ pub(crate) fn run_dump_diff(
                 && dump_tp2.draft_proposal_ids.len() == draft_len
                 && (draft_prefix_match >= 1 || draft_exact_match >= 3)
                 && drafter_cosine >= 0.95
+                && (!compared_tap_aux || tap_aux_cosine >= 0.95)
         } else {
             true
         };
         let spec_cmp = if spec_config.is_some() {
             format!(
-                " drafter_rel_l2={drafter_rel_l2:.6} drafter_cosine={drafter_cosine:.6} draft_prefix={draft_prefix_match}/{draft_len} draft_exact={draft_exact_match}/{draft_len} tp1_drafts={:?} tp2_drafts={:?}",
+                " drafter_rel_l2={drafter_rel_l2:.6} drafter_cosine={drafter_cosine:.6} tap_aux_rel_l2={tap_aux_rel_l2:.6} tap_aux_cosine={tap_aux_cosine:.6} draft_prefix={draft_prefix_match}/{draft_len} draft_exact={draft_exact_match}/{draft_len} tp1_drafts={:?} tp2_drafts={:?}",
                 dump.draft_proposal_ids, dump_tp2.draft_proposal_ids
             )
         } else {
@@ -1443,6 +1470,62 @@ mod tests {
             panic!("leave-layer raw stream must still be gated")
         };
         assert!(err.contains("exec_15_layer_15_attn_or_gdn_out"), "{err}");
+    }
+
+    /// `tap_aux_bf16` is the drafter's raw, pre-projection HyperConnection feature tap. Under
+    /// `NextBlockAttnMix` (the TP-sharded `attn_hyper_connection` output) its TP=1 vs TP=2
+    /// reduction-order drift can exceed the strict target gate while the projected
+    /// `drafter_hidden` and the draft tokens stay in parity, so it is measured and reported at the
+    /// drafter tolerance instead of failing the comparison — and the strict gate still applies to
+    /// every target tensor in the same dump.
+    #[test]
+    fn compare_tp1_vs_tp2_reports_raw_tap_aux_at_drafter_tolerance() {
+        let clean = (vec![1usize, 4usize], vec![1.0f32, 2.0, 3.0, 4.0]);
+        // ~6.5% relative drift on a well-scaled tensor: over the strict 0.05 target gate.
+        let tap_tp1 = (vec![1usize, 4usize], vec![0.5f32, 1.0, 1.5, 2.0]);
+        let tap_tp2 = (vec![1usize, 4usize], vec![0.5325f32, 1.065, 1.5975, 2.13]);
+
+        let mut tp1 = HashMap::new();
+        let mut tp2 = HashMap::new();
+        tp1.insert("layer_0_hidden_after".to_string(), clean.clone());
+        tp2.insert("layer_0_hidden_after".to_string(), clean.clone());
+        tp1.insert("drafter_hidden".to_string(), clean.clone());
+        tp2.insert("drafter_hidden".to_string(), clean.clone());
+        tp1.insert("tap_aux_bf16".to_string(), tap_tp1.clone());
+        tp2.insert("tap_aux_bf16".to_string(), tap_tp2.clone());
+
+        let summary = compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false)
+            .expect("raw tap drift must not fail the target gate");
+        assert!(summary.compared_tap_aux);
+        let (_, tap_rel, tap_cos) = tensor_diff_metrics(&tap_tp1.1, &tap_tp2.1);
+        assert!(
+            tap_rel > 0.05,
+            "fixture must exceed the strict gate: {tap_rel}"
+        );
+        assert!((summary.tap_aux_rel_l2 - tap_rel).abs() < 1e-9);
+        assert!((summary.tap_aux_cosine - tap_cos).abs() < 1e-9);
+        // The tap drift is not a target tensor: it must not leak into the strict metrics.
+        assert_eq!(summary.target_max_rel_l2, 0.0);
+        assert_eq!(summary.min_cosine, 1.0);
+        assert!(summary.compared_drafter_hidden);
+        assert_eq!(summary.drafter_cosine, 1.0);
+
+        // The identical drift on a target tensor in the same dump still fails.
+        tp1.insert("layer_1_hidden_after".to_string(), tap_tp1.clone());
+        tp2.insert("layer_1_hidden_after".to_string(), tap_tp2.clone());
+        let Err(err) = compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false) else {
+            panic!("target tensor drift must still be gated")
+        };
+        assert!(err.contains("layer_1_hidden_after"), "{err}");
+
+        // Without a tap in the dump, nothing is reported as compared.
+        tp1.remove("tap_aux_bf16");
+        tp2.remove("tap_aux_bf16");
+        tp1.remove("layer_1_hidden_after");
+        tp2.remove("layer_1_hidden_after");
+        let summary = compare_tp1_vs_tp2_tensors(&tp1, &tp2, false, false).unwrap();
+        assert!(!summary.compared_tap_aux);
+        assert_eq!(summary.tap_aux_cosine, 1.0);
     }
 
     #[test]

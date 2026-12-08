@@ -150,10 +150,13 @@ impl DFlash2Config {
     /// reduce each tapped block into `[rows, hidden_size]` for this drafter.
     ///
     /// Explicit `target_hidden_reduction` / `feature_source` in `config.json` always wins.
-    /// When omitted, `Qwen4` (`hc_count > 1 && uses_qsa()`) with `DFlash2` (`has_conv()`) defaults
-    /// to [`DFlashTargetHiddenReduction::NextBlockAttnMix`] (matching `RadixArk/Qwen4-35B-A3B-Dflash2`),
-    /// while other HyperConnection targets (such as `Qwen3.8-Flash-Next`) default to
-    /// [`DFlashTargetHiddenReduction::StreamMean`].
+    /// When omitted, the official Qwen4 release lineage (`Qwen4Moe*` / dense `Qwen4*`, e.g.
+    /// `Qwen4-35B-A3B`) with QSA and a DFlash2 drafter (`has_conv()`) defaults to
+    /// [`DFlashTargetHiddenReduction::NextBlockAttnMix`] (matching the `RadixArk/Qwen4-35B-A3B-Dflash2`
+    /// training feature source, which that checkpoint does not declare), while `Qwen3.8-Flash-Next`
+    /// (`Qwen4Exp*`) and other HyperConnection targets default to
+    /// [`DFlashTargetHiddenReduction::StreamMean`]. Both lineages carry PLE, so `uses_ple()` is
+    /// deliberately not part of the guard.
     #[inline]
     pub fn resolve_target_hidden_reduction(
         &self,
@@ -164,7 +167,7 @@ impl DFlash2Config {
         }
         if target_cfg.hc_count > 1
             && target_cfg.uses_qsa()
-            && !target_cfg.uses_ple()
+            && target_cfg.is_qwen4_release()
             && self.has_conv()
         {
             DFlashTargetHiddenReduction::NextBlockAttnMix
@@ -5459,13 +5462,52 @@ mod memory_tests {
         let parsed = DFlash2Config::load(dir.path()).unwrap();
         assert_eq!(parsed.target_hidden_reduction, None);
 
+        // Mirrors the real `nchapman/Qwen4-35B-A3B-W4A16-HGPTQ` config: the official Qwen4 MoE
+        // release *does* carry PLE (`ple_layer_ids = [2]`), so a `!uses_ple()` guard here
+        // would silently fall back to `StreamMean` and collapse long-context acceptance.
         let qwen4_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             qwen4_dir.path().join("config.json"),
             serde_json::to_vec(&serde_json::json!({
-                "architectures": ["Qwen4ForConditionalGeneration"],
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
                 "text_config": {
                     "model_type": "qwen4_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "intermediate_size": 512,
+                    "vocab_size": 248320,
+                    "hc_count": 4,
+                    "hc_lowrank": 256,
+                    "ple_embed_dim": 2048,
+                    "ple_layer_ids": [2],
+                    "indexer_n_heads": 4,
+                    "indexer_head_dim": 128
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let qwen4_target = ModelConfig::from_dir(qwen4_dir.path()).unwrap();
+        assert!(
+            qwen4_target.uses_ple(),
+            "fixture must carry PLE like the real checkpoint"
+        );
+        assert_eq!(
+            parsed.resolve_target_hidden_reduction(&qwen4_target),
+            DFlashTargetHiddenReduction::NextBlockAttnMix
+        );
+
+        // Dense Qwen4 (`Qwen4Exp` minus MoE and PLE) shares the official release lineage.
+        let qwen4_dense_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            qwen4_dense_dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "architectures": ["Qwen4ForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_text",
                     "hidden_size": 2048,
                     "num_hidden_layers": 40,
                     "num_attention_heads": 32,
@@ -5481,9 +5523,9 @@ mod memory_tests {
             .unwrap(),
         )
         .unwrap();
-        let qwen4_target = ModelConfig::from_dir(qwen4_dir.path()).unwrap();
+        let qwen4_dense_target = ModelConfig::from_dir(qwen4_dense_dir.path()).unwrap();
         assert_eq!(
-            parsed.resolve_target_hidden_reduction(&qwen4_target),
+            parsed.resolve_target_hidden_reduction(&qwen4_dense_target),
             DFlashTargetHiddenReduction::NextBlockAttnMix
         );
 
