@@ -228,6 +228,35 @@ class RunSuiteTests(unittest.TestCase):
                 self.assertIn("-i", cmd)
                 self.assertIn("1", cmd)
 
+    def test_soak_single_gpu_subphase_picks_freest_visible_gpu(self) -> None:
+        # A display card (GPU 0) with ~340 MiB less free VRAM than its idle sibling must lose
+        # to the sibling regardless of CUDA_VISIBLE_DEVICES order: the Qwen-Image edit path
+        # OOMs on the display card and fits on the idle one.
+        stdout = "0, 12658\n1, 13000\n"
+        for visible, expected in (("0,1", "1"), ("1,0", "1"), ("0", "0"), ("1", "1")):
+            with self.subTest(visible=visible):
+                fake = mock.Mock(stdout=stdout, returncode=0)
+                with mock.patch("subprocess.run", return_value=fake) as run_mock:
+                    picked = soak.pick_freest_visible_gpu(visible)
+                self.assertEqual(picked, expected)
+                cmd = run_mock.call_args[0][0]
+                self.assertIn("--query-gpu=index,memory.free", cmd)
+
+        # Unpinned / empty pinning leaves the environment alone.
+        self.assertIsNone(soak.pick_freest_visible_gpu(None))
+        self.assertIsNone(soak.pick_freest_visible_gpu(""))
+
+        # Any query failure or unrecognized index falls back to the first visible GPU.
+        cases = (
+            ("0,1", {"side_effect": FileNotFoundError("nvidia-smi")}, "0"),
+            ("1,0", {"side_effect": FileNotFoundError("nvidia-smi")}, "1"),
+            ("GPU-aaaa,GPU-bbbb", {"return_value": mock.Mock(stdout="0, 1000\n1, 2000\n")}, "GPU-aaaa"),
+        )
+        for visible, patch_kwargs, expected in cases:
+            with self.subTest(visible=visible):
+                with mock.patch("subprocess.run", **patch_kwargs):
+                    self.assertEqual(soak.pick_freest_visible_gpu(visible), expected)
+
     def test_bench_strict_skip_emits_report_without_type_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_bin = pathlib.Path(td) / "warp34"

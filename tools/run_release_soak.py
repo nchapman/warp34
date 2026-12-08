@@ -128,6 +128,42 @@ def query_vram_used_mib(cuda_visible_devices: str | None = None) -> float | None
         return None
 
 
+def pick_freest_visible_gpu(cuda_visible_devices: str | None) -> str | None:
+    """Return the visible GPU with the most free VRAM right now, or the first visible one.
+
+    Single-GPU (`--tp 1`) subphases run beside the desktop on display cards: the
+    Qwen-Image edit path leaves only ~1.7–2.0 GiB of headroom after the lazy transformer
+    load on a 24 GiB card, so a few hundred MiB of display VRAM on the first visible GPU
+    is enough to OOM it while an idle sibling card fits. Falls back to the first visible
+    GPU whenever the free-memory query fails or no GPUs are pinned.
+    """
+    if not cuda_visible_devices:
+        return None
+    visible = [g.strip() for g in cuda_visible_devices.split(",") if g.strip()]
+    if not visible:
+        return None
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        free_by_index = {
+            idx.strip(): float(free.strip())
+            for idx, free in (line.split(",") for line in proc.stdout.splitlines() if "," in line)
+        }
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+        return visible[0]
+    ranked = sorted(
+        (g for g in visible if g in free_by_index),
+        key=lambda g: free_by_index[g],
+        reverse=True,
+    )
+    return ranked[0] if ranked else visible[0]
+
+
 def query_process_rss_mib(pid: int) -> float | None:
     status_path = pathlib.Path(f"/proc/{pid}/status")
     try:
@@ -1019,10 +1055,9 @@ def run_qwen_image_http_soak(
     port = pick_free_port()
     log_path = out_dir / "qwen_image_http.server.log"
     env = os.environ.copy()
-    if cuda_visible_devices:
-        first_gpu = cuda_visible_devices.split(",")[0].strip()
-        if first_gpu:
-            env["CUDA_VISIBLE_DEVICES"] = first_gpu
+    image_gpu = pick_freest_visible_gpu(cuda_visible_devices)
+    if image_gpu:
+        env["CUDA_VISIBLE_DEVICES"] = image_gpu
     cmd = [
         str(warp34_bin),
         "serve",
@@ -1210,10 +1245,9 @@ def run_bonsai_5trit_soak(
     port = pick_free_port()
     log_path = out_dir / "bonsai_5trit.server.log"
     env = os.environ.copy()
-    if cuda_visible_devices:
-        first_gpu = cuda_visible_devices.split(",")[0].strip()
-        if first_gpu:
-            env["CUDA_VISIBLE_DEVICES"] = first_gpu
+    bonsai_gpu = pick_freest_visible_gpu(cuda_visible_devices)
+    if bonsai_gpu:
+        env["CUDA_VISIBLE_DEVICES"] = bonsai_gpu
     cmd = [
         str(warp34_bin),
         "serve",
