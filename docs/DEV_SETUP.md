@@ -57,6 +57,11 @@ profile needs Docker on the host (vLLM-based parity works without it).
 to the box (git-tracked + new files, excluding build artifacts), so **no git
 credentials are needed on it** (Vast refuses SSH agent forwarding).
 
+**Always rent a 2× box** (`2x3090` / `2x4090`). `gate`, `qualify` and `soak` hard-require
+2 visible GPUs — `tools/run_suite.py` preflight refuses fewer — and their single-GPU
+stages simply pin to the first card. A 1× rental cannot run any release suite, so
+there is no 1× use case for warp34 verification.
+
 ```sh
 export VAST_API_KEY=…                              # already in your secrets env
 tools/vast/up.sh 2x3090                            # ~$0.30/hr, core profile

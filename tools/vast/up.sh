@@ -7,6 +7,9 @@
 # to Vast beyond renting the machine. For any other provider, rent a CUDA 13.x
 # devel box yourself and run: git clone <repo> && cd warp34 && tools/dev-setup.sh
 #
+# ALWAYS 2x (2x3090 / 2x4090): gate/qualify/soak preflight requires 2 visible GPUs
+# and a 1x box cannot run any release suite — there is no 1x rental use case.
+#
 #   tools/vast/up.sh 2x3090                  # core checkpoints, cheapest reliable
 #   tools/vast/up.sh 2x4090 --profile full   # full fleet (qualify/bench)
 #   tools/vast/up.sh 2x3090 --profile oracle # + vLLM/SGLang donors
