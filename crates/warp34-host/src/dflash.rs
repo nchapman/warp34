@@ -306,21 +306,41 @@ impl DFlash2Config {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let use_sliding = body.get("use_sliding_window").and_then(Value::as_bool) == Some(true);
-        let raw_sliding_window = body
-            .get("sliding_window")
-            .and_then(Value::as_u64)
-            .filter(|&v| v > 0 && i32::try_from(v).is_ok())
-            .map(|v| v as usize);
+        let explicit_use_sliding = body.get("use_sliding_window").and_then(Value::as_bool);
+        let has_sliding_layer_type = body
+            .get("layer_types")
+            .and_then(Value::as_array)
+            .is_some_and(|types| {
+                types
+                    .iter()
+                    .any(|item| item.as_str() == Some("sliding_attention"))
+            });
+        let use_sliding = explicit_use_sliding == Some(true)
+            || (explicit_use_sliding.is_none() && has_sliding_layer_type);
+        let raw_sliding_window = [
+            body.get("sliding_window"),
+            root.get("sliding_window"),
+            dc.get("swa_window_size"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_u64)
+        .filter(|&v| v > 0 && i32::try_from(v).is_ok())
+        .map(|v| v as usize);
         let window = if use_sliding {
             raw_sliding_window.ok_or_else(|| loader_err("invalid DFlash sliding window"))?
         } else {
             0
         };
-        let explicit_is_causal = body
-            .get("is_causal")
-            .or_else(|| root.get("is_causal"))
-            .and_then(Value::as_bool);
+        let explicit_is_causal = [
+            body.get("is_causal"),
+            root.get("is_causal"),
+            dc.get("is_causal"),
+            dc.get("causal"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_bool);
         let sliding_non_causal = root
             .get("sliding_window_non_causal")
             .or_else(|| body.get("sliding_window_non_causal"))
@@ -4310,6 +4330,39 @@ impl DFlash2Rank {
         (path, confs)
     }
 
+    fn walk_greedy_edges_and_confs(
+        scores: &[f32],
+        candidate_ids: &[i32],
+        k: usize,
+        n: usize,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let mut path = Vec::with_capacity(k);
+        let mut confs = Vec::with_capacity(k);
+        let mut predecessor = 0;
+        for slot in 0..k {
+            let row = &scores[(slot * n + predecessor) * n..(slot * n + predecessor + 1) * n];
+            let mut winner = 0;
+            for j in 1..n {
+                if row[j] > row[winner] {
+                    winner = j;
+                }
+            }
+            let max_s = row[winner];
+            let mut denom = 0.0f32;
+            if max_s.is_finite() {
+                for &s in row {
+                    if s.is_finite() {
+                        denom += (s - max_s).exp();
+                    }
+                }
+            }
+            confs.push(if denom > 0.0 { 1.0 / denom } else { 0.0 });
+            path.push(candidate_ids[slot * n + winner]);
+            predecessor = winner;
+        }
+        (path, confs)
+    }
+
     pub fn collect_batched_select_greedy_host(
         &mut self,
         t: &Qwen3_5ModelRank,
@@ -4800,10 +4853,10 @@ impl DFlash2Rank {
             {
                 return Err(loader_err("nonfinite DFlash logits/edges"));
             }
+            let confs: Vec<f32> = raw[k..2 * k].iter().map(|&w| f32::from_bits(w)).collect();
             if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) =
                 Self::offloaded_moe_draft_confidence_gate(t)
             {
-                let confs: Vec<f32> = raw[k..2 * k].iter().map(|&w| f32::from_bits(w)).collect();
                 Self::truncate_path_by_step_confidences(
                     &mut path,
                     &confs,
@@ -4813,6 +4866,8 @@ impl DFlash2Rank {
                     allow_zero_drafts,
                 );
             }
+            let kept = path.len();
+            self.last_step_confs = confs.into_iter().take(kept).collect();
             return Ok(path);
         }
         let edges = self.scratch.alloc_aligned(k * n * n * 4)?;
@@ -4867,19 +4922,27 @@ impl DFlash2Rank {
             "DFlash candidate ids copy",
         )?;
         t.stream.synchronize()?;
-        let mut path = Vec::with_capacity(k);
-        let mut predecessor = 0;
-        for slot in 0..k {
-            let row = &scores[(slot * n + predecessor) * n..(slot * n + predecessor + 1) * n];
-            let mut winner = 0;
-            for j in 1..n {
-                if row[j] > row[winner] {
-                    winner = j;
-                }
-            }
-            path.push(candidate_ids[slot * n + winner]);
-            predecessor = winner;
+        let (mut path, confs) = Self::walk_greedy_edges_and_confs(&scores, &candidate_ids, k, n);
+        if path
+            .iter()
+            .any(|&id| id < 0 || id as usize >= self.cfg.model.vocab_size)
+        {
+            return Err(loader_err("nonfinite DFlash logits/edges"));
         }
+        if let Some((max_draft, min_step_conf, min_cum_conf, allow_zero_drafts)) =
+            Self::offloaded_moe_draft_confidence_gate(t)
+        {
+            Self::truncate_path_by_step_confidences(
+                &mut path,
+                &confs,
+                max_draft,
+                min_step_conf,
+                min_cum_conf,
+                allow_zero_drafts,
+            );
+        }
+        let kept = path.len();
+        self.last_step_confs = confs.into_iter().take(kept).collect();
         Ok(path)
     }
 
@@ -5783,7 +5846,54 @@ mod memory_tests {
                 DFlash2Rank::top1_ids_and_softmax_confs(&[3, 4], &[1.0, 2.0], 2, 1);
             assert_eq!(ids1, vec![3, 4]);
             assert_eq!(confs1, vec![1.0, 1.0]);
+
+            // Host lattice walk (`selector_rank > 256` fallback) computes step confidences
+            // from the active predecessor row at each slot.
+            // k=2, n=2:
+            // slot 0, pred 0: [1.0, 2.0] -> winner 1 (id 11), conf = 1 / (exp(-1) + 1)
+            // slot 1, pred 1: [0.0, 10.0] -> winner 1 (id 21), conf > 0.999
+            let scores = [
+                1.0, 2.0, // slot 0, pred 0 -> winner 1
+                9.0, 0.0, // slot 0, pred 1 (unused)
+                5.0, 0.0, // slot 1, pred 0 (unused because slot 0 winner == 1)
+                0.0, 10.0, // slot 1, pred 1 (used because slot 0 winner == 1)
+            ];
+            let (walk_ids, walk_confs) =
+                DFlash2Rank::walk_greedy_edges_and_confs(&scores, &[10, 11, 20, 21], 2, 2);
+            assert_eq!(walk_ids, vec![11, 21]);
+            let expected_conf0 = 1.0f32 / ((-1.0f32).exp() + 1.0);
+            assert!((walk_confs[0] - expected_conf0).abs() < 1e-4);
+            assert!(walk_confs[1] > 0.999);
         }
+
+        // `layer_types` with `"sliding_attention"` + `dflash_config.swa_window_size` (even when
+        // top-level `sliding_window` is `null` and `use_sliding_window` is omitted) and
+        // `dflash_config.causal` are accepted.
+        let mut swa_cfg = v1_cfg;
+        swa_cfg["sliding_window"] = serde_json::Value::Null;
+        swa_cfg["is_causal"] = serde_json::Value::Null;
+        swa_cfg["layer_types"] = serde_json::json!([
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention"
+        ]);
+        swa_cfg["dflash_config"]["swa_window_size"] = serde_json::json!(1024);
+        swa_cfg["dflash_config"]["causal"] = serde_json::json!(true);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&swa_cfg).unwrap(),
+        )
+        .unwrap();
+        let parsed_swa = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(parsed_swa.window, 1024);
+        assert_eq!(
+            parsed_swa.layer_windows,
+            vec![1024, 1024, 1024, 1024, 1024, 0]
+        );
+        assert_eq!(parsed_swa.layer_is_causal, vec![true; 6]);
     }
 }
 
