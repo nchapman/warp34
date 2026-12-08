@@ -88,10 +88,10 @@ describe("chart observations", () => {
     const props = { points, label: "Latency", unit: "ms" };
     const { container, rerender } = render(<Chart {...props} showRequests />);
     const lines = container.querySelectorAll(".recharts-line-curve");
-    expect(lines).toHaveLength(2);
-    expect(lines[1]).toHaveAttribute("stroke", "var(--color-requests)");
-    expect(lines[1]).toHaveAttribute("stroke-dasharray", "5 3");
-    expect(lines[1].getAttribute("d")?.match(/M/g)).toHaveLength(3);
+    expect(lines).toHaveLength(1);
+    const bars = container.querySelectorAll(".recharts-bar-rectangle");
+    // Zero-count samples draw no bar; the five positive counts do.
+    expect(bars).toHaveLength(5);
     const axes = container.querySelectorAll(".recharts-yAxis");
     expect(axes).toHaveLength(2);
     const ticks = Array.from(
@@ -101,6 +101,7 @@ describe("chart observations", () => {
       (el) => el.textContent,
     );
     expect(ticks).toContain("3");
+    expect(ticks).toContain("4");
     expect(ticks.every((text) => /^\d+$/.test(text ?? ""))).toBe(true);
     expect(screen.getByRole("img")).toHaveAccessibleName(
       /Latest 1 ms.*Requests.*Latest count unavailable.*Peak 3 requests/,
@@ -114,6 +115,9 @@ describe("chart observations", () => {
     expect(screen.getByText(/Latency: .* ms/)).toBeInTheDocument();
     rerender(<Chart {...props} />);
     expect(container.querySelectorAll(".recharts-line-curve")).toHaveLength(1);
+    expect(container.querySelectorAll(".recharts-bar-rectangle")).toHaveLength(
+      0,
+    );
     expect(container.querySelectorAll(".recharts-yAxis")).toHaveLength(1);
     expect(screen.getByRole("img")).not.toHaveAccessibleName(/requests/i);
   });

@@ -1,5 +1,12 @@
 import { useId } from "react";
-import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
+import {
+  Bar,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  XAxis,
+  YAxis,
+} from "recharts";
 import {
   ChartContainer,
   ChartTooltip,
@@ -79,6 +86,9 @@ export function Chart({
   const counts = showRequests
     ? data.flatMap((p) => (p.requests == null ? [] : [p.requests]))
     : [];
+  // Keep a floor of 4 on the request scale so a single outstanding request reads
+  // as a low background bar instead of a full-height trace.
+  const requestMax = Math.max(4, ...counts);
   const latestCount = data.at(-1)?.requests;
   const requestSummary = showRequests
     ? ` Requests. ${latestCount == null ? "Latest count unavailable." : `Latest ${latestCount.toLocaleString()} requests.`}${counts.length ? ` Peak ${Math.max(...counts).toLocaleString()} requests in the observed window.` : ""}`
@@ -94,7 +104,7 @@ export function Chart({
       <ChartContainer
         config={{
           ...(showRequests && {
-            requests: { label: "Requests", color: "var(--chart-2)" },
+            requests: { label: "Requests", color: "var(--muted-foreground)" },
           }),
           value: {
             label,
@@ -105,7 +115,7 @@ export function Chart({
         style={{ height, width: "100%", minWidth: 0 }}
         initialDimension={{ width: 800, height }}
       >
-        <LineChart
+        <ComposedChart
           data={data}
           accessibilityLayer
           aria-label={`${label}: use arrow keys to explore observations`}
@@ -128,6 +138,8 @@ export function Chart({
             interval={0}
           />
           <YAxis
+            yAxisId="value"
+            orientation="right"
             domain={[0, max]}
             ticks={[0, max / 2, max]}
             tickFormatter={tick}
@@ -138,9 +150,9 @@ export function Chart({
           {showRequests && (
             <YAxis
               yAxisId="requests"
-              orientation="right"
+              orientation="left"
               allowDecimals={false}
-              domain={[0, Math.max(1, ...counts)]}
+              domain={[0, requestMax]}
               tickLine={false}
               axisLine={false}
               width={44}
@@ -168,7 +180,19 @@ export function Chart({
               />
             }
           />
+          {showRequests && (
+            <Bar
+              yAxisId="requests"
+              dataKey="requests"
+              fill="var(--color-requests)"
+              fillOpacity={0.3}
+              stroke="none"
+              barSize={4}
+              isAnimationActive={false}
+            />
+          )}
           <Line
+            yAxisId="value"
             dataKey="value"
             type="linear"
             stroke="var(--color-value)"
@@ -178,21 +202,7 @@ export function Chart({
             activeDot={{ r: 4 }}
             isAnimationActive={false}
           />
-          {showRequests && (
-            <Line
-              yAxisId="requests"
-              dataKey="requests"
-              type="linear"
-              stroke="var(--color-requests)"
-              strokeDasharray="5 3"
-              strokeWidth={2}
-              connectNulls={false}
-              dot={{ r: 2, strokeWidth: 0, fill: "var(--color-requests)" }}
-              activeDot={{ r: 4 }}
-              isAnimationActive={false}
-            />
-          )}
-        </LineChart>
+        </ComposedChart>
       </ChartContainer>
       {collecting && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-sm text-muted-foreground">

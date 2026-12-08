@@ -500,11 +500,11 @@ function Overview({ state }: { state: MetricsState }) {
             <div className="my-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
               <span className="legend">
                 <i className="w-5 border-t-2 border-[var(--chart-1)]" />
-                {isDecisionWorkload ? "Prompt" : "Output"} tok/s · left
+                {isDecisionWorkload ? "Prompt" : "Output"} tok/s · right
               </span>
               <span className="legend">
-                <i className="w-5 border-t-2 border-dashed border-[var(--chart-2)]" />
-                Requests · right
+                <i className="h-2.5 w-5 bg-[var(--muted-foreground)] opacity-30" />
+                Requests · left
               </span>
               <span className="muted">
                 {number(latest?.requests.running)} running ·{" "}

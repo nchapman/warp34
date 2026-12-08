@@ -45,7 +45,7 @@ describe("dashboard states", () => {
     const throughput = within(
       screen.getByRole("region", { name: "Generation throughput" }),
     );
-    expect(throughput.getByText("Requests · right")).toBeVisible();
+    expect(throughput.getByText("Requests · left")).toBeVisible();
     expect(throughput.getByText(/running · .* queued/)).toBeVisible();
     expect(
       within(
@@ -232,7 +232,7 @@ describe("dashboard states", () => {
         state={{ history: [s1, s2], connection: "live", error: null }}
       />,
     );
-    expect(screen.getByText("Prompt tok/s · left")).toBeVisible();
+    expect(screen.getByText("Prompt tok/s · right")).toBeVisible();
     expect(screen.getByText("1,000")).toBeVisible();
     expect(screen.getByText("Mean decision E2E")).toBeVisible();
     const throughput = within(
