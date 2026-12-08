@@ -1069,12 +1069,25 @@ static int marlin_gemm_impl(const warp34_exec* ex, const void* A, const void* B,
             // `num_bits <= 4`, `tile_smem * 2 <= max_shared_mem`, and `mn_tiles <= workspace_ints`)
             // fills 2 CTAs/SM across every SM with zero tail wave while keeping `blocks` fixed
             // across `M=1..16` (0-ULP decode/verify invariance).
-            if (num_bits <= 4 && !is_bf16 && !has_zp &&
+            // On `sm_89` (128 SMs, `max_shared_mem = 101,376 B`), `group_size = 64` `{128, 128, 256}`
+            // uses `tile_smem = 51,200 B` (1 CTA/SM, `tile_smem * 2 > max_shared_mem`), so
+            // `mn_tiles > sms` (e.g. 4B 144, 9B 192, 27B TP=2 136, 27B TP=1 272) suffers a
+            // 1.06x-1.50x tail wave unless we launch `blocks = sms` persistent CTAs (1 CTA/SM,
+            // deadlock-free in `barrier_acquire`, fixed across `M=1..16` for 0-ULP invariance).
+            const bool is_wide_128x128 =
+                num_bits <= 4 && !is_bf16 && !has_zp &&
                 th_cfg.thread_k == 128 && th_cfg.thread_n == 128 && th_cfg.num_threads == 256 &&
-                mn_tiles > sms * 2 && mn_tiles <= 512 && mn_tiles <= workspace_ints &&
-                (mn_tiles % sms) != 0 && (sms * 2 <= mn_tiles * k_tiles) &&
+                mn_tiles <= 512 && mn_tiles <= workspace_ints && (mn_tiles % sms) != 0;
+            const bool is_sm89_plus =
+                (dev_props.compute_major > 8) ||
+                (dev_props.compute_major == 8 && dev_props.compute_minor >= 9);
+            if (is_wide_128x128 && mn_tiles > sms * 2 && (sms * 2 <= mn_tiles * k_tiles) &&
                 (tile_smem * 2 <= max_shared_mem)) {
                 blocks = sms * 2;
+            } else if (is_sm89_plus && is_wide_128x128 && mn_tiles > sms &&
+                       (tile_smem * 2 > max_shared_mem) && (sms <= mn_tiles * k_tiles) &&
+                       (workspace_ints >= sms + 4)) {
+                blocks = sms;
             } else {
                 blocks = mn_tiles;
             }
