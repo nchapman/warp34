@@ -684,6 +684,10 @@ pub(crate) fn run_bench(
             "num_experts_per_tok": engine.cfg.num_experts_per_tok,
             "cuda_graph": engine.use_cuda_graph,
             "speculative": spec_label,
+            // Latency-driven adaptive draft pruning (`--adaptive-draft`, the default) makes the
+            // verify batch shape -- and therefore greedy tokens at numerical near-ties and the
+            // acceptance record -- vary run to run. Record it so results can be interpreted.
+            "adaptive_draft": adaptive_draft,
             "prompt_source": prompt_source,
             "accepted_drafts_per_round": accepted,
             "verify_rounds": verify_rounds,
