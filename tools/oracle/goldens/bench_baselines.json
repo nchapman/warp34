@@ -41,12 +41,12 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 201.6,
-          "prefill_tok_per_s": 11061.7,
-          "radix_ttft_speedup_x": 4.06,
-          "scheduler_aggregate_decode_tok_per_s": 1213.6,
-          "scheduler_total_tok_per_s": 5157.8,
-          "vision_ttft_speedup_x": 2.79
+          "decode_tok_per_s": 231.5,
+          "prefill_tok_per_s": 15164.6,
+          "radix_ttft_speedup_x": 3.48,
+          "scheduler_aggregate_decode_tok_per_s": 1406.3,
+          "scheduler_total_tok_per_s": 5976.7,
+          "vision_ttft_speedup_x": 3.9
         }
       }
     },
@@ -92,13 +92,13 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 571.4,
-          "prefill_tok_per_s": 11133.9,
+          "decode_tok_per_s": 648.2,
+          "prefill_tok_per_s": 15100.3,
           "mean_accepted_drafts": 2.97,
-          "radix_ttft_speedup_x": 4.04,
-          "scheduler_aggregate_decode_tok_per_s": 1388.0,
-          "scheduler_total_tok_per_s": 5898.9,
-          "vision_ttft_speedup_x": 2.67
+          "radix_ttft_speedup_x": 3.47,
+          "scheduler_aggregate_decode_tok_per_s": 1659.4,
+          "scheduler_total_tok_per_s": 7052.5,
+          "vision_ttft_speedup_x": 3.55
         }
       }
     },
@@ -133,8 +133,8 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 417.2,
-          "prefill_tok_per_s": 7239.3,
+          "decode_tok_per_s": 467.5,
+          "prefill_tok_per_s": 10051.0,
           "mean_accepted_drafts": 1.89
         }
       }
@@ -199,12 +199,12 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 292.3,
-          "prefill_tok_per_s": 9988.2,
-          "radix_ttft_speedup_x": 4.9,
-          "scheduler_aggregate_decode_tok_per_s": 1593.0,
-          "scheduler_total_tok_per_s": 6770.2,
-          "vision_ttft_speedup_x": 2.87
+          "decode_tok_per_s": 320.1,
+          "prefill_tok_per_s": 9650.8,
+          "radix_ttft_speedup_x": 4.52,
+          "scheduler_aggregate_decode_tok_per_s": 1625.2,
+          "scheduler_total_tok_per_s": 6907.1,
+          "vision_ttft_speedup_x": 3.95
         }
       }
     },
@@ -245,13 +245,13 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 883.7,
-          "prefill_tok_per_s": 11422.4,
+          "decode_tok_per_s": 875.7,
+          "prefill_tok_per_s": 9375.2,
           "mean_accepted_drafts": 2.97,
-          "radix_ttft_speedup_x": 4.47,
-          "scheduler_aggregate_decode_tok_per_s": 1949.7,
-          "scheduler_total_tok_per_s": 8286.1,
-          "vision_ttft_speedup_x": 3.12
+          "radix_ttft_speedup_x": 5.16,
+          "scheduler_aggregate_decode_tok_per_s": 1771.5,
+          "scheduler_total_tok_per_s": 7528.8,
+          "vision_ttft_speedup_x": 3.85
         }
       }
     },
@@ -291,7 +291,7 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 126.3
+          "decode_tok_per_s": 138.2
         }
       }
     },
@@ -329,12 +329,12 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 89.2,
-          "prefill_tok_per_s": 4914.1,
-          "radix_ttft_speedup_x": 4.5,
-          "scheduler_aggregate_decode_tok_per_s": 530.7,
-          "scheduler_total_tok_per_s": 2255.3,
-          "vision_ttft_speedup_x": 2.7
+          "decode_tok_per_s": 97.1,
+          "prefill_tok_per_s": 6378.2,
+          "radix_ttft_speedup_x": 3.87,
+          "scheduler_aggregate_decode_tok_per_s": 592.2,
+          "scheduler_total_tok_per_s": 2517.1,
+          "vision_ttft_speedup_x": 3.06
         }
       }
     },
@@ -375,13 +375,13 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 143.8,
-          "prefill_tok_per_s": 5239.4,
+          "decode_tok_per_s": 152.8,
+          "prefill_tok_per_s": 6256.1,
           "mean_accepted_drafts": 1.27,
-          "radix_ttft_speedup_x": 4.28,
-          "scheduler_aggregate_decode_tok_per_s": 552.3,
-          "scheduler_total_tok_per_s": 2347.4,
-          "vision_ttft_speedup_x": 2.68
+          "radix_ttft_speedup_x": 3.86,
+          "scheduler_aggregate_decode_tok_per_s": 616.4,
+          "scheduler_total_tok_per_s": 2619.6,
+          "vision_ttft_speedup_x": 3.02
         }
       }
     },
@@ -414,9 +414,9 @@
         },
         "rtx_4090": {
           "gpu_label": "1x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 202.2,
-          "prefill_tok_per_s": 4490.1,
-          "mean_accepted_drafts": 2.17
+          "decode_tok_per_s": 222.6,
+          "prefill_tok_per_s": 6230.5,
+          "mean_accepted_drafts": 2.1
         }
       }
     },
@@ -454,12 +454,12 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 80.3,
-          "prefill_tok_per_s": 1993.7,
-          "radix_ttft_speedup_x": 5.03,
-          "scheduler_aggregate_decode_tok_per_s": 402.8,
-          "scheduler_total_tok_per_s": 1712.0,
-          "vision_ttft_speedup_x": 2.85
+          "decode_tok_per_s": 89.5,
+          "prefill_tok_per_s": 1991.5,
+          "radix_ttft_speedup_x": 5.37,
+          "scheduler_aggregate_decode_tok_per_s": 415.9,
+          "scheduler_total_tok_per_s": 1767.8,
+          "vision_ttft_speedup_x": 3.28
         }
       }
     },
@@ -504,13 +504,13 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 195.1,
-          "prefill_tok_per_s": 1929.9,
+          "decode_tok_per_s": 220.9,
+          "prefill_tok_per_s": 1971.1,
           "mean_accepted_drafts": 2.15,
-          "radix_ttft_speedup_x": 5.06,
-          "scheduler_aggregate_decode_tok_per_s": 488.2,
-          "scheduler_total_tok_per_s": 2074.7,
-          "vision_ttft_speedup_x": 2.85
+          "radix_ttft_speedup_x": 5.3,
+          "scheduler_aggregate_decode_tok_per_s": 492.6,
+          "scheduler_total_tok_per_s": 2093.4,
+          "vision_ttft_speedup_x": 3.32
         }
       }
     },
@@ -549,8 +549,8 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090 (450W)",
-          "decode_tok_per_s": 228.3,
-          "prefill_tok_per_s": 1890.6,
+          "decode_tok_per_s": 248.4,
+          "prefill_tok_per_s": 1966.0,
           "mean_accepted_drafts": 3.5
         }
       }
@@ -683,8 +683,8 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 137.4,
-          "mean_accepted_drafts": 0.8,
+          "decode_tok_per_s": 257.5,
+          "mean_accepted_drafts": 2.15,
           "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }
