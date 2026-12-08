@@ -802,6 +802,13 @@ pub(crate) fn run_bench(
         };
         if vis_ready {
             engine.reset_all_states().map_err(|e| e.to_string())?;
+            // The vision parity gate compares cold vs warm greedy output. Compressed
+            // `WHT128-Q8_0` GDN checkpoints carry ~43 dB SNR roundtrip drift that can flip a
+            // near-tie first token (observed on `sm_89`, where `tq4` resolves the attention
+            // tail to hardware `FP8 E4M3` and shifts the cold logits). Retain exact `FP32`
+            // GDN state for this comparison so the gate demands bit-exact parity on every
+            // architecture; the compressed pool stays enabled for serving and other stages.
+            engine.set_exact_gdn_checkpoints(true);
             let urls = if image_urls.is_empty() {
                 vec!["rgb://https://warp34.test/bench_img_a.ppm".to_string()]
             } else {
@@ -893,7 +900,13 @@ pub(crate) fn run_bench(
                 "content_hash_isolated": content_hash_isolated,
                 "warm_decode_tok_per_s": warm.decode_tok_per_s,
                 "lossless_parity": lossless_parity,
+                "gdn_checkpoint_policy": "exact",
             });
+            // Restore the compressed serving default only with an empty radix: the exact
+            // FP32 nodes donated above are not `GdnCheckpointPool`-tagged, so flipping back
+            // while they are live would break checkpoint-pool slot accounting.
+            engine.reset_all_states().map_err(|e| e.to_string())?;
+            engine.set_exact_gdn_checkpoints(false);
         }
     }
 

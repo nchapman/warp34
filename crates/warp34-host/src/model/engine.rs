@@ -43,6 +43,11 @@ pub struct Qwen3_5Engine {
     pub dp_rank: usize,
     pub dp_size: usize,
     pub dp_prefix_pool: Option<std::sync::Arc<crate::dp_prefix_pool::SharedDpPrefixPool>>,
+    /// When `true`, radix GDN checkpoints retain raw `FP32` state slots instead of spilling
+    /// into the lossy `WHT128-Q8_0` [`crate::cache::GdnCheckpointPool`]. The pool stays
+    /// allocated but idle; donation/restore take the exact (no-pool) path. Used by the vision
+    /// bench parity gate so cold-vs-warm greedy output is bit-exact on every architecture.
+    pub(crate) exact_gdn_checkpoints: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -889,7 +894,15 @@ impl Qwen3_5Engine {
             dp_rank: 0,
             dp_size: rank_capacity.dp_size.max(1),
             dp_prefix_pool: None,
+            exact_gdn_checkpoints: false,
         })
+    }
+
+    /// Selects exact `FP32` GDN checkpoint retention (`true`) or the compressed
+    /// `WHT128-Q8_0` checkpoint pool (`false`, the serving default). Only safe to toggle
+    /// between requests with an empty radix cache (e.g. after [`Self::reset_all_states`]).
+    pub(crate) fn set_exact_gdn_checkpoints(&mut self, exact: bool) {
+        self.exact_gdn_checkpoints = exact;
     }
 
     /// Attaches the process-wide L2 Host-RAM prefix pool shared across DP replicas.

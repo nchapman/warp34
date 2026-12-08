@@ -589,12 +589,12 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 304.9,
-          "prefill_tok_per_s": 4275.9,
-          "radix_ttft_speedup_x": 5.68,
-          "scheduler_aggregate_decode_tok_per_s": 1219.4,
-          "scheduler_total_tok_per_s": 5182.3,
-          "vision_ttft_speedup_x": 3.29,
+          "decode_tok_per_s": 284.4,
+          "prefill_tok_per_s": 4744.2,
+          "radix_ttft_speedup_x": 5.26,
+          "scheduler_aggregate_decode_tok_per_s": 1231.2,
+          "scheduler_total_tok_per_s": 5232.7,
+          "vision_ttft_speedup_x": 3.45,
           "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }
@@ -637,13 +637,13 @@
         },
         "rtx_4090": {
           "gpu_label": "2x NVIDIA GeForce RTX 4090",
-          "decode_tok_per_s": 665.2,
-          "prefill_tok_per_s": 4644.3,
+          "decode_tok_per_s": 675.3,
+          "prefill_tok_per_s": 4544.4,
           "mean_accepted_drafts": 2.94,
-          "radix_ttft_speedup_x": 5.29,
-          "scheduler_aggregate_decode_tok_per_s": 1169.9,
-          "scheduler_total_tok_per_s": 4972.1,
-          "vision_ttft_speedup_x": 3.22,
+          "radix_ttft_speedup_x": 5.32,
+          "scheduler_aggregate_decode_tok_per_s": 1215.2,
+          "scheduler_total_tok_per_s": 5164.7,
+          "vision_ttft_speedup_x": 3.46,
           "note": "historical sm_89 reference; not re-measured on Vast 64640818"
         }
       }

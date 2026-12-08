@@ -326,10 +326,12 @@ impl Qwen3_5Engine {
 
     #[inline]
     pub fn has_checkpoint_pool(&self) -> bool {
-        self.ranks
-            .first()
-            .and_then(|r| r.checkpoint_pool.as_ref())
-            .is_some_and(|p| p.total_slots > 0)
+        !self.exact_gdn_checkpoints
+            && self
+                .ranks
+                .first()
+                .and_then(|r| r.checkpoint_pool.as_ref())
+                .is_some_and(|p| p.total_slots > 0)
     }
 
     fn try_alloc_lockstep_checkpoint_slot(&mut self) -> Option<i32> {
