@@ -222,6 +222,9 @@ impl TurnLog {
             "top_p": f32_json(params.top_p),
             "top_k": params.top_k,
             "min_p": f32_json(params.min_p),
+            "repetition_penalty": f32_json(params.repetition_penalty),
+            "presence_penalty": f32_json(params.presence_penalty),
+            "frequency_penalty": f32_json(params.frequency_penalty),
             "seed": params.seed,
         }));
         self
@@ -555,6 +558,9 @@ mod tests {
             top_p: 0.95,
             top_k: 20,
             min_p: 0.05,
+            repetition_penalty: 1.1,
+            presence_penalty: 0.5,
+            frequency_penalty: -0.2,
             seed: 42,
             ..Default::default()
         };
@@ -598,6 +604,10 @@ mod tests {
         assert_eq!(row["sampling"]["temperature"], 1.0);
         assert_eq!(row["sampling"]["top_p"], 0.95);
         assert_eq!(row["sampling"]["top_k"], 20);
+        assert_eq!(row["sampling"]["min_p"], 0.05);
+        assert_eq!(row["sampling"]["repetition_penalty"], 1.1);
+        assert_eq!(row["sampling"]["presence_penalty"], 0.5);
+        assert_eq!(row["sampling"]["frequency_penalty"], -0.2);
         assert_eq!(row["sampling"]["seed"], 42);
         assert_eq!(row["output_tokens"], 3);
         assert_eq!(row["reasoning_tokens"], 2);

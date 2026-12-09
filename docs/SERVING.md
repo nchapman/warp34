@@ -44,10 +44,12 @@ resolved defaults before any request overrides.
 **Seed is the exception to checkpoint inheritance.** For local text generation,
 an omitted or `null` request `seed` uses the server's `--seed` if set, otherwise
 Warp34 draws a fresh seed per request. To keep the old fixed default, start the
-server with `--seed 42`. To replay a sampled request, pass its effective
-`sampling.seed` from the `inference.turn_end` log as the request's `seed`.
-Automatically generated seeds are exactly representable as JSON numbers in
-JavaScript. Greedy decoding (`temperature: 0`) does not use the seed to pick tokens.
+server with `--seed 42`. When replaying a sampled request, use the original
+request and pass all the logged `sampling` fields from `inference.turn_end` as
+request fields, including `seed` and the three penalties. The seed alone won't
+preserve sampling behavior if the server defaults change. Automatically generated
+seeds are exactly representable as JSON numbers in JavaScript. Greedy decoding
+(`temperature: 0`) does not use the seed to pick tokens.
 
 ## Optional API authentication
 
