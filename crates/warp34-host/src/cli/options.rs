@@ -166,6 +166,7 @@ Serving Options (warp34 serve):
   --max-model-len <tokens>            Max total prompt + output tokens per request (supports 16k, 64k, etc.;
                                       auto-expands KV pool when --ctx-size/--kv-pages is omitted)
   --served-model-name, --alias <name> Public model ID advertised on /v1/models (default: model ID)
+  --lora-blend <name=adapter[:scale],...>  Serve a named blend of --lora-modules adapters (repeatable; default scale: 1.0)
   --api-key <val> | --api-key-env <v> Optional bearer token auth for all API operations, including aliases (not only /v1)
                                       Metrics (/metrics, /api/metrics, and /api/metrics/history), minimal health, and enabled webui remain unauthenticated
   --no-webui                         Disable the web UI only; metrics and API remain available
@@ -247,6 +248,7 @@ impl SamplingOverrides {
 pub(crate) struct ServeCliConfig {
     pub(crate) options: crate::server::ServeOptions,
     pub(crate) model_name: Option<String>,
+    pub(crate) lora_blends: Vec<crate::lora::LoraBlendSpec>,
     pub(crate) api_key: Option<String>,
     pub(crate) api_key_env: Option<String>,
     pub(crate) router_cloud: Option<String>,
@@ -1077,6 +1079,15 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
                     return Err("missing --lora-modules value".into());
                 }
             }
+            "--lora-blend" => {
+                if sub != "serve" {
+                    return Err("--lora-blend requires serve".into());
+                }
+                let value = revision_value(args, &mut i)?;
+                let blend = crate::lora::LoraBlendSpec::parse(&value)
+                    .map_err(|e| format!("invalid --lora-blend: {e}"))?;
+                serve.lora_blends.push(blend);
+            }
             "--lora" => {
                 i += 1;
                 let val = args.get(i).cloned().ok_or("missing --lora value")?;
@@ -1560,6 +1571,27 @@ pub(crate) fn validate_cuda_options(
     for (idx, a) in options.lora_modules.iter().enumerate() {
         if options.lora_modules[..idx].iter().any(|b| b.name == a.name) {
             return Err(format!("duplicate LoRA adapter name '{}'", a.name));
+        }
+    }
+    if !options.serve.lora_blends.is_empty() {
+        crate::lora::validate_lora_blends(&options.lora_modules, &options.serve.lora_blends)?;
+        let served_model_name = options
+            .serve
+            .model_name
+            .as_deref()
+            .unwrap_or(&options.model)
+            .trim();
+        // Adapter lookup also falls back to a case-insensitive match.
+        if let Some(blend) = options
+            .serve
+            .lora_blends
+            .iter()
+            .find(|blend| blend.name.eq_ignore_ascii_case(served_model_name))
+        {
+            return Err(format!(
+                "LoRA blend name '{}' conflicts with the served model name '{served_model_name}'",
+                blend.name
+            ));
         }
     }
     if let Some(ref active) = options.active_lora

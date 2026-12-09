@@ -1546,6 +1546,10 @@ pub(crate) fn run_serve(
         std::env::var("WARP34_HOST").ok().as_deref(),
     );
     let image_model = is_qwen_image_model(&resolved_model);
+    let lora_blends = std::mem::take(&mut serve.lora_blends);
+    if image_model && !lora_blends.is_empty() {
+        return Err("--lora-blend is only supported when serving text models".into());
+    }
     let sampling_overridden = serve.options.sampling_overrides.is_custom();
     let fixed_sampling_seed = serve.options.sampling_overrides.seed;
     if image_model && sampling_overridden {
@@ -1701,6 +1705,7 @@ pub(crate) fn run_serve(
             let bind_addr_loader = bind_addr.clone();
             let spec_config_loader = spec_config.clone();
             let lora_modules_loader = lora_modules.clone();
+            let lora_blends_loader = lora_blends.clone();
             Box::new(
                 move |_dp_rank, _dir: std::sync::Arc<crate::dp_router::DpPrefixDirectory>| {
                     let pages = ServeCliConfig::effective_kv_pages(
@@ -1710,7 +1715,7 @@ pub(crate) fn run_serve(
                     );
                     let state_slot_seqs =
                         serve_state_slot_seqs(max_num_seqs, spec_config_loader.as_ref());
-                    let mut engine = Qwen3_5Engine::load_for_serving_with_auto_fit_on_devices(
+                    let mut engine = Qwen3_5Engine::load_for_serving_with_lora_blends_on_devices(
                         &worker_model,
                         &devices,
                         effective_dp,
@@ -1721,10 +1726,9 @@ pub(crate) fn run_serve(
                         state_slot_seqs,
                         spec_config_loader.as_ref(),
                         &lora_modules_loader,
+                        &lora_blends_loader,
                     )
                     .map_err(|e| e.to_string())?;
-                    attach_cli_lora(&mut engine, &lora_modules_loader, None, false)
-                        .map_err(|e| e.to_string())?;
                     engine.set_adaptive_draft(adaptive_draft);
                     if dp_rank == 0
                         && let Some(r0) = engine.ranks.first()

@@ -55,6 +55,101 @@ fn f16s_from_f32s_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn serving_blend_reserve_counts_packed_slots_and_fused_shapes() {
+    use crate::lora::serving::{estimate_blended_lora_reserve, load_lora_blend_stack};
+
+    let cfg = ModelConfig::from_json(&serde_json::json!({
+        "model_type":"qwen3_5_moe", "num_hidden_layers":1, "hidden_size":128,
+        "num_attention_heads":2, "num_key_value_heads":1, "head_dim":64,
+        "layer_types":["full_attention"], "vocab_size":512,
+        "num_experts":2, "moe_intermediate_size":128
+    }))
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let modules: Vec<_> = ["one", "two"]
+        .into_iter()
+        .map(|name| {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("adapter_config.json"),
+                r#"{"peft_type":"LORA","r":3,"lora_alpha":3}"#,
+            )
+            .unwrap();
+            let a = f32s_to_bytes(&[1.0; 3 * 128]);
+            let b = f32s_to_bytes(&[2.0; 256 * 3]);
+            let expert = f32s_to_bytes(&[3.0; 2 * 3 * 128]);
+            write_safetensors_file(
+                &dir.join("adapter_model.safetensors"),
+                &[
+                    (
+                        "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                        "F32",
+                        &[3, 128],
+                        &a,
+                    ),
+                    (
+                        "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                        "F32",
+                        &[256, 3],
+                        &b,
+                    ),
+                    (
+                        "base_model.model.layers.0.mlp.experts.down_proj.lora_A.weight",
+                        "F32",
+                        &[2, 3, 128],
+                        &expert,
+                    ),
+                    (
+                        "base_model.model.layers.0.mlp.experts.down_proj.lora_B.weight",
+                        "F32",
+                        &[2, 128, 3],
+                        &expert,
+                    ),
+                ],
+            )
+            .unwrap();
+            LoraModuleSpec {
+                name: name.to_owned(),
+                path: dir.display().to_string(),
+                revision: None,
+                resolved_dir: Some(dir),
+            }
+        })
+        .collect();
+    let blends = [LoraBlendSpec::parse("both=one,two:0.5").unwrap()];
+    let stack = load_lora_blend_stack(&modules, &blends).unwrap();
+    assert_eq!(
+        stack.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["one", "two", "both"]
+    );
+    assert_eq!(
+        stack[2]
+            .get_layer_module(0, TargetLoraModule::QProj)
+            .unwrap()
+            .r,
+        6
+    );
+    // TP=2: full QKV is 256x128 even though only Q has weights; MoE has two
+    // 128x64 experts. The larger rank sets the stride in all three adapter slots.
+    let qkv = 3 * 8 * (256 + 128) * 2;
+    let moe = 3 * 2 * 6 * (128 + 64) * 2;
+    let workspace = crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS.max(6144) * 8 * 4;
+    assert_eq!(
+        estimate_blended_lora_reserve(&stack, &cfg, 2).unwrap(),
+        64 * 1024 * 1024 + qkv + moe + workspace
+    );
+
+    fs::write(tmp.path().join("one/joint_config.json"), "{}").unwrap();
+    let error = load_lora_blend_stack(&modules, &blends).unwrap_err();
+    assert!(
+        error.to_string().contains("has a decision profile"),
+        "{error}"
+    );
+}
+
 #[test]
 fn test_lora_module_spec_parsing() {
     let s1 = LoraModuleSpec::parse("heretic=nchapman/Qwen3.5-9B-Heretic-LoRA").unwrap();

@@ -318,6 +318,36 @@ impl Qwen3_5Engine {
         speculative: Option<&crate::proposer::SpeculativeConfig>,
         lora_modules: &[crate::lora::LoraModuleSpec],
     ) -> Result<Self> {
+        Self::load_for_serving_with_lora_blends_on_devices(
+            model_spec,
+            devices,
+            dp_size,
+            kv_policy,
+            allow_kv_format_stepdown,
+            requested_kv_pages,
+            use_cuda_graph,
+            max_num_seqs,
+            speculative,
+            lora_modules,
+            &[],
+        )
+    }
+
+    /// Serving loader for a registry with precomposed named LoRA blends.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_for_serving_with_lora_blends_on_devices(
+        model_spec: &str,
+        devices: &[i32],
+        dp_size: usize,
+        kv_policy: KvFormatPolicy,
+        allow_kv_format_stepdown: bool,
+        requested_kv_pages: Option<usize>,
+        use_cuda_graph: bool,
+        max_num_seqs: usize,
+        speculative: Option<&crate::proposer::SpeculativeConfig>,
+        lora_modules: &[crate::lora::LoraModuleSpec],
+        lora_blends: &[crate::lora::LoraBlendSpec],
+    ) -> Result<Self> {
         use crate::proposer::SpeculativeKind;
         let tp_size = devices.len();
         let base_state_slots = serving_state_slots(max_num_seqs)?;
@@ -328,13 +358,24 @@ impl Qwen3_5Engine {
         {
             return Err(loader_err("DFlash2 requires --draft-model"));
         }
-        let lora_reserve = crate::lora::estimate_lora_reserve_from_specs(lora_modules, tp_size)
+        let mut lora_reserve = crate::lora::estimate_lora_reserve_from_specs(lora_modules, tp_size)
             .map_err(|e| loader_err_ctx("LoRA memory preflight", e.to_string()))?;
         let mut selected = speculative.cloned();
         let dir = resolve_hf_model_dir(model_spec)
             .map_err(|e| loader_err_ctx("resolve target checkpoint", e.to_string()))?;
         let mut cfg = ModelConfig::from_dir(&dir)
             .map_err(|e| loader_err_ctx("target config", e.to_string()))?;
+        let blended_adapters = if lora_blends.is_empty() {
+            None
+        } else {
+            let adapters = crate::lora::serving::load_lora_blend_stack(lora_modules, lora_blends)
+                .map_err(|e| loader_err_ctx("LoRA blend preflight", e.to_string()))?;
+            let bytes =
+                crate::lora::serving::estimate_blended_lora_reserve(&adapters, &cfg, tp_size)
+                    .map_err(|e| loader_err_ctx("LoRA blend memory preflight", e.to_string()))?;
+            lora_reserve.device_bytes_per_rank = lora_reserve.device_bytes_per_rank.max(bytes);
+            Some(adapters)
+        };
         let archive = SafetensorsArchive::open(&dir)
             .map_err(|e| loader_err_ctx("SafetensorsArchive::open", e.to_string()))?;
         let mut capacity = PoolCapacity {
@@ -437,7 +478,9 @@ impl Qwen3_5Engine {
                 "DFlash preflight page bound exceeded by target pool",
             ));
         }
-        if !lora_modules.is_empty() {
+        if let Some(adapters) = blended_adapters {
+            engine.attach_lora_hosts(&adapters, lora_modules.len())?;
+        } else if !lora_modules.is_empty() {
             engine.attach_lora_adapters(lora_modules)?;
         }
         if let Some(config) = &selected {
@@ -925,52 +968,53 @@ impl Qwen3_5Engine {
 
     /// Loads and attaches one or more PEFT LoRA adapters onto all TP ranks of this engine.
     pub fn attach_lora_adapters(&mut self, specs: &[crate::lora::LoraModuleSpec]) -> Result<()> {
+        let adapters = specs
+            .iter()
+            .map(crate::lora::serving::load_lora_module)
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| loader_err_ctx("load LoRA adapter", e.to_string()))?;
+        self.attach_lora_hosts(&adapters, adapters.len())
+    }
+
+    fn attach_lora_hosts(
+        &mut self,
+        adapters: &[crate::lora::LoraAdapterHost],
+        module_count: usize,
+    ) -> Result<()> {
         let mut registry = crate::lora::LoraAdapterRegistry::new();
-        let mut host_adapters = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let dir = match &spec.resolved_dir {
-                Some(d) => d.clone(),
-                None => crate::lora::resolve_cached_or_local_lora_dir(
-                    &spec.path,
-                    spec.revision.as_deref(),
-                )
-                .map_err(|e| loader_err_ctx("resolve LoRA adapter", e.to_string()))?,
-            };
-            let host = crate::lora::LoraAdapterHost::load_from_dir(&spec.name, &spec.path, &dir)
-                .map_err(|e| loader_err_ctx("load LoRA adapter", e.to_string()))?;
-            let adapter_st = dir.join("adapter_model.safetensors");
-            let adapter_archive = crate::loader::SafetensorsArchive::open(&adapter_st)
+        for adapter in &adapters[..module_count] {
+            let archive = SafetensorsArchive::open(&adapter.dir.join("adapter_model.safetensors"))
                 .map_err(|e| loader_err_ctx("open LoRA safetensors", e.to_string()))?;
-            let has_decision_files = dir.join("decision_config.json").is_file()
-                || dir.join("readout.safetensors").is_file()
-                || dir.join("joint_config.json").is_file()
-                || adapter_archive.contains("readout.weight")
-                || adapter_archive.contains("weight");
-            let decision_profile = if has_decision_files {
-                let vocab_reader = |ids: &[usize]| self.read_vocab_rows_f32(ids);
-                Some(
-                    crate::decision::DecisionModelProfile::from_dir_and_config_with_fallback(
-                        &dir,
-                        &self.cfg,
-                        Some(&adapter_archive),
-                        Some(&vocab_reader),
+            let decision_profile =
+                if crate::lora::serving::has_decision_profile(&adapter.dir, &archive) {
+                    let vocab_reader = |ids: &[usize]| self.read_vocab_rows_f32(ids);
+                    Some(
+                        crate::decision::DecisionModelProfile::from_dir_and_config_with_fallback(
+                            &adapter.dir,
+                            &self.cfg,
+                            Some(&archive),
+                            Some(&vocab_reader),
+                        )
+                        .map_err(|e| loader_err_ctx("load LoRA decision_profile", e))?,
                     )
-                    .map_err(|e| loader_err_ctx("load LoRA decision_profile", e))?,
-                )
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
             registry
                 .register_with_decision_profile(
-                    spec.name.clone(),
-                    spec.path.clone(),
+                    adapter.name.clone(),
+                    adapter.raw_path.clone(),
                     decision_profile,
                 )
                 .map_err(|e| loader_err_msg(e.to_string()))?;
-            host_adapters.push(host);
+        }
+        for adapter in &adapters[module_count..] {
+            registry
+                .register(adapter.name.clone(), adapter.raw_path.clone())
+                .map_err(|e| loader_err_msg(e.to_string()))?;
         }
         for r in &mut self.ranks {
-            r.attach_lora_adapters(&host_adapters)?;
+            r.attach_lora_adapters(adapters)?;
         }
         self.reset_all_states()?;
         self.lora_registry = registry;

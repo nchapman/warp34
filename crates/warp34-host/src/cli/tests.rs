@@ -910,6 +910,117 @@ fn lora_cli_flags_resolve_and_validate() {
     );
 }
 
+#[test]
+fn serve_lora_blends_parse_repeated_flags_and_resolve_only_sources() {
+    let values = args(&[
+        "serve",
+        "org/target",
+        "--lora-blend",
+        "heretic-atticus=heretic:0.7,atticus:0.3",
+        "--lora-modules",
+        "heretic=org/heretic",
+        "atticus=org/atticus",
+        "--lora-blend",
+        "equal=heretic,atticus",
+    ]);
+    let mut resolved = Vec::new();
+    let prepared = prepare_cuda_cli(&values, |spec, _, role| {
+        resolved.push((spec.to_string(), role));
+        Ok(format!("/cache/{spec}").into())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        resolved,
+        [
+            ("org/target".to_string(), ModelRole::Target),
+            ("org/heretic".to_string(), ModelRole::Lora),
+            ("org/atticus".to_string(), ModelRole::Lora),
+        ]
+    );
+    let blends = &prepared.options.serve.lora_blends;
+    assert_eq!(blends.len(), 2);
+    for (blend, (name, scales)) in blends
+        .iter()
+        .zip([("heretic-atticus", [0.7, 0.3]), ("equal", [1.0, 1.0])])
+    {
+        assert_eq!(blend.name, name);
+        assert_eq!(blend.members.len(), 2);
+        assert_eq!(blend.members[0].name, "heretic");
+        assert_eq!(blend.members[1].name, "atticus");
+        assert_eq!([blend.members[0].scale, blend.members[1].scale], scales);
+    }
+}
+
+#[test]
+fn invalid_lora_blend_flags_never_resolve() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["serve", "--lora-blend"], "missing --lora-blend value"),
+        (
+            &["serve", "--lora-blend", "--offline"],
+            "missing --lora-blend value",
+        ),
+        (
+            &["serve", "--lora-blend", "mixed=heretic:oops,atticus"],
+            "invalid --lora-blend",
+        ),
+        (
+            &[
+                "serve",
+                "--lora-modules",
+                "heretic=org/heretic",
+                "--lora-blend",
+                "mixed=heretic,missing",
+            ],
+            "missing",
+        ),
+    ];
+    for (values, expected) in cases {
+        let error = prepare_cuda_cli(&args(values), |_, _, _| panic!("must not resolve"))
+            .err()
+            .unwrap();
+        assert!(error.contains(expected), "{values:?}: {error}");
+    }
+    for sub in [
+        "chat",
+        "generate",
+        "bench",
+        "greedy-diff",
+        "dump-diff",
+        "profile-diff",
+        "image",
+        "bench-image",
+    ] {
+        let error = parse_cuda_options(&args(&[sub, "--lora-blend", "mixed=heretic,atticus"]))
+            .err()
+            .unwrap();
+        assert_eq!(error, "--lora-blend requires serve", "{sub}");
+    }
+}
+
+#[test]
+fn serve_rejects_lora_blend_matching_effective_model_name() {
+    for mut values in [
+        vec!["serve", "mixed"],
+        vec!["serve", "org/target", "--alias", "  MIXED  "],
+    ] {
+        values.extend([
+            "--lora-modules",
+            "heretic=org/heretic",
+            "atticus=org/atticus",
+            "--lora-blend",
+            "mixed=heretic,atticus",
+        ]);
+        let error = prepare_cuda_cli(&args(&values), |_, _, _| panic!("must not resolve"))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("LoRA blend name 'mixed' conflicts with the served model name"),
+            "{values:?}: {error}"
+        );
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn max_vram_parsing_and_cap_math() {

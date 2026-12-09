@@ -4,6 +4,9 @@
 //! Donor reference: `vLLM 0.31.0` (`vllm/lora/peft_helper.py`, `vllm/lora/models.py`,
 //! `vllm/model_executor/models/qwen3_5.py`, `qwen3_next.py`).
 
+mod blend;
+pub use blend::{LoraBlendMember, LoraBlendSpec, compose_lora_blend, validate_lora_blends};
+
 use crate::{
     cuda::{f16_to_f32, f32_to_f16},
     loader::SafetensorsArchive,
@@ -2671,6 +2674,9 @@ pub fn attach_lora_to_rank(
             .collect(),
     }))
 }
+
+#[cfg(feature = "cuda")]
+pub(crate) mod serving;
 
 #[cfg(test)]
 mod tests;

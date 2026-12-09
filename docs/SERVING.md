@@ -129,10 +129,42 @@ an alias the original `--model` ID or local path is retained, not the resolved
 Hub cache path. A public alias also avoids exposing local filesystem paths in
 telemetry.
 
-This is still a single-model server: request `model` is not a routing selector,
-and adding an alias does not introduce strict model-name validation. Decision
-adapter responses retain their existing wire format. Configure clients to use
-the advertised alias rather than relying on permissive request-name handling.
+This is still a single-base-model server: request `model` can select a loaded LoRA
+adapter, but it does not route to another base checkpoint or enforce strict
+model-name validation. Decision adapter responses retain their existing wire
+format. Configure clients to use the advertised names rather than relying on
+permissive request-name handling.
+
+## Named LoRA blends
+
+Declare each source with `--lora-modules`, then name the combination with
+`--lora-blend` (repeatable):
+
+```sh
+warp34 serve nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --tp 2 \
+  --lora-modules heretic=nchapman/Qwen4-35B-A3B-Heretic-LoRA \
+  --lora-modules atticus=nchapman/Qwen4-35B-A3B-Atticus-0.1-LoRA \
+  --lora-blend 'heretic-atticus=heretic:0.7,atticus:0.3'
+
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"heretic-atticus","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
+```
+
+`/v1/models` lists the blend and both source adapters. You can also select the
+blend with the request field `"lora":"heretic-atticus"`. The base model is not
+modified. Warp34 sums the already PEFT-scaled LoRA updates at the specified
+weights; it does **not** normalize them. For example, `both=heretic,atticus`
+applies both adapters at `1.0`. Scales must be finite; negative scales subtract
+an update and zero disables it. At least one scale must be nonzero.
+
+Blends name two or more distinct source adapters, not other blends. They are
+composed at startup for text serving only; requests select a name, not a set of
+weights. Sources and blends share the 62 adapter slots. Combined rank and
+packed VRAM use can grow, reducing automatic KV capacity. Startup rejects
+incompatible shapes, excessive packed rank, mixed fused/split representations of
+the same projection within a blend, and active sources with decision profiles,
+midloop adapters, or noncausal attention.
 
 ## Concurrency and context
 
