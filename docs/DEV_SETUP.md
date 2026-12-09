@@ -79,14 +79,19 @@ above; nothing in `dev-setup.sh` is provider-specific.
 
 ## Prebuilt dev image (fastest spin-up)
 
-`ghcr.io/nchapman/warp34-dev:dev` (built by CI from `Dockerfile.dev` on every push
-to `main`) extends the Vast.ai base image — whose layers Vast hosts already cache —
-and pre-bakes the mise toolchain plus a warm cargo dependency/kernel cache. A rented
-box therefore skips the toolchain install and compiles only the warp34 crates on
-first build (~2 min instead of ~10). `tools/vast/up.sh` uses it by default;
-`dev-setup.sh` detects the pre-baked toolchain and warm `CARGO_TARGET_DIR` and does
-the right thing. Override with `--image` / `WARP34_VAST_IMAGE` to use a plain CUDA
-devel base instead.
+`ghcr.io/nchapman/warp34-dev:dev` extends the Vast.ai base image — whose layers
+Vast hosts already cache — and pre-bakes the mise toolchain plus a warm Cargo
+dependency/kernel cache. A rented box therefore skips the toolchain install and
+can reuse unchanged build artifacts. `tools/vast/up.sh` uses it by default;
+`dev-setup.sh` detects the pre-baked toolchain and warm `CARGO_TARGET_DIR`. Override
+with `--image` / `WARP34_VAST_IMAGE` to use a plain CUDA devel base instead.
+
+CI refreshes the dev image when a `main` push changes build inputs such as
+`Dockerfile.dev`, `.mise.toml`, Cargo manifests and lockfile, or the kernel crate.
+Host source and dashboard changes don't rebuild it. To refresh it on demand,
+run the `docker` workflow on `main` and select `image: dev` (or `both` to also
+publish the runtime image). The dev image carries its own BuildKit cache; the
+runtime image uses a separate GHCR `:buildcache-main` tag for its build stages.
 
 ## Requirements & notes
 

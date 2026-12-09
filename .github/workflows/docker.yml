@@ -13,19 +13,22 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      image:
+        description: 'Images to publish (dev and both require main)'
+        type: choice
+        options: [runtime, dev, both]
+        default: runtime
 
-# Only supersede in-flight runs for pull requests (a new push to the same PR makes
-# the previous one moot). Never cancel `main`/tag builds: a cancelled `:dev`
-# build leaves the tag pointing at an older commit than `main`, and a cancelled
-# release-tag build can leave `:X.Y.Z`/`:latest` unpublished. Overlapping `main`
-# builds queue instead and the newest finishes last.
+# Do not drop a queued main push: it may be the only one with an image input
+# change. PRs have their own workflow groups; the checks job supersedes stale PR runs.
 # NOTE: the AWS account may run at most 32 vCPUs at once. A job cancelled with
 # no runner assigned and zero steps run ("canceled by @sprinters-sh[bot]") is
 # AWS refusing capacity past that limit, not a concurrency conflict — keep
 # concurrent job sizes ≤ 32 vCPUs total and re-run any that slip through.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
+  queue: max
 
 env:
   REGISTRY: ghcr.io
@@ -35,35 +38,23 @@ env:
 jobs:
   checks:
     runs-on: sprinters:aws:ubuntu-24.04-slim:m7a.xlarge:temp=gp3/24/max/max:spot=rerun
+    concurrency:
+      group: ${{ github.workflow }}-checks-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     outputs:
-      build_image: ${{ steps.filter.outputs.build_image }}
+      build_runtime: ${{ steps.filter.outputs.build_runtime }}
+      build_dev: ${{ steps.filter.outputs.build_dev }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: filter
-        name: Determine whether Docker image build is needed
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "build_image=false" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "build_image=true" >> "$GITHUB_OUTPUT"
-          else
-            BEFORE="${{ github.event.before }}"
-            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-              RANGE="${BEFORE}..${{ github.sha }}"
-            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-              RANGE="HEAD~1..HEAD"
-            else
-              RANGE=""
-            fi
-            if [ -z "$RANGE" ] || git diff --name-only "$RANGE" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|\.cargo/|crates/|dashboard/|\.github/workflows/docker\.yml$)'; then
-              echo "build_image=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "Skipping Docker image build (only docs/benchmarks/non-container files changed in $RANGE)."
-              echo "build_image=false" >> "$GITHUB_OUTPUT"
-            fi
-          fi
+        name: Select runtime and dev images to publish
+        env:
+          BEFORE: ${{ github.event.before }}
+          DISPATCH_IMAGE: ${{ inputs.image }}
+        shell: bash
+        run: bash .github/scripts/docker-images.sh | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7
         with:
           node-version: 24.21.0
@@ -100,12 +91,13 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test --lib
           cargo test --doc
+          python3 .github/scripts/test_docker_images.py
           python3 -m unittest discover -s tools/oracle -p 'test_*.py' -v
           cd benchmarks/perf && python3 -m unittest discover -s tests -v && python3 -m warp34perf validate suite.toml
 
   image:
     needs: checks
-    if: needs.checks.outputs.build_image == 'true'
+    if: needs.checks.outputs.build_runtime == 'true' || needs.checks.outputs.build_dev == 'true'
     # AWS account limit: 32 vCPUs may run at once. m7a.2xlarge = 8 vCPU / 32 GiB
     # keeps `main` docker + tag docker + release (8+8+8=24) and up to three
     # queued main builds (24) under it. The old m7a.4xlarge (16) hit 48 on a
@@ -125,6 +117,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
+        if: needs.checks.outputs.build_runtime == 'true'
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -140,35 +133,37 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=dev,enable=${{ github.ref == 'refs/heads/main' }}
-      - uses: docker/build-push-action@v7
+      - name: Build and publish runtime image
+        if: needs.checks.outputs.build_runtime == 'true'
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            # Let build.rs size nvcc to the runner (min(nproc, 16)) instead of
-            # pinning 16 jobs onto whatever core count the instance has.
-            WARP34_NVCC_JOBS=8
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: WARP34_NVCC_JOBS=8
+          # The runtime image doesn't contain the CUDA build stage; keep that
+          # stage in a registry cache. Tags can read the main cache, not replace it.
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-main
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=registry,ref={0}/{1}:buildcache-main,mode=max,ignore-error=true', env.REGISTRY, env.IMAGE_NAME) || '' }}
 
       # Development image (warp34-dev): Vast-ready base + pre-baked mise toolchain
-      # + warm cargo/kernel cache for fast rented-box spin-up. Built sequentially on
-      # the same runner to stay within the 32-vCPU account budget; main-only.
+      # + warm cargo/kernel cache. When both images are needed, build on the same
+      # runner to stay within the 32-vCPU account budget.
       - id: meta-dev
-        if: github.ref == 'refs/heads/main'
+        if: needs.checks.outputs.build_dev == 'true'
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}-dev
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-dev
           flavor: |
             latest=false
           tags: |
             type=sha,format=long
-            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/main' }}
-      - uses: docker/build-push-action@v7
-        if: github.ref == 'refs/heads/main'
+            type=raw,value=dev
+      - name: Build and publish dev image
+        if: needs.checks.outputs.build_dev == 'true'
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.dev
@@ -176,5 +171,6 @@ jobs:
           push: true
           tags: ${{ steps.meta-dev.outputs.tags }}
           labels: ${{ steps.meta-dev.outputs.labels }}
-          cache-from: type=gha,scope=dev
-          cache-to: type=gha,mode=max,scope=dev
+          # Single-stage: all cacheable layers are already in the published image.
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-dev:dev
+          cache-to: type=inline
