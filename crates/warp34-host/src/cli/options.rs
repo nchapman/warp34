@@ -138,7 +138,7 @@ Context & KV Cache Options:
   -c, --ctx-size <auto|tokens>        Target KV pool capacity in tokens (default: auto up to 256k in serve,
                                       16k chat, 4k generate; supports k/M suffixes: 4k, 16k, 32k, 64k, 128k, 256k;
                                       aliases: --context-length, --kv-tokens)
-  --kv-format <policy>                auto (default: tq4 3.07x, auto-fits tq4_all in serve when needed for full context),
+  --kv-format <policy>                auto (default: tq4; serve can select tq4_all if it fits more KV pages),
                                       tq4, tq4_all (3.88x), fp8, q8_0, fp16, bf16
                                       (aliases: --kv-cache-dtype, --cache-type-k)
   --kv-pages <n>                      Target KV pool in 16-token pages (low-level alternative to --ctx-size)
@@ -184,14 +184,18 @@ Generation & Chat Options (warp34 chat / generate):
   --system, --system-prompt <text>    System prompt prepended to the conversation
   -i, --interactive                   Force interactive multi-turn REPL mode in `warp34 chat`
   -n, --max-tokens <tokens>           Max generated tokens (default: 2048 chat, 512 generate, 64 greedy-diff)
-  --temp, --temperature <0..2>        Sampling temperature (0 = greedy default)
-  --top-p <0..1> / --top-k <n>        Nucleus (top-p) and top-k sampling filters
-  --min-p <0..1> / --seed <u64>       Min-p filter threshold and deterministic RNG seed
-  --repetition-penalty <float>        Repetition penalty (> 0.0; default: 1.0)
-  --presence-penalty <float>          Presence penalty (-2.0..2.0; default: 0.0)
-  --frequency-penalty <float>         Frequency penalty (-2.0..2.0; default: 0.0)
   --no-thinking / --thinking          Disable or enable <think> reasoning blocks (enabled by default in chat)
   --image <path|url>...               Attach image(s) for multimodal VL / Qwen-Image editing (--allow-remote-images for URLs)
+
+Text Sampling Options (warp34 serve / chat / generate):
+  In serve, these override checkpoint defaults only for fields omitted or null in the request.
+  --temp, --temperature <0..2>        Sampling temperature (0 = greedy)
+  --top-p <p> / --top-k <n>           Nucleus (0 < p <= 1) and top-k filters (-1 disables top-k)
+  --min-p <0..1>                     Min-p sampling filter threshold
+  --seed <u64>                       Fixed RNG seed (serve default: random per request)
+  --repetition-penalty <float>        Repetition penalty (> 0.0; alias: --repeat-penalty)
+  --presence-penalty <float>          Presence penalty (-2.0..2.0)
+  --frequency-penalty <float>         Frequency penalty (-2.0..2.0)
 
 Image Generation & Editing Options (warp34 image / bench-image):
   --size <WxH>                        Output resolution shorthand (e.g. 1024x1024, 512x512)
@@ -221,33 +225,9 @@ Examples:
   warp34 generate nchapman/Qwen3.5-9B-W4A16-HGPTQ -p "Write a lock-free ring buffer in Rust" -n 512 --temp 0.6"#;
 
 #[cfg(feature = "cuda")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CliSamplingOptions {
-    pub(crate) temperature: Option<f32>,
-    pub(crate) top_p: Option<f32>,
-    pub(crate) top_k: Option<i32>,
-    pub(crate) min_p: Option<f32>,
-    pub(crate) seed: Option<u64>,
-    pub(crate) repetition_penalty: Option<f32>,
-    pub(crate) presence_penalty: Option<f32>,
-    pub(crate) frequency_penalty: Option<f32>,
-}
-
-#[cfg(feature = "cuda")]
-impl CliSamplingOptions {
-    pub(crate) fn is_custom(&self) -> bool {
-        self.temperature.is_some()
-            || self.top_p.is_some()
-            || self.top_k.is_some()
-            || self.min_p.is_some()
-            || self.seed.is_some()
-            || self.repetition_penalty.is_some()
-            || self.presence_penalty.is_some()
-            || self.frequency_penalty.is_some()
-    }
-
+impl SamplingOverrides {
     pub(crate) fn to_sampling_params(
-        &self,
+        self,
         max_tokens: usize,
         eos_token_ids: &[i32],
     ) -> crate::parser::SamplingParams {
@@ -257,36 +237,8 @@ impl CliSamplingOptions {
             eos_token_ids: eos_token_ids.to_vec(),
             ..Default::default()
         };
-        if let Some(t) = self.temperature {
-            params.temperature = t;
-        }
-        if let Some(p) = self.top_p {
-            params.top_p = p;
-        }
-        if let Some(k) = self.top_k {
-            params.top_k = k;
-        }
-        if let Some(mp) = self.min_p {
-            params.min_p = mp;
-        }
-        if let Some(s) = self.seed {
-            params.seed = s;
-        }
-        if let Some(rp) = self.repetition_penalty {
-            params.repetition_penalty = rp;
-        }
-        if let Some(pp) = self.presence_penalty {
-            params.presence_penalty = pp;
-        }
-        if let Some(fp) = self.frequency_penalty {
-            params.frequency_penalty = fp;
-        }
+        self.apply_to(&mut params);
         params
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        let params = self.to_sampling_params(1, &[]);
-        params.validate()
     }
 }
 
@@ -478,16 +430,6 @@ impl ServeCliConfig {
                     | "--disable-thinking"
                     | "--thinking"
                     | "--enable-thinking"
-                    | "--temperature"
-                    | "--temp"
-                    | "--top-p"
-                    | "--top-k"
-                    | "--min-p"
-                    | "--seed"
-                    | "--repetition-penalty"
-                    | "--repeat-penalty"
-                    | "--presence-penalty"
-                    | "--frequency-penalty"
                     | "--prompt-len"
                     | "--gen-len"
                     | "--realistic-prompt"
@@ -670,7 +612,7 @@ pub(crate) struct CudaCliOptions {
     pub(crate) prompt_file: Option<String>,
     pub(crate) system_prompt: Option<String>,
     pub(crate) interactive: bool,
-    pub(crate) sampling: CliSamplingOptions,
+    pub(crate) sampling: SamplingOverrides,
     pub(crate) max_tokens: usize,
     pub(crate) prompt_len: usize,
     pub(crate) gen_len: usize,
@@ -759,7 +701,7 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
     let mut prompt_file: Option<String> = None;
     let mut system_prompt: Option<String> = None;
     let mut interactive = false;
-    let mut sampling = CliSamplingOptions::default();
+    let mut sampling = SamplingOverrides::default();
     let mut max_tokens = match sub {
         "chat" => 2048usize,
         "generate" => 512usize,
@@ -1274,6 +1216,10 @@ pub(crate) fn parse_cuda_options(args: &[String]) -> Result<Option<CudaCliOption
 
     if speculative_choice == SpeculativeChoice::Auto && draft_model.is_some() {
         speculative_kind = Some(crate::proposer::SpeculativeKind::DFlash2);
+    }
+
+    if sub == "serve" {
+        serve.options.sampling_overrides = std::mem::take(&mut sampling);
     }
 
     Ok(Some(CudaCliOptions {

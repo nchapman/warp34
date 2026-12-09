@@ -3475,6 +3475,7 @@ dependencies = [
  "axum",
  "blake3",
  "fancy-regex",
+ "fastrand",
  "hf-hub",
  "image",
  "include_dir",

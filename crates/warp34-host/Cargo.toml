@@ -19,10 +19,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["warp34-kernels/cuda"]
+cuda = ["warp34-kernels/cuda", "dep:fastrand"]
 
 [dependencies]
 fancy-regex = "0.14"
+fastrand = { version = "2", optional = true }
 libc = "0.2"
 warp34-kernels = { path = "../warp34-kernels" }
 serde = { version = "1", features = ["derive"] }

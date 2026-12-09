@@ -26,6 +26,8 @@ pub struct ServeOptions {
     pub max_num_seqs: usize,
     /// Optional total prompt + output admission ceiling, not a KV allocation size.
     pub max_model_len: Option<usize>,
+    /// Explicit deployment sampling defaults, overriding checkpoint values per field.
+    pub sampling_overrides: crate::parser::SamplingOverrides,
     /// Optional server-default `reasoning_effort` passed to the chat template when the
     /// request omits `reasoning_effort` / `reasoning.effort` / `output_config.effort`.
     pub reasoning_effort: Option<String>,
@@ -50,6 +52,7 @@ impl Default for ServeOptions {
             webui: true,
             max_num_seqs: crate::scheduler::SchedulerConfig::default().max_num_seqs,
             max_model_len: None,
+            sampling_overrides: Default::default(),
             reasoning_effort: None,
             reasoning_budget: None,
             reasoning_budget_message: None,
@@ -131,7 +134,7 @@ impl ServeOptions {
         if let Some(effort) = self.reasoning_effort.as_deref() {
             validate_reasoning_effort(effort)?;
         }
-        Ok(())
+        self.sampling_overrides.validate()
     }
 }
 
@@ -1328,6 +1331,46 @@ mod tests {
         .unwrap();
         assert_eq!(explicit_greedy.temperature, 0.0);
         assert!(explicit_greedy.is_plain_greedy(false));
+    }
+
+    #[test]
+    fn serving_sampling_defaults_resolve_each_field_independently() {
+        use crate::parser::{SamplingOverrides, SamplingParams};
+        use serde_json::json;
+
+        let mut defaults = SamplingParams::from_generation_config_json(
+            r#"{"do_sample":false,"temperature":0.7,"top_k":20,"top_p":0.95}"#,
+        );
+        SamplingOverrides {
+            temperature: Some(0.6),
+            top_p: Some(0.9),
+            seed: Some(123),
+            ..Default::default()
+        }
+        .apply_to(&mut defaults);
+
+        for parse in [
+            native_sampling_params_with_defaults,
+            completion_sampling_params_with_defaults,
+        ] {
+            let inherited = parse(&json!({"top_p":null}), 128, &defaults).unwrap();
+            assert_eq!(inherited.temperature, 0.6); // Deployment, including over do_sample: false.
+            assert_eq!(inherited.top_p, 0.9);
+            assert_eq!(inherited.top_k, 20); // Checkpoint.
+            assert_eq!(inherited.min_p, 0.0); // Built-in.
+            assert_eq!(inherited.seed, 123);
+
+            let explicit = parse(
+                &json!({"temperature":0,"top_p":1,"top_k":-1,"seed":0}),
+                128,
+                &defaults,
+            )
+            .unwrap();
+            assert_eq!(explicit.temperature, 0.0);
+            assert_eq!(explicit.top_p, 1.0);
+            assert_eq!(explicit.top_k, -1);
+            assert_eq!(explicit.seed, 0);
+        }
     }
 
     #[test]

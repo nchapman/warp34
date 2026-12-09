@@ -10,6 +10,7 @@ use warp34_host::{
     api_auth::ApiKey,
     cache::KvFormatPolicy,
     model::Qwen3_5Engine,
+    parser::SamplingOverrides,
     server::{OpenAiServerState, ServeOptions, serve},
 };
 
@@ -28,6 +29,13 @@ fn invalid_options_do_not_load_model() {
         },
         ServeOptions {
             max_model_len: Some(0),
+            ..Default::default()
+        },
+        ServeOptions {
+            sampling_overrides: SamplingOverrides {
+                top_p: Some(0.0),
+                ..Default::default()
+            },
             ..Default::default()
         },
     ] {
@@ -55,6 +63,11 @@ fn authenticated_serving_alias_context_and_concurrency() {
         api_key: Some(ApiKey::new("deployment-test-key").unwrap()),
         max_num_seqs: 2,
         max_model_len: Some(256),
+        sampling_overrides: SamplingOverrides {
+            temperature: Some(0.0),
+            top_p: Some(0.875),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let state =
@@ -73,6 +86,8 @@ fn authenticated_serving_alias_context_and_concurrency() {
         })
         .unwrap();
     assert_eq!(state.worker.max_model_len(), 256);
+    assert_eq!(state.worker.default_sampling_params.temperature, 0.0);
+    assert_eq!(state.worker.default_sampling_params.top_p, 0.875);
     assert_eq!(state.worker.kv_token_capacity, 4096);
     let error = state
         .worker

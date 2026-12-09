@@ -1166,7 +1166,7 @@ pub(crate) struct ServeBootSummary {
     pub(crate) kv_policy_auto_adjusted: bool,
     pub(crate) kv_pages: usize,
     pub(crate) context_limit: usize,
-    pub(crate) max_model_context_tokens: usize,
+    pub(crate) auto_fit_ceiling_tokens: usize,
     pub(crate) context_auto_fitted: bool,
     pub(crate) kv_pool_bytes_per_rank: usize,
     pub(crate) state_slots: usize,
@@ -1186,6 +1186,8 @@ pub(crate) struct ServeBootSummary {
     pub(crate) use_cuda_graph: bool,
     pub(crate) default_sampling_params: crate::parser::SamplingParams,
     pub(crate) sampling_from_generation_config: bool,
+    pub(crate) sampling_overridden: bool,
+    pub(crate) fixed_sampling_seed: Option<u64>,
     pub(crate) chat_template_source: String,
     pub(crate) preserve_thinking: bool,
     pub(crate) default_reasoning_effort: Option<String>,
@@ -1248,16 +1250,20 @@ fn format_thinking_banner_line(
 fn format_sampling_banner_line(
     p: &crate::parser::SamplingParams,
     from_generation_config: bool,
+    overridden: bool,
+    fixed_seed: Option<u64>,
 ) -> String {
-    let tag = if from_generation_config {
-        "[generation_config.json]"
-    } else {
-        "[default]"
+    let tag = match (from_generation_config, overridden) {
+        (true, true) => "[generation_config.json + CLI overrides]",
+        (false, true) => "[default + CLI overrides]",
+        (true, false) => "[generation_config.json]",
+        (false, false) => "[default]",
     };
-    if p.temperature == 0.0 {
-        return format!("temp=0.0 (greedy) {tag}");
-    }
-    let mut parts = vec![format!("temp={}", p.temperature)];
+    let mut parts = vec![if p.temperature == 0.0 {
+        "temp=0.0 (greedy)".into()
+    } else {
+        format!("temp={}", p.temperature)
+    }];
     if p.top_p < 1.0 {
         parts.push(format!("top_p={}", p.top_p));
     }
@@ -1276,7 +1282,8 @@ fn format_sampling_banner_line(
     if p.frequency_penalty.abs() > f32::EPSILON {
         parts.push(format!("freq_pen={}", p.frequency_penalty));
     }
-    format!("{} {tag}", parts.join(", "))
+    let seed = fixed_seed.map_or_else(|| "random per request".into(), |seed| seed.to_string());
+    format!("{} {tag}; seed={seed}", parts.join(", "))
 }
 
 #[cfg(feature = "cuda")]
@@ -1302,27 +1309,15 @@ pub(crate) fn format_serve_boot_banner(s: &ServeBootSummary) -> String {
         KvFormatPolicy::Fp16 => "fp16 (1.00x, 512B/row)".to_string(),
         KvFormatPolicy::Bf16 => "bf16 (1.00x, 512B/row)".to_string(),
     };
-    let kv_mode_tag = if s.kv_policy_auto_adjusted {
-        if s.kv_policy == KvFormatPolicy::Fp16 {
-            "[auto: fp16 fallback for non-256 head_dim]"
-        } else {
-            "[auto: stepped down from tq4 to fit full context]"
-        }
-    } else if s.kv_policy_explicit {
-        "[configured]"
-    } else {
-        "[auto]"
-    };
-    let ctx_pct = if s.max_model_context_tokens > 0 {
-        ((s.context_limit as f64 / s.max_model_context_tokens as f64) * 100.0).round() as usize
-    } else {
-        100
+    let kv_mode_tag = match (s.kv_policy, s.kv_policy_auto_adjusted, s.kv_policy_explicit) {
+        (KvFormatPolicy::Fp16, true, _) => "[auto: fp16 fallback for non-256 head_dim]",
+        (KvFormatPolicy::Tq4All, true, _) => "[auto: fewer KV bytes per token than tq4]",
+        (_, true, _) => "[auto-adjusted]",
+        (_, false, true) => "[configured]",
+        (_, false, false) => "[auto]",
     };
     let ctx_mode_tag = if s.context_auto_fitted {
-        format!(
-            "[auto-fit: {}% of {} model max]",
-            ctx_pct, s.max_model_context_tokens
-        )
+        format!("[auto-fit ceiling: {} tokens]", s.auto_fit_ceiling_tokens)
     } else {
         "[configured]".to_string()
     };
@@ -1353,6 +1348,8 @@ pub(crate) fn format_serve_boot_banner(s: &ServeBootSummary) -> String {
     let sampling_line = format_sampling_banner_line(
         &s.default_sampling_params,
         s.sampling_from_generation_config,
+        s.sampling_overridden,
+        s.fixed_sampling_seed,
     );
     let thinking_line = format_thinking_banner_line(
         s.default_reasoning_effort.as_deref(),
@@ -1416,7 +1413,7 @@ pub(crate) fn format_serve_boot_banner(s: &ServeBootSummary) -> String {
             "{}",
             "{}",
             "  KV Cache     : {} {}\n",
-            "  Context      : {} tokens ({} pages, {:.2} GiB/rank) {}\n",
+            "  Context      : {} tokens per request ({} KV pages, {:.2} GiB/rank) {}\n",
             "  GDN States   : {} slots ({:.2} GiB/rank, max_num_seqs={}){} [auto-sized]\n",
             "  Placement    : weights={:.2} GiB, scratch={:.0} MiB, embed={}, free={:.0} MiB\n",
             "  Endpoint     : http://{} (auth={}, webui={}, cuda_graph={})\n",
@@ -1548,13 +1545,19 @@ pub(crate) fn run_serve(
         explicit_host,
         std::env::var("WARP34_HOST").ok().as_deref(),
     );
+    let image_model = is_qwen_image_model(&resolved_model);
+    let sampling_overridden = serve.options.sampling_overrides.is_custom();
+    let fixed_sampling_seed = serve.options.sampling_overrides.seed;
+    if image_model && sampling_overridden {
+        return Err("text sampling flags are not supported when serving image models".into());
+    }
     let bind_addr = format!("{host}:{port}");
     preflight_bind_addr(&bind_addr, port)?;
     let num_gpus = crate::cuda::CudaDevice::count()
         .map_err(|e| format!("failed to query CUDA device count: {e}"))?
         .max(1) as usize;
 
-    if is_qwen_image_model(&resolved_model) {
+    if image_model {
         if tp_explicit && !tp_auto && !matches!(tp, 1 | 2) {
             return Err("--tp for QwenImage21 models must be 1, 2, or auto".into());
         }
@@ -1752,7 +1755,7 @@ pub(crate) fn run_serve(
                         } else {
                             1.0
                         };
-                        let max_model_ctx = fit.map_or_else(
+                        let auto_fit_ceiling_tokens = fit.map_or_else(
                             || engine.cfg.max_position_embeddings.unwrap_or(262_144),
                             |f| f.max_model_context_tokens,
                         );
@@ -1779,7 +1782,7 @@ pub(crate) fn run_serve(
                             kv_pages: r0.kv_pool.num_pages,
                             context_limit: max_model_len
                                 .unwrap_or_else(|| r0.kv_pool.num_pages.saturating_mul(16)),
-                            max_model_context_tokens: max_model_ctx,
+                            auto_fit_ceiling_tokens,
                             context_auto_fitted: kv_pages.is_none() && max_model_len.is_none(),
                             kv_pool_bytes_per_rank: page_bytes.saturating_mul(r0.kv_pool.num_pages),
                             state_slots: r0.state_pool.total_slots,
@@ -1811,14 +1814,14 @@ pub(crate) fn run_serve(
                             auth_enabled,
                             webui_enabled,
                             use_cuda_graph,
-                            default_sampling_params:
-                                crate::parser::SamplingParams::from_generation_config_dir(
-                                    &engine.model_dir,
-                                ),
+                            // Filled with the effective defaults after the server state is built.
+                            default_sampling_params: Default::default(),
                             sampling_from_generation_config: engine
                                 .model_dir
                                 .join("generation_config.json")
                                 .is_file(),
+                            sampling_overridden,
+                            fixed_sampling_seed,
                             chat_template_source: String::new(),
                             preserve_thinking: false,
                             default_reasoning_effort: None,
@@ -2068,7 +2071,7 @@ fn run_chat_repl(
     mut system_prompt: Option<String>,
     mut enable_thinking: bool,
     max_tokens: usize,
-    mut sampling: CliSamplingOptions,
+    mut sampling: SamplingOverrides,
 ) -> Result<ExitCode, String> {
     use std::io::{BufRead, Write};
     let kv_tokens = engine.ranks.first().map_or(0, |r| r.kv_pool.num_pages * 16);

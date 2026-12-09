@@ -8,20 +8,18 @@ use xgrammar::{Grammar, functor::grammar_optimizer, parser::EarleyParser};
 pub(super) enum ValueGrammar {
     /// Unconstrained `{"type": "string"}` schema: accepts any `Value::String(_)` in O(1).
     AnyString,
-    /// Full compiled XGrammar Earley recognizer for constrained or non-string schemas.
+    /// Length bounds on a raw XML string, measured before JSON escaping.
+    StringLength { min: u64, max: Option<u64> },
+    /// Full compiled XGrammar Earley recognizer for other schemas.
     Compiled(Arc<Grammar>),
 }
 
-/// Returns true when `schema` is a pure `"type": "string"` schema with only annotation
-/// keywords (no `enum`, `const`, `pattern`, `minLength`, `maxLength`, `format`, `anyOf`, etc.).
-pub(super) fn is_unconstrained_string_schema(schema: &Value) -> bool {
-    let Some(obj) = schema.as_object() else {
-        return false;
-    };
+fn simple_string_grammar(schema: &Value) -> Option<ValueGrammar> {
+    let obj = schema.as_object()?;
     if obj.get("type").and_then(Value::as_str) != Some("string") {
-        return false;
+        return None;
     }
-    obj.keys().all(|k| {
+    if !obj.keys().all(|k| {
         matches!(
             k.as_str(),
             "type"
@@ -33,7 +31,24 @@ pub(super) fn is_unconstrained_string_schema(schema: &Value) -> bool {
                 | "deprecated"
                 | "readOnly"
                 | "writeOnly"
+                | "minLength"
+                | "maxLength"
         )
+    }) {
+        return None;
+    }
+    let min = obj.get("minLength").map_or(Some(0), Value::as_u64)?;
+    let max = match obj.get("maxLength") {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    if max.is_some_and(|max| min > max) || min > i32::MAX as u64 {
+        return None; // Keep XGrammar's error path for invalid bounds.
+    }
+    Some(if min == 0 && max.is_none() {
+        ValueGrammar::AnyString
+    } else {
+        ValueGrammar::StringLength { min, max }
     })
 }
 
@@ -104,8 +119,11 @@ fn relocate_refs(schema: &Value) -> Value {
 }
 
 pub(super) fn compile(source: &Value, value: &Value) -> Result<ValueGrammar, String> {
-    if is_unconstrained_string_schema(value) {
-        return Ok(ValueGrammar::AnyString);
+    // XGrammar's bounded JSON string rule excludes backslashes, so it rejects
+    // even valid escaped quotes and newlines. The tool grammar emits raw XML
+    // parameter text; count its Unicode characters directly instead.
+    if let Some(grammar) = simple_string_grammar(value) {
+        return Ok(grammar);
     }
     let schema = json!({"$ref":"#/$defs/value", "$defs":{
         "source":relocate_refs(source), "value":relocate_refs(value)
@@ -125,6 +143,10 @@ pub(super) fn accepts(value: &Value, grammar: Option<&ValueGrammar>) -> bool {
     };
     match grammar {
         ValueGrammar::AnyString => value.is_string(),
+        ValueGrammar::StringLength { min, max } => value.as_str().is_some_and(|text| {
+            let len = text.chars().count() as u64;
+            len >= *min && max.is_none_or(|max| len <= max)
+        }),
         ValueGrammar::Compiled(grammar) => {
             let mut parser = EarleyParser::new(Arc::clone(grammar), None);
             value.to_string().bytes().all(|byte| parser.advance(byte)) && parser.is_completed()

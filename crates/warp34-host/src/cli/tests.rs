@@ -1156,6 +1156,51 @@ fn positional_model_industry_aliases_and_sampling_validation() {
 
 #[cfg(feature = "cuda")]
 #[test]
+fn serve_accepts_sampling_defaults_and_validates_them_before_download() {
+    let opts = parse(&[
+        "serve",
+        "--temperature",
+        "0.5",
+        "--top-p",
+        "0.9",
+        "--top-k",
+        "-1",
+        "--min-p",
+        "0.05",
+        "--seed",
+        "123",
+        "--repeat-penalty",
+        "1.1",
+        "--presence-penalty",
+        "0.3",
+        "--frequency-penalty",
+        "-0.2",
+    ]);
+    validate_cuda_options(&opts, "serve").unwrap();
+    let mut defaults = crate::parser::SamplingParams::default();
+    opts.serve
+        .options
+        .sampling_overrides
+        .apply_to(&mut defaults);
+    assert_eq!(defaults.temperature, 0.5);
+    assert_eq!(defaults.top_p, 0.9);
+    assert_eq!(defaults.top_k, -1);
+    assert_eq!(defaults.min_p, 0.05);
+    assert_eq!(defaults.seed, 123);
+    assert_eq!(defaults.repetition_penalty, 1.1);
+    assert_eq!(defaults.presence_penalty, 0.3);
+    assert_eq!(defaults.frequency_penalty, -0.2);
+
+    let err = prepare_cuda_cli(&args(&["serve", "--top-p", "0"]), |_, _, _| {
+        panic!("invalid sampling must fail before download")
+    })
+    .err()
+    .expect("invalid top-p should be rejected");
+    assert_eq!(err, "invalid sampling parameters");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn qwen_image_cli_options_and_validation() {
     // Qwen-Image CLI subcommands (`image`, `bench-image`) support positional <model>,
     // `--size <WxH>`, `-o` / `--output`, `--num-inference-steps`, `--guidance-scale`,
@@ -1590,11 +1635,11 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
         kv_compression_ratio: 3.88,
         kv_policy_explicit: false,
         kv_policy_auto_adjusted: true,
-        kv_pages: 16_384,
-        context_limit: 262_144,
-        max_model_context_tokens: 262_144,
+        kv_pages: 8_192,
+        context_limit: 131_072,
+        auto_fit_ceiling_tokens: 262_144,
         context_auto_fitted: true,
-        kv_pool_bytes_per_rank: 4_429_185_024,
+        kv_pool_bytes_per_rank: 2_214_592_512,
         state_slots: 13,
         state_pool_bytes_per_rank: 1_969_225_728,
         ckpt_vram_slots: 2,
@@ -1617,6 +1662,8 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
             ..Default::default()
         },
         sampling_from_generation_config: true,
+        sampling_overridden: false,
+        fixed_sampling_seed: None,
         chat_template_source: "chat_template.jinja".to_string(),
         preserve_thinking: true,
         default_reasoning_effort: None,
@@ -1637,7 +1684,7 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
     assert!(banner.contains("qwen3.8-27b-warp34 (nchapman/Qwen3.8-27B-W4A16-HGPTQ-g64)"));
     assert!(!banner.contains("LoRA         :"));
     assert!(
-        banner.contains("Sampling     : temp=1, top_p=0.95, top_k=20 [generation_config.json]")
+        banner.contains("Sampling     : temp=1, top_p=0.95, top_k=20 [generation_config.json]; seed=random per request")
     );
     assert!(banner.contains("Template     : chat_template.jinja (preserve_thinking=true)"));
     assert!(banner.contains("Thinking     : effort-budget=on (ceil=32768), budget=auto, cutoff="));
@@ -1647,9 +1694,11 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
     assert!(banner.contains(
         "Router       : model=\"router\", reassess=10, cloud=[alibaba-token-plan:qwen3.8-max [standard]]"
     ));
-    assert!(banner.contains("tq4_all (3.88x, 132B/row TQ4 all attention layers) [auto: stepped down from tq4 to fit full context]"));
-    assert!(banner.contains("262144 tokens (16384 pages"));
-    assert!(banner.contains("[auto-fit: 100% of 262144 model max]"));
+    assert!(banner.contains(
+        "tq4_all (3.88x, 132B/row TQ4 all attention layers) [auto: fewer KV bytes per token than tq4]"
+    ));
+    assert!(banner.contains("Context      : 131072 tokens per request (8192 KV pages"));
+    assert!(banner.contains("[auto-fit ceiling: 262144 tokens]"));
     assert!(banner.contains("13 slots"));
     assert!(banner.contains("99 WHT128-Q8_0 ckpts (2 VRAM + 97 Host, 41.1 MiB/slot)"));
     assert!(banner.contains("host-mapped"));
@@ -1676,7 +1725,7 @@ fn serve_boot_banner_formats_lora_and_tq4_tail_variants() {
         kv_policy_auto_adjusted: false,
         kv_pages: 16_384,
         context_limit: 262_144,
-        max_model_context_tokens: 262_144,
+        auto_fit_ceiling_tokens: 262_144,
         context_auto_fitted: true,
         kv_pool_bytes_per_rank: 1_986_000_000,
         state_slots: 64,
@@ -1696,6 +1745,8 @@ fn serve_boot_banner_formats_lora_and_tq4_tail_variants() {
         use_cuda_graph: true,
         default_sampling_params: crate::parser::SamplingParams::default(),
         sampling_from_generation_config: false,
+        sampling_overridden: true,
+        fixed_sampling_seed: Some(123),
         chat_template_source: "tokenizer_config.json".to_string(),
         preserve_thinking: false,
         default_reasoning_effort: Some("high".to_string()),
@@ -1707,6 +1758,10 @@ fn serve_boot_banner_formats_lora_and_tq4_tail_variants() {
         lora_adapters: vec!["sql-expert".to_string()],
     };
     let banner_sm86 = super::commands::format_serve_boot_banner(&summary);
+    assert!(
+        banner_sm86
+            .contains("Sampling     : temp=0.0 (greedy) [default + CLI overrides]; seed=123")
+    );
     assert!(banner_sm86.contains("  LoRA         : sql-expert\n"));
     assert!(banner_sm86.contains("Thinking     : effort=high [configured], effort-budget=on"));
     assert!(banner_sm86.contains("tq4 (2.53x, rotated TQ4 + Q8_0 tail) [auto]"));

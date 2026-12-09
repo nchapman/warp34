@@ -13,6 +13,8 @@ use crate::cache::KvFormatPolicy;
 use crate::hub::{HubOptions, ModelRole};
 #[cfg(feature = "cuda")]
 use crate::model::Qwen3_5Engine;
+#[cfg(feature = "cuda")]
+use crate::parser::SamplingOverrides;
 
 #[cfg(feature = "cuda")]
 mod commands;

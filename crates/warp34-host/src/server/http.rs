@@ -3,7 +3,7 @@ use super::request_log::TurnLog;
 use crate::{
     engine_worker::{EngineWorker, GenerationEvent, GenerationStream, WorkerError},
     model::Qwen3_5Engine,
-    parser::{Qwen3Parser, SamplingParams, StepLogprobs, StreamParseDelta},
+    parser::{Qwen3Parser, SamplingOverrides, SamplingParams, StepLogprobs, StreamParseDelta},
     scheduler::SchedulerConfig,
 };
 use axum::{
@@ -46,6 +46,7 @@ pub struct OpenAiServerState {
     pub default_reasoning_budget: Option<usize>,
     pub default_reasoning_budget_message: Option<String>,
     pub reasoning_effort_budget: bool,
+    randomize_sampling_seed: bool,
     max_num_seqs: usize,
     pub worker: EngineWorker,
     extra_workers: Vec<EngineWorker>,
@@ -203,8 +204,14 @@ impl OpenAiServerState {
             ok_workers
         };
         let primary = workers.remove(0);
-        let mut state =
-            Self::with_workers(model_name, primary, workers, dp_router, allow_remote_images);
+        let mut state = Self::with_workers(
+            model_name,
+            primary,
+            workers,
+            dp_router,
+            allow_remote_images,
+            options.sampling_overrides,
+        );
         // This newly created state has not been shared with any request handler.
         let unshared = Arc::get_mut(&mut state).expect("unshared server state");
         unshared.api_key = options.api_key;
@@ -232,16 +239,21 @@ impl OpenAiServerState {
             Vec::new(),
             dp_router,
             allow_remote_images,
+            SamplingOverrides::default(),
         )
     }
 
     fn with_workers(
         model_name: String,
-        worker: EngineWorker,
-        extra_workers: Vec<EngineWorker>,
+        mut worker: EngineWorker,
+        mut extra_workers: Vec<EngineWorker>,
         dp_router: Arc<crate::dp_router::DpRouterCore>,
         allow_remote_images: bool,
+        sampling_overrides: SamplingOverrides,
     ) -> Arc<Self> {
+        for w in std::iter::once(&mut worker).chain(&mut extra_workers) {
+            sampling_overrides.apply_to(&mut w.default_sampling_params);
+        }
         let dp_size = 1 + extra_workers.len();
         let constraint_factory = worker.tokenizer.as_ref().and_then(|t| {
             let eos: Vec<u32> = worker
@@ -278,6 +290,7 @@ impl OpenAiServerState {
             default_reasoning_budget: None,
             default_reasoning_budget_message: None,
             reasoning_effort_budget: true,
+            randomize_sampling_seed: sampling_overrides.seed.is_none(),
             max_num_seqs: SchedulerConfig::default().max_num_seqs,
             worker,
             extra_workers,
@@ -1496,6 +1509,14 @@ fn prepare(
     let include_usage = request
         .pointer("/stream_options/include_usage")
         .map_or(Ok(false), |v| v.as_bool().ok_or("invalid include_usage"))?;
+    if mode == PrepareMode::Generate
+        && s.randomize_sampling_seed
+        && request.get("seed").is_none_or(Value::is_null)
+    {
+        // Keep generated seeds lossless through JSON clients such as JavaScript so
+        // callers can replay the exact seed recorded in the turn log.
+        params.seed = fastrand::u64(0..(1_u64 << 53));
+    }
     Ok(Prepared {
         explicit_max_tokens,
         parser: Qwen3Parser::with_tools(
@@ -2223,6 +2244,13 @@ async fn run_context_assessment(
     obj.insert("model".to_string(), json!(s.model_name.clone()));
     obj.insert("stream".to_string(), json!(false));
     obj.insert("max_tokens".to_string(), json!(1024));
+    // Keep the internal routing probe repeatable even when user-facing sampling is unseeded.
+    if obj.get("seed").is_none_or(Value::is_null) {
+        obj.insert(
+            "seed".to_string(),
+            json!(s.worker.default_sampling_params.seed),
+        );
+    }
     // Bound probe thinking (sampling-only constraint, does not alter the rendered prompt prefix)
     // so an unbounded-thinking server cannot exhaust max_tokens=1024 inside `<think>` and fail
     // open with an empty verdict.
@@ -4294,6 +4322,61 @@ mod tests {
             "bonsai-test",
         )
         .unwrap()
+    }
+
+    fn sampling_state(startup_seed: Option<u64>) -> std::sync::Arc<super::OpenAiServerState> {
+        super::OpenAiServerState::with_workers(
+            "model".into(),
+            crate::engine_worker::EngineWorker::for_test(
+                ascii_chatml_tokenizer(),
+                crate::chatml::ChatTemplate::default_qwen(),
+            ),
+            Vec::new(),
+            crate::dp_router::DpRouterCore::new(1, crate::dp_router::DpRoutingPolicy::Prefix),
+            false,
+            super::SamplingOverrides {
+                seed: startup_seed,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn text_requests_draw_a_new_seed_when_omitted_or_null() {
+        // Exercise a reproducible sequence on this test thread.
+        fastrand::seed(1);
+        let state = sampling_state(None);
+        let prepare_seed = |request| {
+            super::prepare(&state, request, false, super::PrepareMode::Generate)
+                .unwrap()
+                .params
+                .seed
+        };
+        for request in [
+            json!({"prompt":"hi", "temperature":0.6}),
+            json!({"prompt":"hi", "temperature":0.6, "seed":null}),
+        ] {
+            let first = prepare_seed(request.clone());
+            let second = prepare_seed(request);
+            assert_ne!(first, second);
+            assert!(first < 1_u64 << 53 && second < 1_u64 << 53);
+            assert_eq!(prepare_seed(json!({"prompt":"hi", "seed":first})), first);
+        }
+    }
+
+    #[test]
+    fn text_requests_can_override_or_inherit_a_fixed_startup_seed() {
+        let state = sampling_state(Some(42));
+        let prepare_seed = |request| {
+            super::prepare(&state, request, true, super::PrepareMode::Generate)
+                .unwrap()
+                .params
+                .seed
+        };
+        let messages = json!([{"role":"user", "content":"hi"}]);
+        assert_eq!(prepare_seed(json!({"messages":messages})), 42);
+        assert_eq!(prepare_seed(json!({"messages":messages, "seed":null})), 42);
+        assert_eq!(prepare_seed(json!({"messages":messages, "seed":0})), 0);
     }
 
     #[test]

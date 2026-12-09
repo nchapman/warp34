@@ -20,6 +20,35 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"coding-model","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
+## Sampling defaults
+
+Set deployment-wide defaults for local text generation at startup:
+
+```sh
+warp34 serve MODEL --temperature 0.6 --top-p 0.95 --top-k 20 --min-p 0.05
+```
+
+The other sampling flags are `--repetition-penalty` (alias `--repeat-penalty`),
+`--presence-penalty`, `--frequency-penalty`, and `--seed`. `--temp` is an alias
+for `--temperature`; use `--temperature 0` for greedy token selection.
+
+Defaults are resolved **per field**: an explicit request value wins over a
+startup flag, which wins over the checkpoint's `generation_config.json`, which
+wins over Warp34's built-in default. Omitted and `null` request values inherit the
+same default. For example, with the command above, a request can send
+`"temperature": 0` and still inherit `top_p: 0.95`. This applies to locally served
+Chat Completions, legacy Completions, Responses, and Anthropic Messages; it does
+not configure cloud providers or image generation. The startup banner shows the
+resolved defaults before any request overrides.
+
+**Seed is the exception to checkpoint inheritance.** For local text generation,
+an omitted or `null` request `seed` uses the server's `--seed` if set, otherwise
+Warp34 draws a fresh seed per request. To keep the old fixed default, start the
+server with `--seed 42`. To replay a sampled request, pass its effective
+`sampling.seed` from the `inference.turn_end` log as the request's `seed`.
+Automatically generated seeds are exactly representable as JSON numbers in
+JavaScript. Greedy decoding (`temperature: 0`) does not use the seed to pick tokens.
+
 ## Optional API authentication
 
 - `--api-key VALUE` enables one shared deployment key. Prefer
@@ -136,6 +165,12 @@ Speculative batch limits apply **per engine replica** (`--tp 2` is 1 replica acr
 `--ctx-size` (`-c`) sizes the shared GPU KV pool directly in tokens (so you never
 have to divide by 16-token pages), accepting human-friendly suffixes (`4k`, `16k`,
 `32k`, `64k`, `128k`, `256k`).
+
+With `--kv-format auto`, the planner can choose `tq4_all` instead of `tq4` if
+the smaller KV format lets it fit more pages. This does not guarantee the
+model's full context window. The startup banner's **Context** line shows the
+actual per-request limit; the **auto-fit ceiling** is the planner's upper bound,
+not a promise that the whole window fits.
 
 `--max-model-len` sets the per-request **admission ceiling** (in tokens, also
 supporting `k`/`M` suffixes). When omitted, `warp34` defaults `max_model_len` to
@@ -277,7 +312,7 @@ benchmark option; use `--max-num-seqs` for serving.
 We deliberately retain the fixed FP16 target spine, automatic checkpoint
 quantization detection, SDK-owned Hub credentials/cache, built-in Qwen parsers,
 and validated prefill/mixed-batch tuning. No arbitrary dtype/backend selection,
-remote model code, global sampler seed override, `n>1` sampling, or scheduler tuning
+remote model code, `n>1` sampling, or scheduler tuning
 flags are added. TLS/CORS remain reverse-proxy responsibilities. Request logging,
 watchdogs, and graceful-drain policy are separate future operational work—not
 features a reverse proxy can completely replace.

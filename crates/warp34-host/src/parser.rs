@@ -154,6 +154,65 @@ impl ThinkingBudgetTracker {
     }
 }
 
+/// Explicit scalar overrides layered on top of existing sampling defaults.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
+    pub seed: Option<u64>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+}
+
+impl SamplingOverrides {
+    pub fn is_custom(&self) -> bool {
+        self.temperature.is_some()
+            || self.top_p.is_some()
+            || self.top_k.is_some()
+            || self.min_p.is_some()
+            || self.seed.is_some()
+            || self.repetition_penalty.is_some()
+            || self.presence_penalty.is_some()
+            || self.frequency_penalty.is_some()
+    }
+
+    pub fn apply_to(&self, params: &mut SamplingParams) {
+        if let Some(t) = self.temperature {
+            params.temperature = t;
+        }
+        if let Some(p) = self.top_p {
+            params.top_p = p;
+        }
+        if let Some(k) = self.top_k {
+            params.top_k = k;
+        }
+        if let Some(mp) = self.min_p {
+            params.min_p = mp;
+        }
+        if let Some(s) = self.seed {
+            params.seed = s;
+        }
+        if let Some(rp) = self.repetition_penalty {
+            params.repetition_penalty = rp;
+        }
+        if let Some(pp) = self.presence_penalty {
+            params.presence_penalty = pp;
+        }
+        if let Some(fp) = self.frequency_penalty {
+            params.frequency_penalty = fp;
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut params = SamplingParams::default();
+        self.apply_to(&mut params);
+        params.validate()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -1235,6 +1294,13 @@ impl Qwen3Parser {
         schema: Option<&serde_json::Value>,
         grammar: Option<&native_schema::ValueGrammar>,
     ) -> serde_json::Value {
+        if matches!(
+            grammar,
+            Some(native_schema::ValueGrammar::StringLength { .. })
+        ) {
+            // Framing newlines are not part of a raw string's length.
+            return Self::trim_wrapping_newlines(raw).into();
+        }
         let mut types = Vec::new();
         if let Some(schema) = schema {
             Self::schema_types(schema, &mut types);
@@ -1375,6 +1441,13 @@ impl Qwen3Parser {
         grammar: Option<&native_schema::ValueGrammar>,
         finishing: bool,
     ) -> Option<usize> {
+        if matches!(
+            grammar,
+            Some(native_schema::ValueGrammar::StringLength { .. })
+        ) {
+            // A bad length is not a reason to scan into the next parameter or call.
+            return text.find("</parameter>");
+        }
         let mut types = Vec::new();
         if let Some(schema) = schema {
             Self::schema_types(schema, &mut types);
@@ -1678,13 +1751,12 @@ impl Qwen3Parser {
     }
 
     fn is_unconstrained_string_param(&self, func_name: &str, param_name: &str) -> bool {
-        let Some(schema) = self
-            .properties_for_func(func_name)
-            .and_then(|props| props.get(param_name))
-        else {
-            return false;
-        };
-        native_schema::is_unconstrained_string_schema(schema)
+        matches!(
+            self.value_grammars
+                .get(func_name)
+                .and_then(|grammars| grammars.get(param_name)),
+            Some(native_schema::ValueGrammar::AnyString)
+        )
     }
 
     fn advance_native_tool_stream(
@@ -2513,6 +2585,77 @@ mod tests {
             let error = Qwen3Parser::with_tools(false, &tools).unwrap_err();
             assert!(error.contains(expected), "{error}");
             assert_eq!(tools, original);
+        }
+    }
+
+    #[test]
+    fn qwen4_issue_32_parallel_search_calls_are_not_content() {
+        use serde_json::json;
+        let tools = [
+            json!({"type":"function","function":{"name":"web_search","parameters":{
+                "type":"object","properties":{"query":{"type":"string","minLength":1}},
+                "required":["query"],"additionalProperties":false
+            }}}),
+        ];
+        let queries = [
+            "Law &amp; Order criticism \"law and order\" ideology conservatism police procedural right-wing",
+            "\"Law &amp; Order\" TV show political message criticism media studies",
+        ];
+        let text: String = queries
+            .iter()
+            .map(|query| format!("<tool_call>\n<function=web_search>\n<parameter=query>\n{query}\n</parameter>\n</function>\n</tool_call>"))
+            .collect();
+        for thinking in [false, true] {
+            let mut parser = Qwen3Parser::with_tools(thinking, &tools).unwrap();
+            let mut streamed_args = [String::new(), String::new()];
+            for ch in text.chars() {
+                let delta = parser.push_str(ch.encode_utf8(&mut [0; 4]));
+                assert_eq!(delta.content_delta, None);
+                for call in delta.tool_call_deltas {
+                    streamed_args[call.index].push_str(&call.arguments_delta.unwrap_or_default());
+                }
+            }
+            let (tail, turn) = parser.finish();
+            assert_eq!(tail.content_delta, None);
+            assert_eq!(turn.content, None);
+            assert_eq!(turn.reasoning_content, None);
+            assert_eq!(turn.tool_calls.len(), 2);
+            for ((call, streamed), query) in turn.tool_calls.iter().zip(streamed_args).zip(queries)
+            {
+                assert_eq!(call.function.name, "web_search");
+                assert_eq!(call.function.arguments, streamed);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&streamed).unwrap(),
+                    json!({"query":query})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_qwen_bounded_raw_strings_count_characters_without_framing() {
+        use serde_json::json;
+        let tools = [json!({"function":{"name":"echo","parameters":{
+            "type":"object","properties":{"value":{"type":"string","minLength":4,"maxLength":4}}
+        }}})];
+        let wrap = |value: &str| {
+            format!(
+                "<tool_call>\n<function=echo>\n<parameter=value>\n{value}\n</parameter>\n</function>\n</tool_call>"
+            )
+        };
+        let valid = "é\"\\\n"; // Four raw characters, including LF.
+        for invalid in ["", "abc", "abcde"] {
+            let bad = wrap(invalid);
+            let mut parser = Qwen3Parser::with_tools(false, &tools).unwrap();
+            let delta = parser.push_str(&format!("{bad}{}", wrap(valid)));
+            assert_eq!(delta.content_delta.as_deref(), Some(bad.as_str()));
+            assert_eq!(delta.completed_tool_calls.len(), 1);
+            assert_eq!(delta.tool_call_deltas.len(), 1);
+            let (_, turn) = parser.finish();
+            assert_eq!(turn.tool_calls.len(), 1);
+            let args: serde_json::Value =
+                serde_json::from_str(&turn.tool_calls[0].function.arguments).unwrap();
+            assert_eq!(args, json!({"value":valid}));
         }
     }
 
