@@ -440,7 +440,7 @@ def evaluate_case(
                 invariant_failures.append(f"{case_id}: expected scheduler.batch_size={batch}")
             rounds = sched.get("verify_rounds")
             min_rounds = 1
-            if case_id == "35b_tp2_mtp_synth":
+            if case_id.removesuffix("_fixed") == "35b_tp2_mtp_synth":
                 # Pin baseline occupancy independently of what the receipt claims.
                 width = case_spec.get("max_active_seqs", min(batch, 8))
                 experts = decode.get("num_experts")

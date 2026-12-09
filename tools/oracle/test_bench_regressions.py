@@ -205,6 +205,17 @@ class BenchRegressionsTests(unittest.TestCase):
             return bench_reg.evaluate_case(case, payload, self.baselines, "sm_86").passed
 
         self.assertTrue(passes())
+        self.assertTrue(
+            bench_reg.evaluate_case(
+                "35b_tp2_mtp_synth_fixed", payload, self.baselines, "sm_86"
+            ).passed
+        )
+        with patch.dict(scheduler, {"mtp_probe": None}):
+            self.assertFalse(
+                bench_reg.evaluate_case(
+                    "35b_tp2_mtp_synth_fixed", payload, self.baselines, "sm_86"
+                ).passed
+            )
         for section, key, bad in (
             (decode, "verify_rounds", 0), (decode, "mean_accepted_drafts", 0),
             (decode, "num_experts", 0), (scheduler, "batch_size", 4),
