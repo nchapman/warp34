@@ -116,15 +116,30 @@ impl PackedTarget {
     }
 }
 
-/// A blend can raise the rank padding for the *whole* packed projection, including
-/// the slots for inactive adapters. Sum the packed layouts, not raw checkpoint bytes.
+#[derive(Default)]
+struct ProjectionPacking {
+    active_adapters: usize,
+    rank_pad: usize,
+}
+
+impl ProjectionPacking {
+    fn add_adapter(&mut self, rank: usize) {
+        if rank > 0 {
+            self.active_adapters += 1;
+            self.rank_pad = self.rank_pad.max(rank);
+        }
+    }
+}
+
+/// Count only the adapters that contribute to each packed projection. A blend can
+/// still raise the shared rank stride for those contributors, so raw bytes are not enough.
 /// Only used with blends, so the existing reserve path stays intact for plain adapters.
 pub(crate) fn estimate_blended_lora_reserve(
     adapters: &[LoraAdapterHost],
     cfg: &ModelConfig,
     tp: usize,
 ) -> io::Result<usize> {
-    let mut rank_maxima: BTreeMap<(usize, PackedTarget), usize> = BTreeMap::new();
+    let mut packing: BTreeMap<(usize, PackedTarget), ProjectionPacking> = BTreeMap::new();
     for adapter in adapters {
         let mut projections: BTreeMap<_, Vec<&LoraSliceWeight>> = BTreeMap::new();
         for (&(layer, target), w) in &adapter.layer_weights {
@@ -163,27 +178,26 @@ pub(crate) fn estimate_blended_lora_reserve(
                     ),
                 ));
             }
-            let max = rank_maxima.entry(key).or_default();
-            *max = (*max).max(rank);
+            packing.entry(key).or_default().add_adapter(rank);
         }
         for (&(layer, _), w) in &adapter.moe_expert_weights {
-            let max = rank_maxima
+            packing
                 .entry((layer, PackedTarget::MoeDown))
-                .or_default();
-            *max = (*max).max(w.r);
+                .or_default()
+                .add_adapter(w.r);
         }
     }
     let mut bytes = 64usize * 1024 * 1024;
     let mut max_rank_pad = 4;
-    for ((_, target), rank) in rank_maxima {
+    for ((_, target), layout) in packing {
         let (n, k) = target.dims(cfg, tp);
-        let slots = adapters.len() * rank;
+        let slots = layout.active_adapters * layout.rank_pad;
         let (n, k, slots) = if target == PackedTarget::MoeDown {
             // Routed weights are already at their physical dimensions, and use a
             // separate shrink/expand kernel without the shared decode workspace.
             (n, k, slots.saturating_mul(cfg.num_experts))
         } else {
-            max_rank_pad = max_rank_pad.max(rank);
+            max_rank_pad = max_rank_pad.max(layout.rank_pad);
             // The largest physical dimensions are the Hadamard/Marlin padded ones.
             (
                 n.next_multiple_of(crate::model::MARLIN_TILE_N),
@@ -191,15 +205,8 @@ pub(crate) fn estimate_blended_lora_reserve(
                 slots,
             )
         };
-        bytes = bytes
-            .saturating_add(packed_matrix_bytes(slots, n))
-            .saturating_add(packed_matrix_bytes(slots, k));
+        bytes = bytes.saturating_add(packed_lora_matrix_bytes(slots, n, k));
     }
     let max_tokens = crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS.max(6144);
     Ok(bytes.saturating_add(max_tokens * max_rank_pad * 4))
-}
-
-fn packed_matrix_bytes(slots: usize, dim: usize) -> usize {
-    let raw = slots.saturating_mul(dim).saturating_mul(2);
-    raw.saturating_add(255) & !255
 }

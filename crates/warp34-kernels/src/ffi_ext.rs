@@ -1186,6 +1186,8 @@ unsafe extern "C" {
         tap_offset_elems: i32,
     ) -> i32;
 
+    /// LoRA weights have one packed slot per set bit of `adapter_mask`, in registry ID order.
+    /// `num_adapters` bounds registry IDs, not packed slots.
     pub fn warp34_lora_shrink_expand_f16(
         ex: *const Warp34Exec,
         x_f16: *const c_void,
@@ -1206,6 +1208,7 @@ unsafe extern "C" {
         b_slices4: *const i32,
     ) -> i32;
 
+    /// As with `warp34_lora_shrink_expand_f16`, the weight stacks omit unset mask bits.
     pub fn warp34_lora_moe_down_f16(
         ex: *const Warp34Exec,
         x_f16: *const c_void,

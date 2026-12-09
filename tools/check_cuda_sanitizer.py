@@ -69,6 +69,11 @@ SANITIZER_MATRIX: tuple[SanitizerCase, ...] = (
     ),
     SanitizerCase(
         subsystem="linear",
+        target="lib",
+        test_name="lora::tests::test_cuda_lora_moe_down_parity",
+    ),
+    SanitizerCase(
+        subsystem="linear",
         target="moe_sparse",
         test_name="dual_small_n_gemm_and_warp256_router_match_references",
     ),

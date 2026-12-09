@@ -1306,7 +1306,9 @@ pub struct DeviceLoraStack {
     pub size_n: usize,
     pub size_k: usize,
     pub rank_pad: usize,
+    /// Upper bound for the global adapter IDs, including IDs absent from this stack.
     pub num_adapters: usize,
+    /// Active global IDs. The weight arrays store these IDs in ascending order.
     pub adapter_mask: u64,
     pub num_b_slices: u8,
     pub b_slices4: [i32; 12],
@@ -1404,6 +1406,8 @@ impl DeviceLoraStack {
             && ((rows >= 8 && self.rank_pad >= 32) || rows >= 32)
             && self.is_cublas_aligned()
         {
+            // Uniform cuBLAS takes a packed slot directly, unlike the mixed-row kernel.
+            let adapter_slot = (self.adapter_mask & ((1u64 << def_id) - 1)).count_ones() as i32;
             return check_rc(
                 // SAFETY: `cublas_handle` is bound to `ex.stream`; `x_ptr`, `y_inout_ptr`,
                 // `lora_a_ptr`, `lora_b_ptr`, and `lowrank_ws_ptr` are valid device allocations.
@@ -1415,7 +1419,7 @@ impl DeviceLoraStack {
                         self.lora_a_ptr as *const c_void,
                         self.lora_b_ptr as *const c_void,
                         self.state.lowrank_ws_ptr as *mut c_void,
-                        def_id,
+                        adapter_slot,
                         rows_i32,
                         size_n_i32,
                         size_k_i32,
@@ -1429,8 +1433,8 @@ impl DeviceLoraStack {
         }
         check_rc(
             // SAFETY: `x_ptr` holds `[rows, size_k]` FP16, `y_inout_ptr` holds `[rows, size_n]` FP16,
-            // `lora_a_ptr` holds `[num_adapters, rank_pad, size_k]` FP16, `lora_b_ptr` holds
-            // `[num_adapters, size_n, rank_pad]` FP16, and `lowrank_ws_ptr` holds
+            // `lora_a_ptr` holds `[active_adapters, rank_pad, size_k]` FP16, `lora_b_ptr` holds
+            // `[active_adapters, size_n, rank_pad]` FP16, and `lowrank_ws_ptr` holds
             // `self.state.lowrank_ws_elems >= rows * rank_pad` FP32 elements.
             unsafe {
                 ffi::warp34_lora_shrink_expand_f16(
@@ -1467,7 +1471,9 @@ pub struct DeviceMoeLoraStack {
     pub size_k: usize,
     pub size_n: usize,
     pub rank_pad: usize,
+    /// Upper bound for the global adapter IDs, including IDs absent from this stack.
     pub num_adapters: usize,
+    /// Active global IDs. The weight arrays store these IDs in ascending order.
     pub adapter_mask: u64,
     pub state: std::sync::Arc<RankLoraState>,
 }
@@ -1516,8 +1522,8 @@ impl DeviceMoeLoraStack {
             .map_err(|_| loader_err_msg("MoE LoRA num_adapters > i32"))?;
         check_rc(
             // SAFETY: `x_ptr` holds `[num_tokens * top_k, size_k]` FP16, `y_inout_ptr` holds
-            // `[num_tokens, size_n]` FP16, `lora_a_ptr` holds `[num_adapters, num_experts, rank_pad, size_k]`
-            // FP16, and `lora_b_t_ptr` holds `[num_adapters, num_experts, rank_pad, size_n]` FP16.
+            // `[num_tokens, size_n]` FP16. A and B each have `adapter_mask.count_ones()` slots
+            // with shapes `[num_experts, rank_pad, size_k]` and `[num_experts, rank_pad, size_n]` FP16.
             unsafe {
                 ffi::warp34_lora_moe_down_f16(
                     ex,
@@ -1547,26 +1553,24 @@ impl DeviceMoeLoraStack {
 #[cfg(feature = "cuda")]
 /// Host-packed routed-expert MoE LoRA weights across all loaded adapters for one layer.
 struct PackedMoeLoraHost {
+    /// Upper bound for the global adapter IDs, not the number of packed slots.
     num_adapters: usize,
     num_experts: usize,
     rank_pad: usize,
     size_k: usize,
     size_n: usize,
     adapter_mask: u64,
-    /// `[num_adapters, num_experts, rank_pad, size_k]` in `FP32` (before optional Hadamard rotation).
+    /// `[active_adapters, num_experts, rank_pad, size_k]` in `FP32` (before optional Hadamard rotation).
     a_f32: Vec<f32>,
-    /// `[num_adapters, num_experts, rank_pad, size_n]` in `FP32` (transposed `B`, pre-scaled).
+    /// `[active_adapters, num_experts, rank_pad, size_n]` in `FP32` (transposed `B`, pre-scaled).
     b_t_f32: Vec<f32>,
 }
 
 #[cfg(feature = "cuda")]
 impl PackedMoeLoraHost {
     fn arena_bytes(&self) -> usize {
-        let a_bytes =
-            (self.num_adapters * self.num_experts * self.rank_pad * self.size_k * 2 + 255) & !255;
-        let b_bytes =
-            (self.num_adapters * self.num_experts * self.rank_pad * self.size_n * 2 + 255) & !255;
-        a_bytes.saturating_add(b_bytes)
+        let rows = self.adapter_mask.count_ones() as usize * self.num_experts * self.rank_pad;
+        packed_lora_matrix_bytes(rows, self.size_n, self.size_k)
     }
 
     fn upload(
@@ -1608,34 +1612,32 @@ fn pack_moe_down_for_adapters(
     col_start: usize,
     col_end: usize,
 ) -> Result<Option<PackedMoeLoraHost>> {
-    let mut slices: Vec<Option<MoeLoraExpertWeight>> = Vec::with_capacity(adapters.len());
+    let mut slices = Vec::with_capacity(adapters.len());
     let mut max_r = 0usize;
     let mut mask = 0u64;
     for (aid, ad) in adapters.iter().enumerate() {
-        let slice = match ad.get_layer_moe_module(layer_id, TargetLoraModule::MoeExpertsDownProj) {
-            Some(w) => {
-                if w.num_experts != num_experts || w.out_features != size_n {
-                    return Err(loader_err_msg(format!(
-                        "LoRA adapter '{}' layer {layer_id} MoE expert shape mismatch: got E={} out={}, expected E={num_experts} out={size_n}",
-                        ad.name, w.num_experts, w.out_features
-                    )));
-                }
-                let sharded = w
-                    .slice_cols(col_start, col_end)
-                    .map_err(|e| loader_err_msg(e.to_string()))?;
-                if sharded.in_features != local_k {
-                    return Err(loader_err_msg(format!(
-                        "LoRA adapter '{}' layer {layer_id} MoE expert local_k mismatch: got {}, expected {local_k}",
-                        ad.name, sharded.in_features
-                    )));
-                }
-                max_r = max_r.max(sharded.r);
-                mask |= 1u64 << aid;
-                Some(sharded)
-            }
-            None => None,
+        let Some(w) = ad.get_layer_moe_module(layer_id, TargetLoraModule::MoeExpertsDownProj)
+        else {
+            continue;
         };
-        slices.push(slice);
+        if w.num_experts != num_experts || w.out_features != size_n {
+            return Err(loader_err_msg(format!(
+                "LoRA adapter '{}' layer {layer_id} MoE expert shape mismatch: got E={} out={}, expected E={num_experts} out={size_n}",
+                ad.name, w.num_experts, w.out_features
+            )));
+        }
+        let sharded = w
+            .slice_cols(col_start, col_end)
+            .map_err(|e| loader_err_msg(e.to_string()))?;
+        if sharded.in_features != local_k {
+            return Err(loader_err_msg(format!(
+                "LoRA adapter '{}' layer {layer_id} MoE expert local_k mismatch: got {}, expected {local_k}",
+                ad.name, sharded.in_features
+            )));
+        }
+        max_r = max_r.max(sharded.r);
+        mask |= 1u64 << aid;
+        slices.push(sharded);
     }
     if mask == 0 {
         return Ok(None);
@@ -1646,25 +1648,24 @@ fn pack_moe_down_for_adapters(
         )));
     }
     let rank_pad = max_r;
-    let num_adapters = adapters.len();
-    let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * local_k];
-    let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * size_n];
-    for (aid, sl_opt) in slices.into_iter().enumerate() {
-        let Some(sl) = sl_opt else { continue };
+    let rows = slices.len() * num_experts * rank_pad;
+    let mut a_f32 = vec![0.0f32; rows * local_k];
+    let mut b_t_f32 = vec![0.0f32; rows * size_n];
+    for (slot, sl) in slices.into_iter().enumerate() {
         for e in 0..num_experts {
-            let dst_e_a = (aid * num_experts + e) * rank_pad * local_k;
+            let dst_e_a = (slot * num_experts + e) * rank_pad * local_k;
             let src_e_a = e * sl.r * local_k;
             a_f32[dst_e_a..dst_e_a + sl.r * local_k]
                 .copy_from_slice(&sl.a_f32[src_e_a..src_e_a + sl.r * local_k]);
 
-            let dst_e_b = (aid * num_experts + e) * rank_pad * size_n;
+            let dst_e_b = (slot * num_experts + e) * rank_pad * size_n;
             let src_e_b = e * sl.r * size_n;
             b_t_f32[dst_e_b..dst_e_b + sl.r * size_n]
                 .copy_from_slice(&sl.b_t_f32[src_e_b..src_e_b + sl.r * size_n]);
         }
     }
     Ok(Some(PackedMoeLoraHost {
-        num_adapters,
+        num_adapters: adapters.len(),
         num_experts,
         rank_pad,
         size_k: local_k,
@@ -1675,7 +1676,19 @@ fn pack_moe_down_for_adapters(
     }))
 }
 
-/// Host-side packed LoRA matrices for a single `(layer, projection, tp_rank)` before GPU upload.
+#[cfg(feature = "cuda")]
+fn packed_lora_matrix_bytes(rows: usize, n: usize, k: usize) -> usize {
+    // DeviceArena aligns each of the two FP16 allocations to 256 bytes.
+    let aligned_bytes = |dim| {
+        (rows
+            .saturating_mul(dim)
+            .saturating_mul(2)
+            .saturating_add(255))
+            & !255
+    };
+    aligned_bytes(n).saturating_add(aligned_bytes(k))
+}
+
 fn pad_hadamard_cols_f32(
     src: &[f32],
     rows: usize,
@@ -1724,22 +1737,29 @@ fn hadamard_rows_f32(data: &mut [f32], cols: usize, block_size: usize) {
     }
 }
 
+/// Host-side packed LoRA matrices for one `(layer, projection, tp_rank)`.
 #[derive(Clone, Debug)]
 pub struct PackedProjLoraHost {
-    /// `[num_adapters, rank_pad, phys_k]` in `FP32` (before optional Hadamard rotation).
+    /// `[active_adapters, rank_pad, logical_k]` in `FP32` (before optional Hadamard rotation).
     pub a_f32: Vec<f32>,
-    /// `[num_adapters, phys_n, rank_pad]` in `FP32`.
+    /// `[active_adapters, logical_n, rank_pad]` in `FP32`.
     pub b_f32: Vec<f32>,
     pub logical_n: usize,
     pub logical_k: usize,
     pub rank_pad: usize,
+    /// Upper bound for the global adapter IDs, including IDs absent from this stack.
     pub num_adapters: usize,
+    /// Active global IDs. The weight arrays store these IDs in ascending order.
     pub adapter_mask: u64,
     pub num_b_slices: u8,
     pub b_slices4: [i32; 12],
 }
 
 impl PackedProjLoraHost {
+    fn packed_adapters(&self) -> usize {
+        self.adapter_mask.count_ones() as usize
+    }
+
     /// Converts `a_f32` and `b_f32` to `FP16`, applying Hadamard pre-rotation to `a_f32`
     /// and zero-padding to `(phys_n, phys_k)` when wrapping a `LinearProj::Hadamard`'s inner
     /// projection so producer-fused Hadamard (`can_fuse_h64_from_producer`) remains exact.
@@ -1749,7 +1769,8 @@ impl PackedProjLoraHost {
         phys_k: usize,
         hadamard_block_size: Option<usize>,
     ) -> (Vec<u16>, Vec<u16>) {
-        let total_a_rows = self.num_adapters * self.rank_pad;
+        let packed_adapters = self.packed_adapters();
+        let total_a_rows = packed_adapters * self.rank_pad;
         let mut a_work = if let Some(block_size) = hadamard_block_size {
             let mut padded = if phys_k > self.logical_k {
                 pad_hadamard_cols_f32(&self.a_f32, total_a_rows, self.logical_k, phys_k)
@@ -1766,8 +1787,8 @@ impl PackedProjLoraHost {
         let a_f16: Vec<u16> = a_work.drain(..).map(f32_to_f16).collect();
 
         let b_f16: Vec<u16> = if phys_n > self.logical_n {
-            let mut out = vec![0u16; self.num_adapters * phys_n * self.rank_pad];
-            for ad in 0..self.num_adapters {
+            let mut out = vec![0u16; packed_adapters * phys_n * self.rank_pad];
+            for ad in 0..packed_adapters {
                 let src_base = ad * self.logical_n * self.rank_pad;
                 let dst_base = ad * phys_n * self.rank_pad;
                 for i in 0..(self.logical_n * self.rank_pad) {
@@ -1853,16 +1874,22 @@ pub fn pack_multi_slice_lora(
         ));
     }
 
-    let mut a_f32 = vec![0.0f32; num_adapters * rank_pad * local_k];
-    let mut b_f32 = vec![0.0f32; num_adapters * local_n * rank_pad];
+    let rows = adapter_mask.count_ones() as usize * rank_pad;
+    let mut a_f32 = vec![0.0f32; rows * local_k];
+    let mut b_f32 = vec![0.0f32; rows * local_n];
     let mut common_b_slices: Option<Vec<[i32; 4]>> = None;
     let mut b_slices_uniform = true;
 
-    for (ad_idx, slices) in per_adapter_slices.iter().enumerate() {
+    let active_slices = per_adapter_slices
+        .iter()
+        .enumerate()
+        .filter(|(id, _)| (adapter_mask >> id) & 1 != 0)
+        .map(|(_, slices)| slices);
+    for (slot, slices) in active_slices.enumerate() {
         let mut r_off = 0usize;
         let mut n_off = 0usize;
-        let a_ad_base = ad_idx * rank_pad * local_k;
-        let b_ad_base = ad_idx * local_n * rank_pad;
+        let a_ad_base = slot * rank_pad * local_k;
+        let b_ad_base = slot * local_n * rank_pad;
         let mut placed_as: Vec<(usize, usize, &[f32])> = Vec::with_capacity(slices.len());
         let mut ad_b_slices: Vec<[i32; 4]> = Vec::with_capacity(slices.len());
         for s in slices {
@@ -1873,7 +1900,7 @@ pub fn pack_multi_slice_lora(
                     }) {
                     existing_r_off
                 } else {
-                    // Copy A: [w.r, local_k] -> a_f32[ad_idx, r_off .. r_off + w.r, 0..local_k]
+                    // Copy A: [w.r, local_k] -> a_f32[slot, r_off .. r_off + w.r, 0..local_k]
                     let dst_a = &mut a_f32
                         [a_ad_base + r_off * local_k..a_ad_base + (r_off + w.r) * local_k];
                     dst_a.copy_from_slice(&w.a_f32);
@@ -1882,7 +1909,7 @@ pub fn pack_multi_slice_lora(
                     r_off += w.r;
                     placed_off
                 };
-                // Copy B: [s.local_n, w.r] -> b_f32[ad_idx, n_off .. n_off + s.local_n, use_r_off .. use_r_off + w.r]
+                // Copy B: [s.local_n, w.r] -> b_f32[slot, n_off .. n_off + s.local_n, use_r_off .. use_r_off + w.r]
                 for row in 0..s.local_n {
                     let src_row = &w.b_f32[row * w.r..(row + 1) * w.r];
                     let dst_row_start = b_ad_base + (n_off + row) * rank_pad + use_r_off;
@@ -1892,12 +1919,10 @@ pub fn pack_multi_slice_lora(
             }
             n_off += s.local_n;
         }
-        if ((adapter_mask >> ad_idx) & 1) != 0 {
-            match &common_b_slices {
-                None => common_b_slices = Some(ad_b_slices),
-                Some(prev) if prev != &ad_b_slices => b_slices_uniform = false,
-                Some(_) => {}
-            }
+        match &common_b_slices {
+            None => common_b_slices = Some(ad_b_slices),
+            Some(prev) if prev != &ad_b_slices => b_slices_uniform = false,
+            Some(_) => {}
         }
     }
 
@@ -2280,9 +2305,9 @@ pub fn attach_lora_to_rank(
                 LinearProj::Hadamard { inner, .. } => (inner.size_n(), inner.size_k()),
                 _ => (proj.size_n(), proj.size_k()),
             };
-            let a_bytes = (pk.num_adapters * pk.rank_pad * phys_k * 2 + 255) & !255;
-            let b_bytes = (pk.num_adapters * phys_n * pk.rank_pad * 2 + 255) & !255;
-            total_arena_bytes = total_arena_bytes.saturating_add(a_bytes + b_bytes);
+            let rows = pk.packed_adapters() * pk.rank_pad;
+            total_arena_bytes =
+                total_arena_bytes.saturating_add(packed_lora_matrix_bytes(rows, phys_n, phys_k));
         }
     };
 

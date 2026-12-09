@@ -1162,6 +1162,8 @@ int warp34_tp4_all_reduce_hc_combine_tap_f16(
     void* stage0, void* stage1, void* stage2, void* stage3,
     void* sig0, void* sig1, void* sig2, void* sig3, int rank, int num_tokens,
     int hc_count, int hidden_size, int tap_stride_elems, int tap_offset_elems);
+// LoRA stacks store only set bits of adapter_mask, in ascending adapter ID order.
+// num_adapters bounds registry IDs; token_lora_ids and default_lora_id are registry IDs.
 int warp34_lora_shrink_expand_f16(
     const warp34_exec* ex, const void* x_f16, const void* lora_a_stacked,
     const void* lora_b_stacked, const int32_t* token_lora_ids,

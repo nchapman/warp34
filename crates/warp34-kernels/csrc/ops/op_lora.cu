@@ -9,6 +9,15 @@ namespace {
 constexpr int kLoraMaxRankPad = 512;
 constexpr int kLoraMaxSplitK = 16;
 
+// Weight slots are packed in ascending registry-ID order. The existing mask
+// maps IDs to slots without an extra device load or a graph-time remap buffer.
+__device__ __forceinline__ int packed_lora_slot(int id, int num_adapters, uint64_t mask) {
+    if (id < 0 || id >= num_adapters) return -1;
+    const uint64_t bit = 1ULL << id;
+    if ((mask & bit) == 0) return -1;
+    return __popcll(mask & (bit - 1));
+}
+
 struct LoraBSliceArgs {
     int num_slices;
     int n_off0, n_off1, n_off2;
@@ -113,13 +122,10 @@ __global__ __launch_bounds__(64, 4) void lora_shrink_splitk_f16_kernel(
     }
 
     if (is_uniform) {
-        const int32_t lora_id = uniform_lid;
-        if (lora_id < 0 || lora_id >= num_adapters ||
-            ((adapter_mask >> lora_id) & 1ULL) == 0ULL) {
-            return;
-        }
+        const int adapter_slot = packed_lora_slot(uniform_lid, num_adapters, adapter_mask);
+        if (adapter_slot < 0) return;
         const __half* a_base =
-            lora_a + ((size_t)lora_id * (size_t)rank_pad + (size_t)r_base) * (size_t)size_k;
+            lora_a + ((size_t)adapter_slot * (size_t)rank_pad + (size_t)r_base) * (size_t)size_k;
 
         if (tile_m == 1) {
             const __half* x_row = x + (size_t)tok_base * (size_t)size_k;
@@ -285,14 +291,13 @@ __global__ __launch_bounds__(64, 4) void lora_shrink_splitk_f16_kernel(
     }
 
     for (int t = 0; t < tile_m; ++t) {
-        const int32_t lora_id = s_lids[t];
-        if (lora_id < 0 || lora_id >= num_adapters ||
-            ((adapter_mask >> lora_id) & 1ULL) == 0ULL) {
+        const int adapter_slot = packed_lora_slot(s_lids[t], num_adapters, adapter_mask);
+        if (adapter_slot < 0) {
             continue;
         }
         const __half* x_row = x + (size_t)(tok_base + t) * (size_t)size_k;
         const __half* a_base =
-            lora_a + ((size_t)lora_id * (size_t)rank_pad + (size_t)r_base) * (size_t)size_k;
+            lora_a + ((size_t)adapter_slot * (size_t)rank_pad + (size_t)r_base) * (size_t)size_k;
         float acc[kRStep];
         #pragma unroll
         for (int r = 0; r < kRStep; ++r) acc[r] = 0.0f;
@@ -366,7 +371,7 @@ __device__ __forceinline__ void eval_and_add_one_token(
     const float* __restrict__ lr_row,
     const __half* __restrict__ lora_b,
     __half* __restrict__ y_inout,
-    int lora_id,
+    int adapter_slot,
     int tok,
     int size_n,
     int rank_pad,
@@ -382,7 +387,7 @@ __device__ __forceinline__ void eval_and_add_one_token(
     if (local_col0 >= slice_n_len) return;
     const int col0 = slice_n_off + local_col0;
     const __half* b_row0 =
-        lora_b + ((size_t)lora_id * (size_t)size_n + (size_t)col0) * (size_t)rank_pad +
+        lora_b + ((size_t)adapter_slot * (size_t)size_n + (size_t)col0) * (size_t)rank_pad +
         (size_t)slice_r_off;
     float sum0 = 0.0f;
     float sum1 = 0.0f;
@@ -627,11 +632,8 @@ void lora_expand_add_coalesced_f16_kernel(
     const size_t stride_ks = (size_t)m * (size_t)rank_pad;
 
     if (is_uniform) {
-        const int32_t lora_id = uniform_lid;
-        if (lora_id < 0 || lora_id >= num_adapters ||
-            ((adapter_mask >> lora_id) & 1ULL) == 0ULL) {
-            return;
-        }
+        const int adapter_slot = packed_lora_slot(uniform_lid, num_adapters, adapter_mask);
+        if (adapter_slot < 0) return;
         const int total_lr = tile_m * slice_r_stride;
         for (int idx = tid; idx < total_lr; idx += kBlockThreads) {
             const int t = idx / slice_r_stride;
@@ -658,7 +660,7 @@ void lora_expand_add_coalesced_f16_kernel(
                     s_lowrank,
                     lora_b,
                     y_inout,
-                    lora_id,
+                    adapter_slot,
                     tok_base,
                     size_n,
                     rank_pad,
@@ -682,7 +684,7 @@ void lora_expand_add_coalesced_f16_kernel(
             const int col0 = slice_n_off + local_col0;
             const bool has_col1 = (local_col0 + 1 < slice_n_len);
             const __half* b_row0 =
-                lora_b + ((size_t)lora_id * (size_t)size_n + (size_t)col0) * (size_t)rank_pad +
+                lora_b + ((size_t)adapter_slot * (size_t)size_n + (size_t)col0) * (size_t)rank_pad +
                 (size_t)slice_r_off;
             const __half* b_row1 = b_row0 + rank_pad;
 
@@ -860,9 +862,8 @@ void lora_expand_add_coalesced_f16_kernel(
     }
 
     for (int t = 0; t < tile_m; ++t) {
-        const int32_t lora_id = s_lids[t];
-        if (lora_id < 0 || lora_id >= num_adapters ||
-            ((adapter_mask >> lora_id) & 1ULL) == 0ULL) {
+        const int adapter_slot = packed_lora_slot(s_lids[t], num_adapters, adapter_mask);
+        if (adapter_slot < 0) {
             continue;
         }
         const float* src_base =
@@ -885,7 +886,7 @@ void lora_expand_add_coalesced_f16_kernel(
                 s_lowrank,
                 lora_b,
                 y_inout,
-                lora_id,
+                adapter_slot,
                 tok_base + t,
                 size_n,
                 rank_pad,
@@ -1240,7 +1241,8 @@ __global__ __launch_bounds__(128, 4) void lora_moe_down_shrink_f16_kernel(
     if (slot >= top_k || tok >= chunk_m) return;
 
     const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
-    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+    const int adapter_slot = packed_lora_slot(aid, num_adapters, adapter_mask);
+    if (adapter_slot < 0) return;
 
     const int pair = tok * top_k + slot;
     const int expert = topk_ids[pair];
@@ -1251,7 +1253,7 @@ __global__ __launch_bounds__(128, 4) void lora_moe_down_shrink_f16_kernel(
     const int lane = (int)threadIdx.x & 31;
     const __half* x_row = x + (size_t)pair * (size_t)k_in;
     const __half* a_exp =
-        lora_a + (((size_t)aid * (size_t)num_experts + (size_t)expert) * (size_t)rank_pad) *
+        lora_a + (((size_t)adapter_slot * (size_t)num_experts + (size_t)expert) * (size_t)rank_pad) *
                      (size_t)k_in;
     float* z_row = z_out + (size_t)pair * (size_t)rank_pad;
 
@@ -1330,7 +1332,8 @@ __global__ __launch_bounds__(32, 8) void lora_moe_down_expand_add_vec8_f16_kerne
     if (tok >= chunk_m) return;
 
     const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
-    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+    const int adapter_slot = packed_lora_slot(aid, num_adapters, adapter_mask);
+    if (adapter_slot < 0) return;
 
     __shared__ int32_t s_experts[32];
     __shared__ float s_z[256];
@@ -1348,7 +1351,7 @@ __global__ __launch_bounds__(32, 8) void lora_moe_down_expand_add_vec8_f16_kerne
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
-    const size_t adapter_exp_base = (size_t)aid * (size_t)num_experts;
+    const size_t adapter_exp_base = (size_t)adapter_slot * (size_t)num_experts;
     const uint4* b_vec = reinterpret_cast<const uint4*>(lora_b_t);
 
     for (int slot = 0; slot < top_k; ++slot) {
@@ -1411,9 +1414,10 @@ __global__ __launch_bounds__(128, 4) void lora_moe_down_expand_add_f16_kernel(
     if (col >= n_out || tok >= chunk_m) return;
 
     const int aid = (token_lora_ids != nullptr) ? token_lora_ids[tok] : default_lora_id;
-    if (aid < 0 || aid >= num_adapters || (((adapter_mask >> aid) & 1ULL) == 0ULL)) return;
+    const int adapter_slot = packed_lora_slot(aid, num_adapters, adapter_mask);
+    if (adapter_slot < 0) return;
 
-    const size_t adapter_exp_base = (size_t)aid * (size_t)num_experts;
+    const size_t adapter_exp_base = (size_t)adapter_slot * (size_t)num_experts;
     float acc = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
         const int pair = tok * top_k + slot;

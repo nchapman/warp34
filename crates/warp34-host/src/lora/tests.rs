@@ -150,6 +150,136 @@ fn serving_blend_reserve_counts_packed_slots_and_fused_shapes() {
     );
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn serving_disjoint_blend_compacts_head_and_routed_moe_slots() {
+    use crate::lora::serving::{estimate_blended_lora_reserve, load_lora_blend_stack};
+
+    let cfg = ModelConfig::from_json(&serde_json::json!({
+        "model_type":"qwen3_5_moe", "num_hidden_layers":1, "hidden_size":128,
+        "num_attention_heads":2, "num_key_value_heads":1, "head_dim":64,
+        "layer_types":["full_attention"], "vocab_size":512,
+        "num_experts":2, "moe_intermediate_size":96
+    }))
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let modules = ["head", "routed"].map(|name| {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let rank = if name == "head" { 5 } else { 3 };
+        fs::write(
+            dir.join("adapter_config.json"),
+            serde_json::json!({"peft_type":"LORA", "r":rank, "lora_alpha":rank}).to_string(),
+        )
+        .unwrap();
+        let model = dir.join("adapter_model.safetensors");
+        if name == "head" {
+            write_safetensors_file(
+                &model,
+                &[
+                    (
+                        "base_model.model.lm_head.lora_A.weight",
+                        "F32",
+                        &[5, 128],
+                        &f32s_to_bytes(&[1.0; 5 * 128]),
+                    ),
+                    (
+                        "base_model.model.lm_head.lora_B.weight",
+                        "F32",
+                        &[512, 5],
+                        &f32s_to_bytes(&[2.0; 512 * 5]),
+                    ),
+                ],
+            )
+            .unwrap();
+        } else {
+            write_safetensors_file(
+                &model,
+                &[
+                    (
+                        "base_model.model.layers.0.mlp.experts.down_proj.lora_A.weight",
+                        "F32",
+                        &[2, 3, 96],
+                        &f32s_to_bytes(&[3.0; 2 * 3 * 96]),
+                    ),
+                    (
+                        "base_model.model.layers.0.mlp.experts.down_proj.lora_B.weight",
+                        "F32",
+                        &[2, 128, 3],
+                        &f32s_to_bytes(&[4.0; 2 * 128 * 3]),
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        LoraModuleSpec {
+            name: name.to_owned(),
+            path: dir.display().to_string(),
+            revision: None,
+            resolved_dir: Some(dir),
+        }
+    });
+    let blends = [LoraBlendSpec::parse("both=head:0.5,routed:0.25").unwrap()];
+    let stack = load_lora_blend_stack(&modules, &blends).unwrap();
+    assert_eq!(
+        stack.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["head", "routed", "both"]
+    );
+
+    // TP=2, rank 1: shard the head on N and routed downs on K, as loading does.
+    let head = pack_single_slice_for_adapters(&stack, 256, 128, |ad| {
+        ad.lm_head_weight
+            .as_ref()
+            .map(|w| w.slice_rows(256, 512))
+            .transpose()
+    })
+    .unwrap()
+    .unwrap();
+    let moe = pack_moe_down_for_adapters(&stack, 0, 2, 128, 48, 48, 96)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (head.num_adapters, head.adapter_mask, head.rank_pad),
+        (3, 0b101, 8)
+    );
+    assert_eq!(
+        (moe.num_adapters, moe.adapter_mask, moe.rank_pad),
+        (3, 0b110, 3)
+    );
+
+    let (head_a, head_b) = head.to_device_f16(256, 128, None);
+    assert_eq!(head_a.len(), 2 * 8 * 128, "compact head A");
+    assert_eq!(head_b.len(), 2 * 8 * 256, "compact head B");
+    for (slot, scale) in [2.0, 1.0].into_iter().enumerate() {
+        let first_row = &head_b[slot * 8 * 256..][..8];
+        assert_eq!(first_row[..5], [f32_to_f16(scale); 5]);
+        assert_eq!(first_row[5..], [0; 3]);
+    }
+
+    // Exercise the separate physical-padding path without requiring a GPU upload.
+    let (padded_a, padded_b) = head.to_device_f16(320, 256, None);
+    assert_eq!(padded_a.len(), 2 * 8 * 256);
+    assert_eq!(padded_b.len(), 2 * 8 * 320);
+    assert_eq!(&padded_a[8 * 256..][..128], &[f32_to_f16(1.0); 128]);
+    assert_eq!(&padded_a[8 * 256 + 128..][..128], &[0; 128]);
+    assert_eq!(&padded_b[8 * 320..][..5], &[f32_to_f16(1.0); 5]);
+    assert_eq!(&padded_b[(320 + 256) * 8..], &[0; (320 - 256) * 8]);
+
+    assert_eq!(moe.a_f32.len(), 2 * 2 * 3 * 48);
+    assert_eq!(moe.b_t_f32.len(), 2 * 2 * 3 * 128);
+    assert_eq!(moe.b_t_f32[0], 4.0);
+    assert_eq!(moe.b_t_f32[2 * 3 * 128], 1.0);
+    let aligned_fp16_bytes = |elements: usize| (elements * 2).next_multiple_of(256);
+    let moe_bytes = aligned_fp16_bytes(moe.a_f32.len()) + aligned_fp16_bytes(moe.b_t_f32.len());
+    assert_eq!(moe.arena_bytes(), moe_bytes);
+    let head_bytes = aligned_fp16_bytes(head_a.len()) + aligned_fp16_bytes(head_b.len());
+    let workspace = crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS.max(6144) * 8 * 4;
+    assert_eq!(
+        estimate_blended_lora_reserve(&stack, &cfg, 2).unwrap(),
+        64 * 1024 * 1024 + head_bytes + moe_bytes + workspace
+    );
+}
+
 #[test]
 fn test_lora_module_spec_parsing() {
     let s1 = LoraModuleSpec::parse("heretic=nchapman/Qwen3.5-9B-Heretic-LoRA").unwrap();
@@ -452,8 +582,8 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
     let k = 128usize;
     let n = 64usize;
 
-    // Adapter 0: rank 3 on slice [0..32], rank 2 on slice [32..64] (block-diagonal total r=5 -> rank_pad=8)
-    // Adapter 1: rank 4 on full [0..64]
+    // Global adapter 1: rank 3 on slice [0..32], rank 2 on slice [32..64] (block-diagonal total r=5 -> rank_pad=8)
+    // Global adapter 3: rank 4 on full [0..64]
     let mut a0_s0 = vec![0.0f32; 3 * k];
     let mut b0_s0 = vec![0.0f32; 32 * 3];
     for (i, v) in a0_s0.iter_mut().enumerate() {
@@ -504,6 +634,10 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
 
     let packed = pack_multi_slice_lora(
         &[
+            vec![LoraSubSlice {
+                weight: None,
+                local_n: n,
+            }],
             vec![
                 LoraSubSlice {
                     weight: Some(&w0_s0),
@@ -515,6 +649,10 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
                 },
             ],
             vec![LoraSubSlice {
+                weight: None,
+                local_n: n,
+            }],
+            vec![LoraSubSlice {
                 weight: Some(&w1),
                 local_n: n,
             }],
@@ -525,7 +663,8 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
     .unwrap()
     .unwrap();
     assert_eq!(packed.rank_pad, 8);
-    assert_eq!(packed.num_adapters, 2);
+    assert_eq!(packed.num_adapters, 4);
+    assert_eq!(packed.adapter_mask, 0b1010);
 
     // Prepare activations X [num_tokens, k] and base output Y0 [num_tokens, n]
     let mut x_f32 = vec![0.0f32; num_tokens * k];
@@ -584,8 +723,8 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
         "base model lora_id=-1 must be 0-ULP unchanged"
     );
 
-    // 2. Mixed per-token routing: [-1, 0, 1, -1, 1, 0]
-    let token_lids: [i32; 6] = [-1, 0, 1, -1, 1, 0];
+    // 2. Mixed per-token routing with base, absent, and both active global IDs.
+    let token_lids: [i32; 6] = [-1, 0, 1, 2, 3, 1];
     let d_lids = DeviceBuffer::alloc(0, token_lids.len() * 4).unwrap();
     d_lids.copy_from_host(&token_lids, &stream).unwrap();
     d_y.copy_from_host(&y0_f16, &stream).unwrap();
@@ -601,15 +740,18 @@ fn test_cuda_lora_shrink_expand_and_hadamard_fusion() {
     let r_pad = packed.rank_pad;
     for t in 0..num_tokens {
         let lid = token_lids[t];
-        if lid < 0 {
-            assert_eq!(
-                &got_mixed[t * n..(t + 1) * n],
-                &y0_f16[t * n..(t + 1) * n],
-                "token {t} with lora_id=-1 must be 0-ULP unchanged"
-            );
-            continue;
-        }
-        let ad = lid as usize;
+        let ad = match lid {
+            1 => 0,
+            3 => 1,
+            _ => {
+                assert_eq!(
+                    &got_mixed[t * n..(t + 1) * n],
+                    &y0_f16[t * n..(t + 1) * n],
+                    "token {t} with inactive lora_id={lid} must be 0-ULP unchanged"
+                );
+                continue;
+            }
+        };
         let mut u = vec![0.0f32; r_pad];
         for r in 0..r_pad {
             let mut sum = 0.0f32;
@@ -1050,6 +1192,7 @@ fn test_high_rank_r128_vec8_expand_parity() {
     let _dev = crate::cuda::CudaDevice::set_current(0).unwrap();
     let stream = crate::cuda::CudaStream::new(0).unwrap();
     let ex = stream.exec(0, 0);
+    let cublas = crate::cuda::CublasHandle::new(&stream).unwrap();
     let mut arena = crate::cuda::DeviceArena::new(0, 4 * 1024 * 1024).unwrap();
 
     let hr_n = 512usize;
@@ -1067,10 +1210,12 @@ fn test_high_rank_r128_vec8_expand_parity() {
             .collect(),
     };
     let hr_packed = pack_multi_slice_lora(
-        &[vec![LoraSubSlice {
-            weight: Some(&w_hr),
-            local_n: hr_n,
-        }]],
+        &[None, None, Some(&w_hr), None].map(|weight| {
+            vec![LoraSubSlice {
+                weight,
+                local_n: hr_n,
+            }]
+        }),
         hr_n,
         hr_k,
     )
@@ -1081,20 +1226,19 @@ fn test_high_rank_r128_vec8_expand_parity() {
     let hr_b_ptr = arena.upload_slice(&hr_b_f16, &stream).unwrap();
     let hr_ws = DeviceBuffer::alloc(0, 6144 * hr_r * 4).unwrap();
     let hr_state = std::sync::Arc::new(RankLoraState::new(hr_ws.addr(), 6144 * hr_r));
-    hr_state.set_uniform(0);
     let hr_stack = DeviceLoraStack {
         lora_a_ptr: hr_a_ptr,
         lora_b_ptr: hr_b_ptr,
         size_n: hr_n,
         size_k: hr_k,
-        rank_pad: hr_r,
-        num_adapters: 1,
-        adapter_mask: 1,
-        num_b_slices: 0,
-        b_slices4: [0; 12],
-        state: hr_state,
+        rank_pad: hr_packed.rank_pad,
+        num_adapters: hr_packed.num_adapters,
+        adapter_mask: hr_packed.adapter_mask,
+        num_b_slices: hr_packed.num_b_slices,
+        b_slices4: hr_packed.b_slices4,
+        state: hr_state.clone(),
     };
-    let hr_rows = 5usize;
+    let hr_rows = 8usize;
     let hr_x: Vec<u16> = (0..hr_rows * hr_k)
         .map(|i| f32_to_f16((((i * 29 + 3) % 83) as f32 - 41.0) * 0.02))
         .collect();
@@ -1104,15 +1248,40 @@ fn test_high_rank_r128_vec8_expand_parity() {
     let d_hr_x = DeviceBuffer::alloc(0, hr_x.len() * 2).unwrap();
     let d_hr_y = DeviceBuffer::alloc(0, hr_y0.len() * 2).unwrap();
     d_hr_x.copy_from_host(&hr_x, &stream).unwrap();
-    for rows in [1usize, hr_rows] {
+    let mixed_ids = [2i32, -1, 0, 2, 3];
+    let d_ids = arena.upload_slice(&mixed_ids, &stream).unwrap();
+    for (rows, use_cublas, token_ids) in [
+        (1, false, None),
+        (mixed_ids.len(), false, Some(mixed_ids.as_slice())),
+        (hr_rows, true, None),
+    ] {
+        if token_ids.is_some() {
+            hr_state.set_device_ids(d_ids);
+        } else {
+            hr_state.set_uniform(2);
+        }
         d_hr_y.copy_from_host(&hr_y0, &stream).unwrap();
         hr_stack
-            .forward(&ex, d_hr_x.addr(), d_hr_y.addr(), rows)
+            .forward_with_cublas(
+                &ex,
+                if use_cublas { cublas.handle } else { 0 },
+                d_hr_x.addr(),
+                d_hr_y.addr(),
+                rows,
+            )
             .unwrap();
         let mut got = vec![0u16; rows * hr_n];
         d_hr_y.copy_to_host(&mut got, &stream).unwrap();
         stream.synchronize().unwrap();
         for t in 0..rows {
+            if let Some(ids) = token_ids
+                && ids[t] != 2
+            {
+                let row = t * hr_n..(t + 1) * hr_n;
+                assert_eq!(got[row.clone()], hr_y0[row], "inactive ID {}", ids[t]);
+                continue;
+            }
+            // Global ID 2 is the only active adapter and occupies slot zero.
             let mut u = vec![0.0f32; hr_r];
             for (r_idx, u_val) in u.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
@@ -1120,7 +1289,12 @@ fn test_high_rank_r128_vec8_expand_parity() {
                     acc +=
                         f16_to_f32(hr_x[t * hr_k + kk]) * f16_to_f32(hr_a_f16[r_idx * hr_k + kk]);
                 }
-                *u_val = acc;
+                // cuBLAS stores the intermediate in FP16; the custom kernels keep FP32.
+                *u_val = if use_cublas {
+                    f16_to_f32(f32_to_f16(acc))
+                } else {
+                    acc
+                };
             }
             for c in 0..hr_n {
                 let mut acc = f16_to_f32(hr_y0[t * hr_n + c]);
@@ -1129,8 +1303,8 @@ fn test_high_rank_r128_vec8_expand_parity() {
                 }
                 let diff = (f16_to_f32(got[t * hr_n + c]) - acc).abs();
                 assert!(
-                    diff <= 3e-3,
-                    "high-rank r=128 mismatch at rows={rows} ({t},{c}): {diff}"
+                    diff <= if use_cublas { 5e-3 } else { 3e-3 },
+                    "high-rank r=128 mismatch at rows={rows} cuBLAS={use_cublas} ({t},{c}): {diff}"
                 );
             }
         }
@@ -2813,16 +2987,17 @@ fn test_cuda_lora_moe_down_parity() {
     let num_experts = 8usize;
     let top_k = 4usize;
     let k_in = 64usize;
-    let num_adapters = 2usize;
+    let num_adapters = 4usize;
+    let active_ids = [1, 3];
 
     // Exercise both vectorized (`n_out=128, rank_pad=4`) and scalar-fallback + 64-thread shrink
     // (`n_out=100, rank_pad=2`, where `n_out & 7 != 0`) paths.
     for &(n_out, rank_pad) in &[(128usize, 4usize), (100usize, 2usize)] {
-        // Adapter 0: r=1 (padded to rank_pad with zeros), Adapter 1: full rank_pad.
+        // Keep the CPU reference in global-ID order. ID 1 has r=1 and ID 3 has full rank.
         let mut a_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * k_in];
         let mut b_t_f32 = vec![0.0f32; num_adapters * num_experts * rank_pad * n_out];
-        for aid in 0..num_adapters {
-            let active_r = if aid == 0 { 1 } else { rank_pad };
+        for aid in active_ids {
+            let active_r = if aid == 1 { 1 } else { rank_pad };
             for e in 0..num_experts {
                 for r in 0..active_r {
                     for k in 0..k_in {
@@ -2837,15 +3012,22 @@ fn test_cuda_lora_moe_down_parity() {
             }
         }
 
+        let compact = |weights: &[f32], dim: usize| {
+            let stride = num_experts * rank_pad * dim;
+            active_ids
+                .iter()
+                .flat_map(|&id| weights[id * stride..(id + 1) * stride].iter().copied())
+                .collect()
+        };
         let packed = PackedMoeLoraHost {
             num_adapters,
             num_experts,
             rank_pad,
             size_k: k_in,
             size_n: n_out,
-            adapter_mask: 0b11,
-            a_f32: a_f32.clone(),
-            b_t_f32: b_t_f32.clone(),
+            adapter_mask: 0b1010,
+            a_f32: compact(&a_f32, k_in),
+            b_t_f32: compact(&b_t_f32, n_out),
         };
 
         let mut arena = DeviceArena::new(0, packed.arena_bytes() + 4096).unwrap();
@@ -2871,13 +3053,8 @@ fn test_cuda_lora_moe_down_parity() {
             let topk_weights: Vec<f32> = (0..num_tokens * top_k)
                 .map(|i| 0.1 + 0.05 * ((i % top_k) as f32))
                 .collect();
-            let token_lora_ids: Vec<i32> = (0..num_tokens)
-                .map(|t| match t % 3 {
-                    0 => -1,
-                    1 => 0,
-                    _ => 1,
-                })
-                .collect();
+            let token_lora_ids: Vec<i32> =
+                (0..num_tokens).map(|t| [3, -1, 2, 1, 0][t % 5]).collect();
             let y_init_f16: Vec<u16> = (0..num_tokens * n_out)
                 .map(|i| f32_to_f16((((i * 7) % 23) as f32 - 11.0) * 0.1))
                 .collect();
@@ -2917,28 +3094,35 @@ fn test_cuda_lora_moe_down_parity() {
             let mut max_abs = 0.0f64;
             for t in 0..num_tokens {
                 let aid = token_lora_ids[t];
+                if aid < 0 || !active_ids.contains(&(aid as usize)) {
+                    let row = t * n_out..(t + 1) * n_out;
+                    assert_eq!(got_f16[row.clone()], y_init_f16[row], "inactive ID {aid}");
+                    continue;
+                }
+                let aid_u = aid as usize;
                 for n in 0..n_out {
                     let mut ref_v = f16_to_f32(y_init_f16[t * n_out + n]) as f64;
-                    if aid >= 0 {
-                        let aid_u = aid as usize;
-                        for slot in 0..top_k {
-                            let pair = t * top_k + slot;
-                            let e = topk_ids[pair] as usize;
-                            let w = topk_weights[pair] as f64;
-                            for r in 0..rank_pad {
-                                let mut dot = 0.0f64;
-                                let a_off = ((aid_u * num_experts + e) * rank_pad + r) * k_in;
-                                for k in 0..k_in {
-                                    dot += (x_unrot[pair * k_in + k] as f64)
-                                        * (a_f32[a_off + k] as f64);
-                                }
-                                let b_off = ((aid_u * num_experts + e) * rank_pad + r) * n_out + n;
-                                ref_v += w * dot * (b_t_f32[b_off] as f64);
+                    for slot in 0..top_k {
+                        let pair = t * top_k + slot;
+                        let e = topk_ids[pair] as usize;
+                        let w = topk_weights[pair] as f64;
+                        for r in 0..rank_pad {
+                            let mut dot = 0.0f64;
+                            let a_off = ((aid_u * num_experts + e) * rank_pad + r) * k_in;
+                            for k in 0..k_in {
+                                dot +=
+                                    (x_unrot[pair * k_in + k] as f64) * (a_f32[a_off + k] as f64);
                             }
+                            let b_off = ((aid_u * num_experts + e) * rank_pad + r) * n_out + n;
+                            ref_v += w * dot * (b_t_f32[b_off] as f64);
                         }
                     }
                     let got_v = f16_to_f32(got_f16[t * n_out + n]) as f64;
                     let err = (got_v - ref_v).abs();
+                    assert!(
+                        err.is_finite(),
+                        "non-finite output for ID {aid} at ({t},{n})"
+                    );
                     if err > max_abs {
                         max_abs = err;
                     }

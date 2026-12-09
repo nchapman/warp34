@@ -162,8 +162,10 @@ an update and zero disables it. At least one scale must be nonzero.
 
 Blends name two or more distinct source adapters, not other blends. They are
 composed at startup for text serving only; requests select a name, not a set of
-weights. Sources and blends share the 62 adapter slots. Combined rank and
-packed VRAM use can grow, reducing automatic KV capacity. Startup rejects
+weights. Sources and blends share the 62 registry IDs, but each projection
+allocates weights only for adapters that target it. A blend still stores its
+own weights and can increase rank padding for other adapters targeting the same
+projection, reducing automatic KV capacity. Startup rejects
 incompatible shapes, excessive packed rank, mixed fused/split representations of
 the same projection within a blend, and active sources with decision profiles,
 midloop adapters, or noncausal attention.
