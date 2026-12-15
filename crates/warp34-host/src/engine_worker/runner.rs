@@ -419,14 +419,43 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
 /// 16-token MoE verify budget is `B <= 2` (`2 × 8 = 16`, same as MTP-3's `4 × 4 = 16`).
 /// Above `B = 2`, sparse-MoE DFlash2 both saturates 256-expert weight bandwidth and starves
 /// GDN verification slots on 24 GiB `DP=2` replicas at 262K context.
+/// Maximum concurrent plain-decode sequences for `engine`.
+///
+/// Tiered-MoE offload caps plain batching at `TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS` (`8`) so
+/// every decode step stays on the zero-copy GPU+CPU hybrid bridge instead of falling back to
+/// `StreamedPrefill` at `9+` tokens.
+pub(crate) fn plain_active_batch_limit(uses_tiered_moe: bool, max_num_seqs: usize) -> usize {
+    if uses_tiered_moe {
+        max_num_seqs.min(crate::moe_offload::TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS)
+    } else {
+        max_num_seqs
+    }
+}
+
 pub(crate) fn sparse_moe_spec_batch_cap(num_experts: usize, is_dflash: bool) -> Option<usize> {
     (num_experts >= 64).then_some(if is_dflash { 2 } else { 4 })
+}
+
+/// Maximum concurrent speculative-decode sequences for tiered-MoE offload.
+///
+/// The zero-copy GPU+CPU hybrid bridge handles up to `TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS`
+/// (`8`) verify rows per step:
+/// - `DFlash2` (`block_size = 8`) fills all 8 rows at `B = 1` (and already outruns plain `B = 8`).
+/// - `MTP` (`k + 1 = 4` rows/seq) fits `B = 2` (`2 × 4 = 8` rows) inside the hybrid bridge.
+pub(crate) fn tiered_moe_spec_batch_cap(is_dflash: bool, k: usize) -> usize {
+    if is_dflash {
+        1
+    } else {
+        (crate::moe_offload::TIERED_MOE_CPU_BRIDGE_MAX_DECODE_TOKENS / k.saturating_add(1).max(1))
+            .max(1)
+    }
 }
 
 fn effective_spec_batch_limit(
     max_num_seqs: usize,
     proposer: &crate::proposer::NativeProposer,
     num_experts: usize,
+    uses_tiered_moe: bool,
 ) -> usize {
     let is_dflash = proposer.is_dflash();
     let mut kind_cap = if is_dflash {
@@ -436,6 +465,9 @@ fn effective_spec_batch_limit(
     };
     if let Some(cap) = sparse_moe_spec_batch_cap(num_experts, is_dflash) {
         kind_cap = kind_cap.min(cap);
+    }
+    if uses_tiered_moe {
+        kind_cap = kind_cap.min(tiered_moe_spec_batch_cap(is_dflash, proposer.k));
     }
     max_num_seqs.min(proposer.batch_slot_count()).min(kind_cap)
 }
@@ -515,11 +547,12 @@ fn admit_into_mtp_batch_slots(
     mtp_batch_slots: &mut MtpBatchSlots,
 ) {
     let saved_max = sched.cfg.max_num_seqs;
-    let slot_limit = if engine.cfg.uses_tiered_moe() {
-        1
-    } else {
-        effective_spec_batch_limit(saved_max, proposer, engine.cfg.num_experts)
-    };
+    let slot_limit = effective_spec_batch_limit(
+        saved_max,
+        proposer,
+        engine.cfg.num_experts,
+        engine.cfg.uses_tiered_moe(),
+    );
     while sched.active.len() < slot_limit && sched.active.iter().all(|s| s.is_prefill_complete()) {
         let Some(w) = sched.waiting.front() else {
             break;
@@ -728,7 +761,12 @@ fn yield_single_speculation(
             engine.speculative = Some(proposer);
         }
         let slot_limit = engine.speculative.as_ref().map_or(0, |p| {
-            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+            effective_spec_batch_limit(
+                sched.cfg.max_num_seqs,
+                p,
+                engine.cfg.num_experts,
+                engine.cfg.uses_tiered_moe(),
+            )
         });
         let w0_need = mtp_batch_pages_needed(
             w0.prompt_tokens.len(),
@@ -933,13 +971,14 @@ fn extend_or_yield_mtp_batch(
     if !sched.waiting.is_empty() {
         let active_mtp = mtp_batch_slots.iter().filter(|s| s.is_some()).count();
         let slot_limit = engine.speculative.as_ref().map_or(0, |p| {
-            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+            effective_spec_batch_limit(
+                sched.cfg.max_num_seqs,
+                p,
+                engine.cfg.num_experts,
+                engine.cfg.uses_tiered_moe(),
+            )
         });
-        let active_cap = if engine.cfg.uses_tiered_moe() {
-            1
-        } else {
-            slot_limit
-        };
+        let active_cap = slot_limit;
         let active_committed = committed_active_kv_pages(sched, requests);
         let kv_cap = engine.ranks[0].kv_pool.num_pages;
         let mut fit_pages = active_committed;
@@ -961,7 +1000,9 @@ fn extend_or_yield_mtp_batch(
             fit_waiting += 1;
         }
         let desired_active = if engine.cfg.uses_tiered_moe() {
-            1
+            // Tiered-MoE speculative decode (`DFlash2 B=1` or `MTP B=2`) outruns plain
+            // batched decode, so fill speculative slots without yielding to plain mode.
+            (active_mtp + fit_waiting).min(active_cap)
         } else {
             (active_mtp + fit_waiting).min(sched.cfg.max_num_seqs)
         };
@@ -1080,8 +1121,12 @@ fn try_promote_plain_active_to_mtp_batch(
         engine.speculative = Some(proposer);
         return;
     }
-    let slot_limit =
-        effective_spec_batch_limit(sched.cfg.max_num_seqs, &proposer, engine.cfg.num_experts);
+    let slot_limit = effective_spec_batch_limit(
+        sched.cfg.max_num_seqs,
+        &proposer,
+        engine.cfg.num_experts,
+        engine.cfg.uses_tiered_moe(),
+    );
     let active_count = sched.active.len();
     // Re-check offered load against the post-adapt *effective* slot limit so a saturated
     // draft pool (which could not expand) does not re-promote and starve a waiting request
@@ -1421,7 +1466,12 @@ fn admit_requests(
             engine.speculative = Some(proposer);
         }
         let batch_slot_limit = engine.speculative.as_ref().map_or(0, |p| {
-            effective_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+            effective_spec_batch_limit(
+                sched.cfg.max_num_seqs,
+                p,
+                engine.cfg.num_experts,
+                engine.cfg.uses_tiered_moe(),
+            )
         });
         // Use multi-slot speculation by default whenever the server allows concurrent slots
         // (`max_num_seqs >= 2`), even for `target_batch == 1`, so alternating sequential
@@ -1507,11 +1557,8 @@ fn admit_requests(
             engine.speculative = Some(proposer);
         }
         if speculative_id.is_none() && mtp_batch_slots.iter().all(|s| s.is_none()) {
-            let limit = if engine.cfg.uses_tiered_moe() {
-                1
-            } else {
-                sched.cfg.max_num_seqs
-            };
+            let limit =
+                plain_active_batch_limit(engine.cfg.uses_tiered_moe(), sched.cfg.max_num_seqs);
             while sched.active.len() < limit {
                 let Some(waiting) = sched.waiting.front() else {
                     break;
@@ -2265,5 +2312,15 @@ mod tests {
             Some((4096, false)),
             false,
         ));
+    }
+
+    #[test]
+    fn tiered_moe_batch_limits_match_cpu_bridge_verify_budget() {
+        assert_eq!(plain_active_batch_limit(false, 16), 16);
+        assert_eq!(plain_active_batch_limit(true, 16), 8);
+        assert_eq!(plain_active_batch_limit(true, 4), 4);
+        assert_eq!(tiered_moe_spec_batch_cap(true, 7), 1);
+        assert_eq!(tiered_moe_spec_batch_cap(false, 3), 2);
+        assert_eq!(tiered_moe_spec_batch_cap(false, 7), 1);
     }
 }
