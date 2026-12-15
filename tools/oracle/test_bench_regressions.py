@@ -33,8 +33,9 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertEqual(cases["4b_tp1_mtp_realistic"]["speculative"], "mtp")
         self.assertEqual(cases["4b_tp1_mtp_realistic"]["prompt_source"], "realistic")
         self.assertIn("--realistic-prompt", cases["4b_tp1_mtp_realistic"]["extra_args"])
-        self.assertEqual(cases["sensenova_9b_tp1_dflash2_synth"]["speculative"], "dflash2")
         self.assertEqual(cases["27b_tp2_dflash2_synth"]["speculative"], "dflash2")
+        for cid in (*bench_reg.QUICK_SUITE_CASES, *bench_reg.FULL_SUITE_CASES):
+            self.assertNotIn("sensenova", cid)
         # The B4 probe supplements, rather than replaces, the measured B8 case.
         shipped = cases["35b_tp2_mtp_synth"]
         self.assertIn("35b_tp2_mtp_synth", bench_reg.FULL_SUITE_CASES)

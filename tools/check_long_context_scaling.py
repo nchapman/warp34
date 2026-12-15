@@ -721,7 +721,7 @@ def print_report(single_points: list[BenchPoint], batch_points: list[BatchPoint]
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Long-context scaling & speculation cliff gate")
-    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="sensenova-9b")
+    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="qwen35-9b")
     p.add_argument("--model", default=None, help="Override preset target model")
     p.add_argument("--draft-model", default=None, help="Override preset DFlash2 draft model")
     p.add_argument("--modes", default=None, help="Comma-separated modes: plain,mtp,mtp-adaptive,dflash2,dflash2-adaptive")

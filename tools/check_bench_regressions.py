@@ -43,8 +43,6 @@ QUICK_SUITE_CASES: tuple[str, ...] = (
     "4b_tp1_mtp_synth_fixed",
     "4b_tp1_mtp_realistic",
     "4b_tp1_mtp_realistic_fixed",
-    "sensenova_9b_tp1_dflash2_synth",
-    "sensenova_9b_tp1_dflash2_synth_fixed",
 )
 
 FULL_SUITE_CASES: tuple[str, ...] = (
@@ -57,11 +55,6 @@ FULL_SUITE_CASES: tuple[str, ...] = (
     "4b_tp2_mtp_synth",
     "4b_tp2_mtp_synth_fixed",
     "9b_tp1_lora_heretic",
-    "sensenova_9b_tp1_plain",
-    "sensenova_9b_tp1_mtp_synth",
-    "sensenova_9b_tp1_mtp_synth_fixed",
-    "sensenova_9b_tp1_dflash2_synth",
-    "sensenova_9b_tp1_dflash2_synth_fixed",
     "27b_tp2_plain",
     "27b_tp2_mtp_synth",
     "27b_tp2_mtp_synth_fixed",
