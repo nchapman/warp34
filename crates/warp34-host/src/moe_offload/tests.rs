@@ -158,10 +158,25 @@ fn plan_static_vram_experts_reserves_dynamic_lru_tail_and_handles_all_tiers() {
         super::plan_static_vram_experts(64, 512, false),
         64 - super::TIERED_MOE_DYNAMIC_LRU_SLOTS
     );
-    // Below 64 hot experts: CPU bridge pins all k_hot static; non-bridge leaves 16 dynamic slots.
-    assert_eq!(super::plan_static_vram_experts(40, 512, true), 40);
+    // 32 <= k_hot < 64 leaves 16 dynamic LRU slots even with CPU bridge; < 32 pins all static.
+    assert_eq!(super::plan_static_vram_experts(40, 512, true), 24);
     assert_eq!(super::plan_static_vram_experts(40, 512, false), 24);
+    assert_eq!(super::plan_static_vram_experts(24, 512, true), 24);
     assert_eq!(super::plan_static_vram_experts(8, 16, false), 0);
+}
+
+#[test]
+fn hot_expert_rankings_parses_mtp_layer_rankings() {
+    let rankings = super::HotExpertRankings::from_json(&serde_json::json!({
+        "layers": {
+            "0": { "ranked_expert_ids": [1, 2, 3, 0] },
+            "mtp.0": { "ranked_expert_ids": [3, 0, 2, 1] }
+        }
+    }))
+    .unwrap();
+    assert_eq!(rankings.select_for_layer(0, 0..4, 2), Some(vec![1, 2]));
+    assert_eq!(rankings.select_for_mtp_layer(0, 0..4, 2), Some(vec![3, 0]));
+    assert_eq!(rankings.select_for_mtp_layer(1, 0..4, 2), None);
 }
 
 #[test]

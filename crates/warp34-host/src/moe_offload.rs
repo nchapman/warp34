@@ -335,6 +335,8 @@ impl ExpertPackLayout {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HotExpertRankings {
     by_layer: std::collections::HashMap<usize, Vec<usize>>,
+    /// Dedicated MTP layer rankings keyed by `"mtp.<idx>"` (e.g. `"mtp.0"`).
+    mtp_by_layer: std::collections::HashMap<usize, Vec<usize>>,
     /// Piecewise `(cache_size, cumulative_hit_rate)` points per layer from
     /// `runtime/expert_routing_profile.json` when available.
     hit_curves: std::collections::HashMap<usize, Vec<(usize, f64)>>,
@@ -345,12 +347,29 @@ impl HotExpertRankings {
         let obj = val.as_object()?;
         if let Some(layers_obj) = obj.get("layers").and_then(serde_json::Value::as_object) {
             let mut by_layer = std::collections::HashMap::with_capacity(layers_obj.len());
+            let mut mtp_by_layer = std::collections::HashMap::new();
             let mut hit_curves = std::collections::HashMap::with_capacity(layers_obj.len());
             for (k, v) in layers_obj {
-                let Ok(layer_id) = k.parse::<usize>() else {
+                let Some(lobj) = v.as_object() else {
                     continue;
                 };
-                let Some(lobj) = v.as_object() else {
+                if let Some(mtp_idx) = k.strip_prefix("mtp.").and_then(|s| s.parse::<usize>().ok())
+                {
+                    if let Some(arr) = lobj
+                        .get("ranked_expert_ids")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        let ids: Vec<usize> = arr
+                            .iter()
+                            .filter_map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
+                            .collect();
+                        if !ids.is_empty() {
+                            mtp_by_layer.insert(mtp_idx, ids);
+                        }
+                    }
+                    continue;
+                }
+                let Ok(layer_id) = k.parse::<usize>() else {
                     continue;
                 };
                 if let Some(arr) = lobj
@@ -397,15 +416,14 @@ impl HotExpertRankings {
             if !by_layer.is_empty() {
                 return Some(Self {
                     by_layer,
+                    mtp_by_layer,
                     hit_curves,
                 });
             }
         }
         let mut by_layer = std::collections::HashMap::with_capacity(obj.len());
+        let mut mtp_by_layer = std::collections::HashMap::new();
         for (k, v) in obj {
-            let Ok(layer_id) = k.parse::<usize>() else {
-                continue;
-            };
             let Some(arr) = v.as_array() else {
                 continue;
             };
@@ -413,12 +431,18 @@ impl HotExpertRankings {
                 .iter()
                 .filter_map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
                 .collect();
-            if !ids.is_empty() {
+            if ids.is_empty() {
+                continue;
+            }
+            if let Some(mtp_idx) = k.strip_prefix("mtp.").and_then(|s| s.parse::<usize>().ok()) {
+                mtp_by_layer.insert(mtp_idx, ids);
+            } else if let Ok(layer_id) = k.parse::<usize>() {
                 by_layer.insert(layer_id, ids);
             }
         }
         (!by_layer.is_empty()).then_some(Self {
             by_layer,
+            mtp_by_layer,
             hit_curves: std::collections::HashMap::new(),
         })
     }
@@ -524,18 +548,14 @@ impl HotExpertRankings {
         caps
     }
 
-    /// Selects `k_hot` unique local expert IDs within `local_expert_ids` for `layer_id`
-    /// in ranked frequency order, backfilling with any remaining local expert IDs if needed.
-    pub fn select_for_layer(
-        &self,
-        layer_id: usize,
+    fn select_from_ranked(
+        ranked: &[usize],
         local_expert_ids: Range<usize>,
         k_hot: usize,
     ) -> Option<Vec<usize>> {
         if k_hot == 0 || k_hot > local_expert_ids.len() {
             return None;
         }
-        let ranked = self.by_layer.get(&layer_id)?;
         let mut chosen = Vec::with_capacity(k_hot);
         for &gid in ranked {
             if local_expert_ids.contains(&gid) && !chosen.contains(&gid) {
@@ -554,6 +574,29 @@ impl HotExpertRankings {
             }
         }
         None
+    }
+
+    /// Selects `k_hot` unique local expert IDs within `local_expert_ids` for `layer_id`
+    /// in ranked frequency order, backfilling with any remaining local expert IDs if needed.
+    pub fn select_for_layer(
+        &self,
+        layer_id: usize,
+        local_expert_ids: Range<usize>,
+        k_hot: usize,
+    ) -> Option<Vec<usize>> {
+        let ranked = self.by_layer.get(&layer_id)?;
+        Self::select_from_ranked(ranked, local_expert_ids, k_hot)
+    }
+
+    /// Selects `k_hot` unique local expert IDs for MTP layer `mtp_idx` (`"mtp.<idx>"`).
+    pub fn select_for_mtp_layer(
+        &self,
+        mtp_idx: usize,
+        local_expert_ids: Range<usize>,
+        k_hot: usize,
+    ) -> Option<Vec<usize>> {
+        let ranked = self.mtp_by_layer.get(&mtp_idx)?;
+        Self::select_from_ranked(ranked, local_expert_ids, k_hot)
     }
 }
 
@@ -633,7 +676,9 @@ pub fn plan_pinned_host_budget_bytes(
 ///   (`0` cold experts stored on host).
 /// - When `k_hot >= TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS` (64): keeps
 ///   `k_hot - TIERED_MOE_DYNAMIC_LRU_SLOTS` static experts in VRAM, leaving `24` dynamic LRU slots.
-/// - When `k_hot < 64`: keeps all `k_hot` slots static when the CPU bridge handles cold misses,
+/// - When `32 <= k_hot < 64`: leaves `16` dynamic LRU slots so tight-VRAM tiers (`8g`) still cache
+///   conversation-hot experts in VRAM and overlap PCIe pulls with the CPU bridge.
+/// - When `k_hot < 32`: keeps all `k_hot` slots static when the CPU bridge handles cold misses,
 ///   or leaves up to `16` dynamic LRU slots otherwise.
 pub fn plan_static_vram_experts(
     k_hot: usize,
@@ -645,6 +690,8 @@ pub fn plan_static_vram_experts(
     }
     if k_hot >= TIERED_MOE_DYNAMIC_LRU_MIN_HOT_EXPERTS {
         k_hot - TIERED_MOE_DYNAMIC_LRU_SLOTS
+    } else if k_hot >= 32 {
+        k_hot - 16
     } else if cpu_bridge_enabled {
         k_hot
     } else {

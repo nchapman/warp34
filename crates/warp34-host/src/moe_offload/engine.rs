@@ -144,7 +144,7 @@ impl TieredMoeEngine {
             let gpu_share = if cache.k_static < k_hot && store.mapped_dev_ptr() != 0 {
                 if crate::moe_cpu_bridge::has_avx512() && k_hot >= 64 {
                     0.30f32
-                } else if crate::moe_cpu_bridge::has_avx512() || (num_tokens == 1 && k_hot >= 64) {
+                } else if crate::moe_cpu_bridge::has_avx512() || num_tokens == 1 {
                     TIERED_MOE_CPU_BRIDGE_COLD_WEIGHT_THRESHOLD
                 } else {
                     TIERED_MOE_CPU_BRIDGE_AVX2_GPU_SHARE_FRAC

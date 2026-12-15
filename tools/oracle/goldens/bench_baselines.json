@@ -1110,8 +1110,8 @@
       "hardware": {
         "rtx_3090": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
-          "decode_tok_per_s": 89.4,
-          "prefill_tok_per_s": 659.4
+          "decode_tok_per_s": 92.8,
+          "prefill_tok_per_s": 550.0
         }
       },
       "profiles": [
@@ -1141,8 +1141,8 @@
       "hardware": {
         "rtx_3090": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
-          "decode_tok_per_s": 86.3,
-          "prefill_tok_per_s": 588.1,
+          "decode_tok_per_s": 110.0,
+          "prefill_tok_per_s": 500.0,
           "mean_accepted_drafts": 2.97
         }
       },
@@ -1175,8 +1175,8 @@
       "hardware": {
         "rtx_3090": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
-          "decode_tok_per_s": 150.6,
-          "prefill_tok_per_s": 656.3,
+          "decode_tok_per_s": 188.3,
+          "prefill_tok_per_s": 496.9,
           "mean_accepted_drafts": 6.47
         }
       },

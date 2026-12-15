@@ -1418,11 +1418,14 @@ impl Qwen3_5MtpRank {
             )?;
             let initial =
                 crate::moe_offload::HotExpertRankings::from_model_dir(dir).and_then(|rk| {
-                    rk.select_for_layer(
-                        c.num_hidden_layers.saturating_sub(1),
-                        store.expert_ids(),
-                        k_hot,
-                    )
+                    rk.select_for_mtp_layer(0, store.expert_ids(), k_hot)
+                        .or_else(|| {
+                            rk.select_for_layer(
+                                c.num_hidden_layers.saturating_sub(1),
+                                store.expert_ids(),
+                                k_hot,
+                            )
+                        })
                 });
             cache.populate_initial(&store, initial.as_deref(), &mut ws, &target.stream)?;
             if fully_resident {
