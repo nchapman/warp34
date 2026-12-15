@@ -55,6 +55,7 @@ class MatrixCase:
     mtp_k: int | None = None
     kv_pages: int | None = None
     max_model_len: int | None = None
+    max_vram: str | None = None
     checks: tuple[str, ...] = ("prefix_reuse",)
     requires_gpus: int = 1
     min_burst_agg_tps: float | None = None
@@ -214,6 +215,30 @@ def build_default_cases(
                     requires_gpus=2,
                     min_burst_agg_tps=450.0,
                 ),
+                MatrixCase(
+                    case_id="qwen4_35b_tp1_offload_12g_plain",
+                    model=qwen4_model,
+                    tp=1,
+                    dp=1,
+                    kv_format="tq4",
+                    max_vram="12g",
+                    max_model_len=32768,
+                    checks=("prefix_reuse", "json_schema", "tool_call", "disconnect"),
+                    requires_gpus=1,
+                ),
+                MatrixCase(
+                    case_id="qwen4_35b_tp1_offload_8g_dflash2",
+                    model=qwen4_model,
+                    tp=1,
+                    dp=1,
+                    kv_format="tq4",
+                    speculative="dflash2",
+                    draft_model=qwen4_draft,
+                    max_vram="8g",
+                    max_model_len=32768,
+                    checks=("prefix_reuse", "disconnect"),
+                    requires_gpus=1,
+                ),
             ]
         )
     return cases
@@ -252,6 +277,8 @@ def build_serve_command(
         cmd.extend(["--kv-pages", str(case.kv_pages)])
     if case.max_model_len is not None:
         cmd.extend(["--max-model-len", str(case.max_model_len)])
+    if case.max_vram is not None:
+        cmd.extend(["--max-vram", case.max_vram])
     if offline:
         cmd.append("--offline")
     return cmd

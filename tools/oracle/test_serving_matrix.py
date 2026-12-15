@@ -39,6 +39,15 @@ class ServingMatrixTests(unittest.TestCase):
         self.assertEqual(qwen4_dp2["qwen4_35b_dp2_mtp"].speculative, "mtp")
         self.assertEqual(qwen4_dp2["qwen4_35b_dp2_dflash2"].speculative, "dflash2")
 
+        # Tiered MoE offload cases under --max-vram (12g plain + 8g dflash2).
+        offload = {c.case_id: c for c in cases if c.max_vram is not None}
+        self.assertEqual(
+            set(offload.keys()),
+            {"qwen4_35b_tp1_offload_12g_plain", "qwen4_35b_tp1_offload_8g_dflash2"},
+        )
+        self.assertEqual(offload["qwen4_35b_tp1_offload_12g_plain"].max_vram, "12g")
+        self.assertEqual(offload["qwen4_35b_tp1_offload_8g_dflash2"].max_vram, "8g")
+
     def test_build_serve_command_wires_flags_correctly(self) -> None:
         case = sm.MatrixCase(
             case_id="qwen4_35b_dp2_dflash2",
@@ -49,6 +58,7 @@ class ServingMatrixTests(unittest.TestCase):
             speculative="dflash2",
             draft_model="nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
             max_model_len=262144,
+            max_vram="12g",
         )
         cmd = sm.build_serve_command(case, warp34_bin=pathlib.Path("/bin/warp34"), port=18080, offline=True)
         self.assertEqual(cmd[:3], ["/bin/warp34", "serve", "--model"])
@@ -59,6 +69,8 @@ class ServingMatrixTests(unittest.TestCase):
         self.assertIn("--draft-model", cmd)
         self.assertIn("--max-model-len", cmd)
         self.assertIn("262144", cmd)
+        self.assertIn("--max-vram", cmd)
+        self.assertIn("12g", cmd)
         self.assertIn("--offline", cmd)
 
     def test_parse_prometheus_metrics(self) -> None:

@@ -993,6 +993,202 @@
         "acceptance_tolerance": 0.5
       }
     },
+    "qwen4_35b_tp1_offload_16g_plain": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": null,
+      "extra_args": [
+        "--max-vram",
+        "16g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 16g)",
+          "decode_tok_per_s": 119.0,
+          "prefill_tok_per_s": 1501.1
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "tolerance": {
+        "max_regression_pct": 20.0
+      }
+    },
+    "qwen4_35b_tp1_offload_16g_mtp": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload, MTP-3)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "mtp",
+      "mtp_k": 3,
+      "extra_args": [
+        "--max-vram",
+        "16g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 16g)",
+          "decode_tok_per_s": 290.2,
+          "prefill_tok_per_s": 1219.9,
+          "mean_accepted_drafts": 2.97
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp1_offload_16g_dflash2": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload, DFlash2)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "draft_model": "nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "dflash2",
+      "extra_args": [
+        "--max-vram",
+        "16g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 16g)",
+          "decode_tok_per_s": 483.7,
+          "prefill_tok_per_s": 1235.3,
+          "mean_accepted_drafts": 6.47
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp1_offload_8g_plain": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 8G tiered offload)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": null,
+      "extra_args": [
+        "--max-vram",
+        "8g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
+          "decode_tok_per_s": 89.4,
+          "prefill_tok_per_s": 659.4
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "tolerance": {
+        "max_regression_pct": 20.0
+      }
+    },
+    "qwen4_35b_tp1_offload_8g_mtp": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 8G tiered offload, MTP-3)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "mtp",
+      "mtp_k": 3,
+      "extra_args": [
+        "--max-vram",
+        "8g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
+          "decode_tok_per_s": 86.3,
+          "prefill_tok_per_s": 588.1,
+          "mean_accepted_drafts": 2.97
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp1_offload_8g_dflash2": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 8G tiered offload, DFlash2)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "draft_model": "nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "dflash2",
+      "extra_args": [
+        "--max-vram",
+        "8g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 8g)",
+          "decode_tok_per_s": 150.6,
+          "prefill_tok_per_s": 656.3,
+          "mean_accepted_drafts": 6.47
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
     "35b_tp2_plain": {
       "label": "Qwen3.6-35B-A3B MoE (W4A16-HGPTQ, TP=2)",
       "model": "nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ",
