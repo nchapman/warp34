@@ -413,9 +413,14 @@ fn waiting_needs_plain_for_unwarmed_long_radix(
 /// Maximum batched speculative decode slots on sparse MoE models (`num_experts >= 64`).
 /// Above 4 concurrent sequences, speculative verify activates nearly all routed experts per
 /// round (multiplying weight reads ~4×) and becomes slower than plain batched decode, while
-/// `try_promote_plain_active_to_mtp_batch` seamlessly resumes speculation once `B <= 4`.
-pub(crate) fn sparse_moe_spec_batch_cap(num_experts: usize) -> Option<usize> {
-    (num_experts >= 64).then_some(4)
+/// `try_promote_plain_active_to_mtp_batch` seamlessly resumes speculation once `B <= cap`.
+///
+/// DFlash2 uses an 8-token verification block (2× MTP-3's 4-token block), so its matching
+/// 16-token MoE verify budget is `B <= 2` (`2 × 8 = 16`, same as MTP-3's `4 × 4 = 16`).
+/// Above `B = 2`, sparse-MoE DFlash2 both saturates 256-expert weight bandwidth and starves
+/// GDN verification slots on 24 GiB `DP=2` replicas at 262K context.
+pub(crate) fn sparse_moe_spec_batch_cap(num_experts: usize, is_dflash: bool) -> Option<usize> {
+    (num_experts >= 64).then_some(if is_dflash { 2 } else { 4 })
 }
 
 fn effective_spec_batch_limit(
@@ -423,12 +428,13 @@ fn effective_spec_batch_limit(
     proposer: &crate::proposer::NativeProposer,
     num_experts: usize,
 ) -> usize {
-    let mut kind_cap = if proposer.is_dflash() {
+    let is_dflash = proposer.is_dflash();
+    let mut kind_cap = if is_dflash {
         crate::dflash::MAX_DFLASH_DRAFT_BATCH
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
-    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts) {
+    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts, is_dflash) {
         kind_cap = kind_cap.min(cap);
     }
     max_num_seqs.min(proposer.batch_slot_count()).min(kind_cap)
@@ -444,12 +450,13 @@ fn max_spec_batch_limit(
     proposer: &crate::proposer::NativeProposer,
     num_experts: usize,
 ) -> usize {
-    let mut kind_cap = if proposer.is_dflash() {
+    let is_dflash = proposer.is_dflash();
+    let mut kind_cap = if is_dflash {
         crate::dflash::MAX_DFLASH_DRAFT_BATCH
     } else {
         crate::mtp::MAX_MTP_BATCH_SLOTS
     };
-    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts) {
+    if let Some(cap) = sparse_moe_spec_batch_cap(num_experts, is_dflash) {
         kind_cap = kind_cap.min(cap);
     }
     max_num_seqs

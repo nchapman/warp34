@@ -883,11 +883,11 @@
       "hardware": {
         "rtx_3090": {
           "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W)",
-          "decode_tok_per_s": 600.8,
-          "prefill_tok_per_s": 3580.5,
+          "decode_tok_per_s": 625.1,
+          "prefill_tok_per_s": 3758.1,
           "mean_accepted_drafts": 6.94,
           "radix_ttft_speedup_x": 4.9,
-          "scheduler_aggregate_decode_tok_per_s": 498.6
+          "scheduler_aggregate_decode_tok_per_s": 372.1
         }
       },
       "profiles": [
@@ -977,11 +977,11 @@
       "hardware": {
         "rtx_3090": {
           "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W)",
-          "decode_tok_per_s": 638.2,
-          "prefill_tok_per_s": 4129.9,
+          "decode_tok_per_s": 647.0,
+          "prefill_tok_per_s": 4160.4,
           "mean_accepted_drafts": 6.94,
           "radix_ttft_speedup_x": 5.01,
-          "scheduler_aggregate_decode_tok_per_s": 603.9
+          "scheduler_aggregate_decode_tok_per_s": 623.6
         }
       },
       "profiles": [

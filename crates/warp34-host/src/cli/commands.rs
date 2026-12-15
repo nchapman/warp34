@@ -946,9 +946,10 @@ fn sparse_mtp_cap(
     kind: Option<crate::proposer::SpeculativeKind>,
     num_experts: usize,
 ) -> Option<usize> {
-    // Matches `engine_worker::effective_spec_batch_limit`, which caps both MTP
-    // and DFlash2 at `sparse_moe_spec_batch_cap` on sparse MoE models.
-    crate::engine_worker::sparse_moe_spec_batch_cap(num_experts).filter(|_| kind.is_some())
+    // Matches `engine_worker::effective_spec_batch_limit`, which caps MTP at
+    // B=4 and DFlash2 at B=2 on sparse MoE models (16 verify tokens/round).
+    let is_dflash = matches!(kind?, crate::proposer::SpeculativeKind::DFlash2);
+    crate::engine_worker::sparse_moe_spec_batch_cap(num_experts, is_dflash)
 }
 
 #[cfg(feature = "cuda")]
@@ -2376,10 +2377,14 @@ mod tests {
         assert_eq!(mtp_probe_width(mtp, 63, 8), None);
         assert_eq!(
             mtp_probe_width(Some(SpeculativeKind::DFlash2), 256, 8),
-            Some(4)
+            Some(2)
         );
         assert_eq!(
             mtp_probe_width(Some(SpeculativeKind::DFlash2), 256, 4),
+            Some(2)
+        );
+        assert_eq!(
+            mtp_probe_width(Some(SpeculativeKind::DFlash2), 256, 2),
             None
         );
         assert_eq!(mtp_probe_width(None, 256, 8), None);
@@ -2420,7 +2425,15 @@ mod tests {
         );
         assert!(
             validate_bench_scheduler_rounds(Some(SpeculativeKind::DFlash2), 256, 4, [4, 4], 0)
+                .is_ok()
+        );
+        assert!(
+            validate_bench_scheduler_rounds(Some(SpeculativeKind::DFlash2), 256, 2, [2, 2], 0)
                 .is_err()
+        );
+        assert!(
+            validate_bench_scheduler_rounds(Some(SpeculativeKind::DFlash2), 256, 2, [2, 2], 1)
+                .is_ok()
         );
     }
 
