@@ -24,8 +24,10 @@ from .workloads import (
     agent_trajectory,
     append_replay,
     body,
+    coalesce_turns,
     decision_body,
     decision_request,
+    estimate_tool_wait_s,
     messages,
 )
 
@@ -116,11 +118,25 @@ def run_trial(engine, case, run_cfg, phase, repetition, journal, *, namespace):
         is_agent = kind == "agent_replay"
         traj = agent_trajectory(case["fixture_data"], index) if is_agent else None
         traj_meta = {"trajectory_id": traj["id"]} if traj and "id" in traj else {}
-        turns = traj["turns"] if is_agent else [None]
+        turns = coalesce_turns(traj["turns"], case.get("live_turns")) if is_agent else [None]
+        session_rng = random.Random(
+            run_cfg.get("seed", 34) * 1_000_003 + repetition * 10_007 + index
+        )
+        stagger_s = float(case.get("stagger_s", 0.0))
+        if stagger_s > 0 and phase == "measured" and index < case["concurrency"]:
+            time.sleep(index * stagger_s)
         successful = True
         for step, turn in enumerate(turns):
-            if step and case.get("think_time_s", 0):
-                time.sleep(case["think_time_s"])
+            wait_s = 0.0
+            if step:
+                if case.get("tool_wait_mode", "fixed") == "realistic":
+                    wait_s = estimate_tool_wait_s(
+                        turn, session_rng, scale=float(case.get("tool_wait_scale", 1.0))
+                    )
+                else:
+                    wait_s = float(case.get("think_time_s", 0))
+                if wait_s > 0:
+                    time.sleep(wait_s)
             if turn is not None:
                 append_replay(history, turn, index, step)
             payload = body(engine, request_case, history)
@@ -131,6 +147,7 @@ def run_trial(engine, case, run_cfg, phase, repetition, journal, *, namespace):
                 result["error"] = "unexpected live tool call in replay"
             result.update({"engine_id": engine["id"], "case_id": case["id"], "phase": phase,
                            "repetition": repetition, "session_id": index, "step": step, **traj_meta,
+                           "tool_wait_s": wait_s,
                            "request_id": f"{engine['id']}:{case['id']}:{phase}:{repetition}:{index}:{step}",
                            "scheduled_at_ms": (due - started) * 1000 if step == 0 else None,
                            "sent_at_ms": (submitted - started) * 1000,

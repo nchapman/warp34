@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import threading
 import time
 import uuid
@@ -19,7 +20,14 @@ from .metrics import tokens, tpot
 from .runner import Journal, provenance
 from .telemetry import TelemetrySampler
 from .transport import authorization, stream
-from .workloads import agent_trajectory, append_replay, body, messages
+from .workloads import (
+    agent_trajectory,
+    append_replay,
+    body,
+    coalesce_turns,
+    estimate_tool_wait_s,
+    messages,
+)
 
 
 def _number(value, name, *, minimum=0, positive=False, integer=False):
@@ -240,7 +248,8 @@ def execute_soak(cfg, out, engine_id, *, duration_s, min_completed, max_duration
         agent = case.get("kind") == "agent_replay"
         traj = agent_trajectory(case["fixture_data"], case_index) if agent else None
         traj_meta = {"trajectory_id": traj["id"]} if traj and "id" in traj else {}
-        turns = traj["turns"] if agent else [None]
+        turns = coalesce_turns(traj["turns"], case.get("live_turns")) if agent else [None]
+        session_rng = random.Random(cfg["run"].get("seed", 34) * 1_000_003 + sid)
         if phase == "probe":
             turns = turns[:1]  # One real inference, not another full replay session.
         outcome = "ok"
@@ -250,7 +259,13 @@ def execute_soak(cfg, out, engine_id, *, duration_s, min_completed, max_duration
                     outcome = "stopped"
                     break
                 if step:
-                    delay = min(request_case.get("think_time_s", 0), max(0, end - time.monotonic()))
+                    if request_case.get("tool_wait_mode", "fixed") == "realistic":
+                        raw_wait = estimate_tool_wait_s(
+                            turn, session_rng, scale=float(request_case.get("tool_wait_scale", 1.0))
+                        )
+                    else:
+                        raw_wait = float(request_case.get("think_time_s", 0))
+                    delay = min(raw_wait, max(0, end - time.monotonic()))
                     if stop.wait(delay) or time.monotonic() >= end:
                         outcome = "stopped"
                         break

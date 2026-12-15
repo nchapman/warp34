@@ -2,6 +2,113 @@
 
 import copy
 import json
+import re
+
+
+_SHELL_TOOL_RE = re.compile(r"(bash|shell|exec|terminal|cmd|run_command|command)", re.I)
+_EDIT_TOOL_RE = re.compile(r"(edit|write|replace|patch|create|insert|multi_edit)", re.I)
+_HEAVY_CMD_RE = re.compile(
+    r"\b(pytest|unittest|cargo|npm|pnpm|yarn|tox|mypy|ruff|flake8|make|cmake|ninja|gcc|clang|python\s+-m\s+pytest)\b",
+    re.I,
+)
+
+
+def coalesce_turns(turns, live_turns):
+    """Chronologically coalesce a long trajectory into `live_turns` live LLM turns.
+
+    Preserves 100% of the real tool calls and observations in exact chronological
+    order so final prompt context matches the full intact trace while bounding the
+    number of live generation steps.
+    """
+    if live_turns is None or live_turns >= len(turns):
+        return turns
+    if live_turns < 1:
+        raise ValueError("live_turns must be >= 1")
+    if live_turns == 1:
+        merged_users = [t["user"] for t in turns if t.get("user")]
+        merged_tools = [tool for t in turns for tool in t.get("tools", [])]
+        return [{"user": "\n\n".join(merged_users) if merged_users else None, "tools": merged_tools}]
+
+    # Keep turn 0's initial user prompt intact as the first turn, then partition
+    # remaining turns into (live_turns - 1) chronologically ordered groups balanced
+    # by total character weight so context grows smoothly toward 128K+.
+    def _turn_weight(turn):
+        w = len(turn.get("user") or "")
+        for tool in turn.get("tools", []):
+            w += len(tool.get("name") or "") + len(tool.get("result") or "")
+            w += len(json.dumps(tool.get("arguments") or {}, sort_keys=True))
+        return max(1, w)
+
+    rest = turns[1:]
+    groups = [turns[:1]]
+    target_groups = live_turns - 1
+    weights = [_turn_weight(t) for t in rest]
+    total_w = sum(weights)
+    cursor = 0
+    for g_idx in range(target_groups):
+        remaining_groups = target_groups - g_idx
+        remaining_turns = len(rest) - cursor
+        if remaining_groups == 1:
+            groups.append(rest[cursor:])
+            break
+        remaining_w = sum(weights[cursor:])
+        goal_w = remaining_w / remaining_groups
+        acc = 0
+        start = cursor
+        while cursor < len(rest) - (remaining_groups - 1):
+            acc += weights[cursor]
+            cursor += 1
+            if acc >= goal_w:
+                break
+        if cursor == start:
+            cursor += 1
+        groups.append(rest[start:cursor])
+
+    coalesced = []
+    for g_idx, group in enumerate(groups):
+        users = [t["user"] for t in group if t.get("user")]
+        tools = [tool for t in group for tool in t.get("tools", [])]
+        user_val = "\n\n".join(users) if users else None
+        if g_idx == 0 and not user_val:
+            user_val = turns[0].get("user")
+        coalesced.append({"user": user_val, "tools": tools})
+    return coalesced
+
+
+def estimate_tool_wait_s(turn, rng, *, scale=1.0, min_s=0.15, max_s=10.0):
+    """Estimate a realistic, seeded tool-execution pause (seconds) for a replayed turn.
+
+    Models coding-agent client-side tool latency (fast file reads/searches, medium
+    file edits, slower shell/pytest/build runs) so concurrent workers organically
+    desynchronize instead of hammering the server continuously.
+    """
+    if scale <= 0:
+        return 0.0
+    tools = (turn or {}).get("tools") or []
+    if not tools:
+        return round(rng.uniform(0.2, 0.5) * scale, 4)
+
+    total = 0.0
+    for tool in tools:
+        name = tool.get("name") or ""
+        args_str = json.dumps(tool.get("arguments") or {}, sort_keys=True)
+        result_len = len(tool.get("result") or "")
+        if _SHELL_TOOL_RE.search(name):
+            if _HEAVY_CMD_RE.search(args_str):
+                base = rng.uniform(2.5, 6.0)
+            else:
+                base = rng.uniform(0.7, 2.2)
+        elif _EDIT_TOOL_RE.search(name):
+            base = rng.uniform(0.35, 1.0)
+        else:
+            base = rng.uniform(0.15, 0.55)
+        # Mild I/O cost for large tool outputs, capped per tool.
+        io_extra = min(1.0, (result_len / 32768.0) * 0.25)
+        # Parallel/coalesced tool batches overlap partially; sublinear accumulation.
+        total = max(total, base + io_extra) + 0.15 * min(base, 1.0)
+
+    clamped = max(min_s, min(max_s, total))
+    return round(clamped * scale, 4)
 
 
 def agent_trajectory(data, index):

@@ -1,6 +1,7 @@
 """Validated, engine-agnostic experiment descriptions. Paths are config-relative."""
 
 import copy
+import gzip
 import hashlib
 import json
 import math
@@ -8,6 +9,14 @@ import re
 from pathlib import Path
 import tomllib
 from urllib.parse import urlsplit
+
+
+def load_fixture(path):
+    path = Path(path)
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def digest(value):
@@ -165,6 +174,14 @@ def load(path):
         if case.get("cache", "unique") not in ("unique", "primed", "natural"):
             raise ValueError("cache must be unique, primed, or natural")
         positive(case.get("think_time_s", 0), "think_time_s", zero=True)
+        if case.get("tool_wait_mode", "fixed") not in ("fixed", "realistic"):
+            raise ValueError("tool_wait_mode must be fixed or realistic")
+        positive(case.get("tool_wait_scale", 1.0), "tool_wait_scale", zero=True)
+        positive(case.get("stagger_s", 0.0), "stagger_s", zero=True)
+        if "live_turns" in case:
+            if case.get("kind", "text") != "agent_replay":
+                raise ValueError("live_turns is only valid on agent_replay cases")
+            positive(case["live_turns"], "live_turns", integer=True)
         positive(case.get("context_repetitions", 1), "context_repetitions", integer=True)
         if "mix" in case:
             if case.get("kind", "text") != "text" or not isinstance(case["mix"], list) or not case["mix"]:
@@ -182,7 +199,7 @@ def load(path):
         if "fixture" not in case:
             raise ValueError(f"{case['id']}: fixture required")
         fixture = path.parent / case["fixture"]
-        data = json.loads(fixture.read_text())
+        data = load_fixture(fixture)
         if not isinstance(data, dict):
             raise ValueError("fixture must be a JSON object")
         if case.get("kind", "text") == "agent_replay":

@@ -130,7 +130,7 @@ description = "Pre-merge verification suite (~10–15 min, 2 GPUs): full static/
 run = "python3 tools/run_suite.py gate"
 
 [tasks.qualify]
-description = "Pre-release qualification suite (~35–50 min, 2 GPUs): deduplicated gate + full-fleet bench-gate, TP=1 vs TP=2 oracle-dump, 27B 32K–262K needle-gates, live multi-agent/DP=2/image soak, and 5-task SWE-bench Verified slice"
+description = "Pre-release qualification suite (~35–50 min, 2 GPUs): deduplicated gate + full-fleet bench-gate, TP=1 vs TP=2 oracle-dump, 27B 32K–262K needle-gates, live multi-agent/DP=2/image soak, and Docker-free 128K+ synthetic SWE traces (8 workers)"
 run = "python3 tools/run_suite.py qualify"
 
 [tasks.soak]

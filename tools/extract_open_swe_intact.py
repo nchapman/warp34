@@ -11,6 +11,7 @@ for missing live tool definitions.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -22,6 +23,7 @@ import urllib.request
 
 DATASET = "nvidia/Open-SWE-Traces"
 PINNED_DATASET_SHA = "4fa4c2ae9afc6b397bc50391d43450c79993c138"
+PINNED_DATASET_SHA_128K = "ff9795fd83e47a856aacbbe8c3775ba5ec3100c8"
 PERMISSIVE_LICENSES = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"}
 
 REPLAY_SYSTEM_NOTE = (
@@ -40,6 +42,32 @@ DEFAULT_SPECS = (
     ("v2.0", "openhands", 2, "python-tap_tappy_pr69"),
     ("v2.0", "openhands", 84, "fonttools_fonttools_pr2353"),
 )
+
+# 8-trajectory 128K+ intact pool (for 4 workers on 1 GPU / 8 workers on 2 GPUs):
+# 8 distinct permissive-licensed repos, all resolved == 1, 137K–184K real prompt tokens.
+SPECS_128K = (
+    ("v2.0", "claudecode", 59, "sigmavirus24_github3.py_pr1162"),
+    ("v2.0", "claudecode", 682, "xarray-contrib_flox_pr412"),
+    ("v2.0", "claudecode", 1246, "pdfminer_pdfminer.six_pr1"),
+    ("v2.0", "opencode", 399, "jackdewinter_pymarkdown_pr844"),
+    ("v2.0", "openhands", 360, "microsoft_lsprotocol_pr368"),
+    ("v2.0", "openhands", 577, "k2-fsa_sherpa-onnx_pr496"),
+    ("v2.0", "openhands", 649, "goose3_goose3_pr149"),
+    ("v2.0", "openhands", 661, "python-poetry_cleo_pr345"),
+)
+
+PROFILES = {
+    "16k": (
+        PINNED_DATASET_SHA,
+        DEFAULT_SPECS,
+        Path("benchmarks/perf/fixtures/open_swe_intact_16k.json"),
+    ),
+    "128k": (
+        PINNED_DATASET_SHA_128K,
+        SPECS_128K,
+        Path("benchmarks/perf/fixtures/open_swe_intact_128k.json.gz"),
+    ),
+}
 
 SECRET_RES = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -143,17 +171,50 @@ def assert_no_secrets(payload_text: str) -> None:
             raise ValueError(f"secret-like token matched pattern {rx.pattern!r}")
 
 
-def extract_fixture() -> dict:
-    dataset_sha = verify_dataset_revision(PINNED_DATASET_SHA)
-    trajectories = []
-    for config, split, offset, expected_instance in DEFAULT_SPECS:
+def fetch_rows_by_spec(specs: tuple[tuple[str, str, int, str], ...]) -> dict[tuple[str, str, int], dict]:
+    """Fetch requested rows via streaming `datasets` when installed, else HF `/rows` API."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError:
+        load_dataset = None
+
+    by_key: dict[tuple[str, str, int], dict] = {}
+    if load_dataset is not None:
+        needed_by_split: dict[tuple[str, str], set[int]] = {}
+        for config, split, offset, _ in specs:
+            needed_by_split.setdefault((config, split), set()).add(offset)
+        for (config, split), offsets in needed_by_split.items():
+            max_off = max(offsets)
+            ds = load_dataset(DATASET, config, split=split, streaming=True)
+            for idx, row in enumerate(ds):
+                if idx in offsets:
+                    by_key[(config, split, idx)] = row
+                if idx >= max_off:
+                    break
+        return by_key
+
+    for config, split, offset, _ in specs:
         qs = urllib.parse.urlencode(
             {"dataset": DATASET, "config": config, "split": split, "offset": offset, "length": 1}
         )
         rows = fetch_json(f"https://datasets-server.huggingface.co/rows?{qs}").get("rows") or []
         if len(rows) != 1 or rows[0].get("row_idx") != offset:
             raise ValueError(f"missing row for {config}/{split}/{offset}")
-        row = rows[0]["row"]
+        by_key[(config, split, offset)] = rows[0]["row"]
+    return by_key
+
+
+def extract_fixture(profile: str = "16k") -> dict:
+    if profile not in PROFILES:
+        raise ValueError(f"unknown profile {profile!r}; expected one of {sorted(PROFILES)}")
+    expected_sha, specs, _ = PROFILES[profile]
+    dataset_sha = verify_dataset_revision(expected_sha)
+    rows_by_key = fetch_rows_by_spec(specs)
+    trajectories = []
+    for config, split, offset, expected_instance in specs:
+        row = rows_by_key.get((config, split, offset))
+        if row is None:
+            raise ValueError(f"missing row for {config}/{split}/{offset}")
         instance_id = row.get("instance_id")
         if instance_id != expected_instance:
             raise ValueError(
@@ -195,22 +256,30 @@ def extract_fixture() -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        default="16k",
+        help="Trajectory pool profile to extract (default: 16k)",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
-        default=Path("benchmarks/perf/fixtures/open_swe_intact_16k.json"),
-        help="Output path for frozen intact Open-SWE fixture JSON",
+        default=None,
+        help="Output path for frozen intact Open-SWE fixture (.json or .json.gz)",
     )
     args = parser.parse_args()
-    fixture = extract_fixture()
+    out_path = args.out if args.out is not None else PROFILES[args.profile][2]
+    fixture = extract_fixture(args.profile)
     raw = (json.dumps(fixture, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(raw)
-    sha = hashlib.sha256(raw).hexdigest()
-    print(f"wrote {args.out} ({len(raw)} bytes, sha256={sha})")
+    out_bytes = gzip.compress(raw, compresslevel=9, mtime=0) if out_path.suffix == ".gz" else raw
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(out_bytes)
+    sha = hashlib.sha256(out_bytes).hexdigest()
+    print(f"wrote {out_path} ({len(out_bytes)} bytes, raw={len(raw)} bytes, sha256={sha})")
     for traj in fixture["trajectories"]:
         print(
             f"  {traj['id']:48s} repo={traj['repo']:34s} "
-            f"license={traj['license']:12s} turns={len(traj['turns']):2d}"
+            f"license={traj['license']:12s} turns={len(traj['turns']):3d}"
         )
 
 

@@ -160,7 +160,8 @@ class RunSuiteTests(unittest.TestCase):
         self.assertIn("oracle-dump", qualify_names)
         self.assertIn("needle-gates", qualify_names)
         self.assertIn("soak", qualify_names)
-        self.assertIn("swebench-slice", qualify_names)
+        self.assertIn("swe-traces-128k", qualify_names)
+        self.assertNotIn("swebench-slice", qualify_names)
         needle_stage = next(s for s in suite.build_tier_stages("qualify", tmp) if s.name == "needle-gates")
         self.assertEqual(needle_stage.gpu_mode, "single")
 

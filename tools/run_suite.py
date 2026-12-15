@@ -11,8 +11,8 @@ Provides three structured, non-redundant verification tiers plus a standalone so
   - `qualify` (~35–50 min, 2 GPUs): Release qualification: deduplicated `gate` +
                                   full-fleet bench-gate, TP=1 vs TP=2 oracle-dump,
                                   27B 32K–262K needle-gates (auto-pinned to 1 GPU),
-                                  live multi-agent/DP=2/image soak, and pinned
-                                  5-task SWE-bench Verified slice.
+                                  live multi-agent/DP=2/image soak, and Docker-free
+                                  128K+ synthetic SWE traces (8 workers).
   - `soak`    (~12–15 min, 2 GPUs): Standalone managed live-server release soak.
 
 Features:
@@ -387,13 +387,11 @@ def build_tier_stages(
                 description="Managed live-server soak (27B DFlash2 SWE, 4B DP=2, Qwen-Image-2.1, Bonsai 5-Trit)",
             ),
             Stage(
-                "swebench-slice",
+                "swe-traces-128k",
                 (
                     sys.executable,
-                    "benchmarks/swebench/run_swebench.py",
-                    "run",
+                    "benchmarks/perf/run_swe_traces.py",
                     "--spawn-server",
-                    "--evaluate",
                     "--model",
                     "nchapman/Qwen3.8-27B-W4A16-HGPTQ",
                     "--tp",
@@ -402,29 +400,29 @@ def build_tier_stages(
                     "mtp",
                     "--mtp-k",
                     "3",
-                    "--slice",
-                    swebench_slice,
+                    "--kv-format",
+                    "tq4",
+                    "--max-model-len",
+                    "262144",
                     "--workers",
-                    "4",
+                    "8",
+                    "--sessions",
+                    "8",
+                    "--live-turns",
+                    "16",
+                    "--tool-wait-scale",
+                    str(duration_scale),
                     "--output",
-                    str(run_dir / "swebench"),
-                    "--min-submitted",
-                    str(slice_expected_count(swebench_slice) or 5),
-                    "--min-resolved",
-                    str(swebench_min_resolved),
-                    "--max-server-errors",
-                    "0",
-                    "--max-budget-exhausted",
-                    "0",
-                    "--max-format-errors",
-                    "1",
+                    str(run_dir / "swe-traces-128k"),
+                    "--min-peak-prompt-tokens",
+                    "131072",
                     "--min-prefix-cache-hit-pct",
-                    "85.0",
+                    "60.0",
                     "--min-stream-tps-p50",
-                    "45.0",
+                    "15.0",
                 ),
                 "multi",
-                description="Pinned SWE-bench Verified live solve + deterministic server gates",
+                description="Docker-free 128K+ synthetic SWE traces (8 workers, realistic tool waits, prefix/speed gates)",
             ),
         ]
 
@@ -494,16 +492,6 @@ def run_preflight(
                 )
         except subprocess.TimeoutExpired:
             errors.append("preflight model check (`prep_test_models.py --check`) timed out after 30s")
-
-    if any(s.name == "swebench-slice" for s in stages):
-        if shutil.which("docker") is None:
-            errors.append(
-                "swebench-slice requires `docker` on PATH (or pass --skip swebench-slice)"
-            )
-        if shutil.which("uvx") is None:
-            errors.append(
-                "swebench-slice requires `uvx` on PATH (or pass --skip swebench-slice)"
-            )
 
     return errors, visible_gpus
 

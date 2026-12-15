@@ -1,0 +1,90 @@
+# Docker-free 128K+ synthetic SWE traces serving campaign (1-GPU 4 workers / 2-GPU 8 workers).
+# Replays 8 distinct intact resolved trajectories (137K–184K real prompt tokens) from
+# nvidia/Open-SWE-Traces@ff9795fd83e47a856aacbbe8c3775ba5ec3100c8 with realistic seeded
+# per-tool-call execution waits and staggered worker ramp-up.
+schema_version = 1
+
+[run]
+seed = 34
+repetitions = 1
+warmup_requests = 0
+max_inflight = 16
+timeout_s = 240
+
+[presets.quick]
+cases = ["swe-128k-c4"]
+repetitions = 1
+
+[presets.full]
+cases = ["swe-128k-c8"]
+repetitions = 1
+
+[presets.release]
+cases = ["swe-128k-c4", "swe-128k-c8"]
+repetitions = 3
+
+[engine_defaults]
+support = "unverified"
+cohort = "swe-traces-128k"
+base_url = "http://127.0.0.1:18834/v1"
+model = "nchapman/Qwen3.8-27B-W4A16-HGPTQ"
+model_revision = "ae51987e3339a2a70070702548571e10fe8bcbc2"
+source_model_revision = "Qwen/Qwen3.8-27B@main"
+artifact_sha256 = "unknown"
+tokenizer_revision = "ae51987e3339a2a70070702548571e10fe8bcbc2"
+chat_template_sha256 = "unknown"
+weight_format = "HGPTQ-W4A16"
+quantization_details = "Hadamard-rotated W4A16"
+kv_format = "tq4"
+speculation = "mtp-3"
+request_overrides = {chat_template_kwargs = {enable_thinking = false}}
+
+[[engines]]
+id = "warp34-1gpu-27b-mtp3"
+engine = "warp34"
+version = "unknown"
+gpu_count = 1
+gpu_ids = "unknown"
+parallelism = "single"
+cache_config = "TQ4 KV 262K max-model-len on 1x GPU, 4 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0 ./target/release/warp34 serve --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 1 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+
+[[engines]]
+id = "warp34-2gpu-27b-tp2-mtp3"
+engine = "warp34"
+version = "unknown"
+gpu_count = 2
+gpu_ids = "unknown"
+parallelism = "tp2"
+cache_config = "TQ4 KV 262K max-model-len on 2x GPU TP=2, 8 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0,1 ./target/release/warp34 serve --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 2 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 32768 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+
+[[cases]]
+id = "swe-128k-c4"
+kind = "agent_replay"
+fixture = "../fixtures/open_swe_intact_128k.json.gz"
+requests = 4
+concurrency = 4
+live_turns = 16
+max_tokens = 256
+cache = "unique"
+tool_wait_mode = "realistic"
+tool_wait_scale = 1.0
+stagger_s = 1.5
+ttft_slo_ms = 60000
+e2e_slo_ms = 180000
+
+[[cases]]
+id = "swe-128k-c8"
+kind = "agent_replay"
+fixture = "../fixtures/open_swe_intact_128k.json.gz"
+requests = 8
+concurrency = 8
+live_turns = 16
+max_tokens = 256
+cache = "unique"
+tool_wait_mode = "realistic"
+tool_wait_scale = 1.0
+stagger_s = 1.5
+ttft_slo_ms = 60000
+e2e_slo_ms = 180000

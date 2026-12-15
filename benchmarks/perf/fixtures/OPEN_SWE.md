@@ -3,13 +3,16 @@
 This directory contains two distinct classes of `nvidia/Open-SWE-Traces` replay
 fixtures:
 
-1. **Intact single-instance SWE trajectory replays (`open_swe_intact_16k.json`):**
-   Pinned to dataset commit `4fa4c2ae9afc6b397bc50391d43450c79993c138` and
-   reproducible via [`tools/extract_open_swe_intact.py`](../../../tools/extract_open_swe_intact.py).
+1. **Intact single-instance SWE trajectory replays (`open_swe_intact_16k.json`, `open_swe_intact_128k.json.gz`):**
+   Pinned to dataset commits `4fa4c2ae9afc6b397bc50391d43450c79993c138` (`16k`) and
+   `ff9795fd83e47a856aacbbe8c3775ba5ec3100c8` (`128k`) and reproducible via
+   [`tools/extract_open_swe_intact.py`](../../../tools/extract_open_swe_intact.py).
    Each entry in `trajectories` is a single unresolved-free (`resolved == 1`),
    permissive-licensed repository task replayed in its exact chronological turn and
    tool-call order (no cross-repository concatenation, line slicing, or repeated
-   padding).
+   padding). `open_swe_intact_128k.json.gz` provides 8 distinct 137K–184K-token
+   trajectories (1 per worker at 4 workers/1 GPU or 8 workers/2 GPUs) for Docker-free
+   long-context SWE replay gates (`benchmarks/perf/run_swe_traces.py`).
 2. **Assembled long-context stress fixtures (`open_swe_agent_{64k,120k,252k}.json`,
    `open_swe_cold_read_60k.json`):** Synthetic capacity/prefill stress assemblies
    built from real tool observations across multiple repositories (with repeated
@@ -104,6 +107,7 @@ cache accounting. Earlier retained runs without these flags have `n/a` cache dat
 
 ```
 cc722396e99de4b5bc399588025f26ccb2fc7b7f3644b33cc003a886bef6cfb6  open_swe_intact_16k.json
+5530cfed50d8ef70a0c8aed2e90e322f7b9184c48f9d6204e789f2197209a440  open_swe_intact_128k.json.gz
 eefb7e864637a288c4131e13546a134c0bbc1c3d0d3e049dc2d0836b16bef69c  open_swe_agent_64k.json
 dbf090d4517d8234e5d78f6df9a97d1c98b5fb18782e9e0fbbb8a6f01b901334  open_swe_agent_120k.json
 efda6ce29ded5ead263a7e3747c923ccfbd4c228160a67832b80a56e94bd0530  open_swe_agent_252k.json
