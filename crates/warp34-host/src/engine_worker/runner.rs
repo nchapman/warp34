@@ -609,7 +609,6 @@ fn admit_into_mtp_batch_slots(
                             }
                         }
                     }
-                    let _ = proposer.set_mtp_batch_mode(false);
                 }
                 break;
             }
@@ -916,7 +915,6 @@ fn extend_or_yield_mtp_batch(
                     }
                 }
             }
-            let _ = proposer.set_mtp_batch_mode(false);
             engine.speculative = Some(proposer);
         }
         return;
@@ -1011,7 +1009,6 @@ fn extend_or_yield_mtp_batch(
                         }
                     }
                 }
-                let _ = proposer.set_mtp_batch_mode(false);
                 engine.speculative = Some(proposer);
             }
         } else if open_slots > 0 && engine.speculative.is_some() {
@@ -1131,6 +1128,7 @@ fn try_promote_plain_active_to_mtp_batch(
         engine.speculative = Some(proposer);
         return;
     }
+    let was_batch_mode = proposer.is_mtp_batch_mode();
     if proposer.set_mtp_batch_mode(true).is_err() {
         engine.speculative = Some(proposer);
         return;
@@ -1144,12 +1142,16 @@ fn try_promote_plain_active_to_mtp_batch(
         let Some(slot_idx) =
             proposer.pick_free_mtp_batch_slot(&sim_occupied, &seq.radix_state.token_ids)
         else {
-            let _ = proposer.set_mtp_batch_mode(false);
+            if !was_batch_mode {
+                let _ = proposer.set_mtp_batch_mode(false);
+            }
             engine.speculative = Some(proposer);
             return;
         };
         if !proposer.fits_mtp_batch_slot(slot_idx, seq.radix_state.token_ids.len()) {
-            let _ = proposer.set_mtp_batch_mode(false);
+            if !was_batch_mode {
+                let _ = proposer.set_mtp_batch_mode(false);
+            }
             engine.speculative = Some(proposer);
             return;
         }
@@ -1178,14 +1180,19 @@ fn try_promote_plain_active_to_mtp_batch(
     if !ok {
         for (slot_idx, _) in promoted_slots {
             mtp_batch_slots[slot_idx] = None;
+            if was_batch_mode {
+                let _ = proposer.reset_mtp_batch_slot(slot_idx);
+            }
         }
         for (req_id, old_res) in prev_reserved {
             if let Some(req) = requests.get_mut(&req_id) {
                 req.reserved_pages = old_res;
             }
         }
-        let _ = proposer.set_mtp_batch_mode(false);
-        let _ = proposer.reset();
+        if !was_batch_mode {
+            let _ = proposer.set_mtp_batch_mode(false);
+            let _ = proposer.reset();
+        }
         engine.speculative = Some(proposer);
         return;
     }
@@ -1197,6 +1204,103 @@ fn try_promote_plain_active_to_mtp_batch(
         admit_into_mtp_batch_slots(engine, &mut proposer, sched, requests, mtp_batch_slots);
     }
     engine.speculative = Some(proposer);
+}
+
+fn admit_single_speculative_request(
+    engine: &mut Qwen3_5Engine,
+    proposer: &mut crate::proposer::NativeProposer,
+    sched: &mut SchedulerV1,
+    requests: &mut HashMap<u64, Request>,
+    speculative_id: &mut Option<u64>,
+    mtp_batch_slots: &mut MtpBatchSlots,
+) {
+    let id = sched.waiting[0].req_id;
+    let p = &sched.waiting[0];
+    let prev_lora = sched.radix.active_lora_id;
+    sched.radix.active_lora_id = p.lora_id;
+    let pre_radix_matched = if p.radix_key_tokens.len() > 1 {
+        sched
+            .radix
+            .peek_matched_tokens(&p.radix_key_tokens[..p.radix_key_tokens.len() - 1])
+    } else {
+        0
+    };
+    sched.radix.active_lora_id = prev_lora;
+    if pre_radix_matched >= 2048
+        && proposer.has_warm_resident_mtp_slot_for(
+            &p.radix_key_tokens[..pre_radix_matched],
+            p.prompt_tokens.len(),
+        )
+    {
+        admit_into_mtp_batch_slots(engine, proposer, sched, requests, mtp_batch_slots);
+        return;
+    }
+    let init_need = requests[&id]
+        .reserved_pages
+        .max((p.prompt_tokens.len() + p.max_new_tokens.max(1).min(proposer.k + 1)).div_ceil(16));
+    if proposer
+        .fits_single_slot_capacity(p.prompt_tokens.len(), p.max_new_tokens)
+        .is_none()
+        || init_need > engine.ranks[0].kv_pool.num_pages
+    {
+        return;
+    }
+    if engine.dp_prefix_pool.is_some()
+        && p.prefix_bidir_len.is_none()
+        && p.radix_key_tokens.len() > 1
+    {
+        let lookup_len = p.radix_key_tokens.len() - 1;
+        let lora_id = p.lora_id;
+        let key_tokens = p.radix_key_tokens[..lookup_len].to_vec();
+        if let Some(entry) =
+            engine.try_hydrate_waiting_from_shared_pool(&mut sched.radix, lora_id, &key_tokens)
+            && let Some(feats) = &entry.proposer_features
+        {
+            proposer.import_shared_memo_features(&entry.token_ids, feats);
+        }
+    }
+    let prev_lora = sched.radix.active_lora_id;
+    sched.radix.active_lora_id = p.lora_id;
+    let radix_matched = if p.radix_key_tokens.len() > 1 {
+        sched
+            .radix
+            .peek_matched_tokens(&p.radix_key_tokens[..p.radix_key_tokens.len() - 1])
+    } else {
+        0
+    };
+    sched.radix.active_lora_id = prev_lora;
+    let skip_spec_for_warm_radix = radix_matched >= 2048
+        && !proposer.can_restore_after_exiting_batch_mode(
+            &p.radix_key_tokens[..radix_matched],
+            p.prompt_tokens.len(),
+        );
+    if skip_spec_for_warm_radix {
+        return;
+    }
+    let _ = proposer.set_mtp_batch_mode(false);
+    requests.get_mut(&id).unwrap().reserved_pages = init_need;
+    let saved_max = sched.cfg.max_num_seqs;
+    sched.cfg.max_num_seqs = 1;
+    sched.admit_waiting_with_filter(
+        |r| engine.alloc_three_state_slots_from(r),
+        |_, prompt, matched| proposer.can_restore_prefix(&prompt[..matched], prompt.len()),
+    );
+    sched.cfg.max_num_seqs = saved_max;
+    record_admissions(sched, requests);
+    if let Some(seq) = sched.active.first_mut() {
+        match proposer.restore_prefix(engine, &seq.radix_key_tokens[..seq.cached_prefix_tokens]) {
+            Ok(()) => {
+                *speculative_id = Some(id);
+                seq.custom_prefill = true;
+            }
+            Err(e) => {
+                let r = requests.remove(&id).unwrap();
+                notify_request_error(r, WorkerError::Cuda(e));
+                release(engine, sched.cancel_request(id));
+                proposer.abort_scheduled();
+            }
+        }
+    }
 }
 
 fn admit_requests(
@@ -1274,6 +1378,15 @@ fn admit_requests(
         if sched.active.is_empty()
             && target_batch >= 1
             && !engine.cfg.uses_tiered_moe()
+            && engine.speculative.as_ref().is_some_and(|p| {
+                target_batch
+                    <= max_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
+                    && sched
+                        .waiting
+                        .iter()
+                        .take(target_batch)
+                        .all(|w| !w.custom_prefill && is_batched_mtp_eligible(&requests[&w.req_id]))
+            })
             && let Some(mut proposer) = engine.speculative.take()
         {
             let waiting_prompts: Vec<&[i32]> = sched
@@ -1365,80 +1478,15 @@ fn admit_requests(
             && requests[&sched.waiting[0].req_id].sampler.params.max_tokens > 0
             && engine.speculative.is_some()
         {
-            let id = sched.waiting[0].req_id;
             let mut proposer = engine.speculative.take().unwrap();
-            let _ = proposer.set_mtp_batch_mode(false);
-            let p = &sched.waiting[0];
-            let init_need = requests[&id].reserved_pages.max(
-                (p.prompt_tokens.len() + p.max_new_tokens.max(1).min(proposer.k + 1)).div_ceil(16),
+            admit_single_speculative_request(
+                engine,
+                &mut proposer,
+                sched,
+                requests,
+                speculative_id,
+                mtp_batch_slots,
             );
-            if proposer
-                .fits_capacity(p.prompt_tokens.len(), p.max_new_tokens)
-                .is_some()
-                && init_need <= engine.ranks[0].kv_pool.num_pages
-            {
-                requests.get_mut(&id).unwrap().reserved_pages = init_need;
-                if engine.dp_prefix_pool.is_some()
-                    && p.prefix_bidir_len.is_none()
-                    && p.radix_key_tokens.len() > 1
-                {
-                    let lookup_len = p.radix_key_tokens.len() - 1;
-                    let lora_id = p.lora_id;
-                    let key_tokens = p.radix_key_tokens[..lookup_len].to_vec();
-                    if let Some(entry) = engine.try_hydrate_waiting_from_shared_pool(
-                        &mut sched.radix,
-                        lora_id,
-                        &key_tokens,
-                    ) && let Some(feats) = &entry.proposer_features
-                    {
-                        proposer.import_shared_memo_features(&entry.token_ids, feats);
-                    }
-                }
-                let prev_lora = sched.radix.active_lora_id;
-                sched.radix.active_lora_id = p.lora_id;
-                let radix_matched = if p.radix_key_tokens.len() > 1 {
-                    sched
-                        .radix
-                        .peek_matched_tokens(&p.radix_key_tokens[..p.radix_key_tokens.len() - 1])
-                } else {
-                    0
-                };
-                sched.radix.active_lora_id = prev_lora;
-                let skip_spec_for_warm_radix = radix_matched >= 2048
-                    && !proposer.can_restore_prefix(
-                        &p.radix_key_tokens[..radix_matched],
-                        p.prompt_tokens.len(),
-                    );
-                if !skip_spec_for_warm_radix {
-                    let saved_max = sched.cfg.max_num_seqs;
-                    sched.cfg.max_num_seqs = 1;
-                    sched.admit_waiting_with_filter(
-                        |r| engine.alloc_three_state_slots_from(r),
-                        |_, prompt, matched| {
-                            proposer.can_restore_prefix(&prompt[..matched], prompt.len())
-                        },
-                    );
-                    sched.cfg.max_num_seqs = saved_max;
-                    record_admissions(sched, requests);
-                    if let Some(seq) = sched.active.first_mut() {
-                        match proposer.restore_prefix(
-                            engine,
-                            &seq.radix_key_tokens[..seq.cached_prefix_tokens],
-                        ) {
-                            Ok(()) => {
-                                *speculative_id = Some(id);
-                                seq.custom_prefill = true;
-                            }
-                            Err(e) => {
-                                let r = requests.remove(&id).unwrap();
-                                notify_request_error(r, WorkerError::Cuda(e));
-                                release(engine, sched.cancel_request(id));
-                                proposer.abort_scheduled();
-                            }
-                        }
-                    }
-                }
-            }
             engine.speculative = Some(proposer);
         }
         if speculative_id.is_none() && mtp_batch_slots.iter().all(|s| s.is_none()) {

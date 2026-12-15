@@ -2,11 +2,49 @@ use core::ffi::c_void;
 use warp34_kernels::ffi::{self, WARP34_ATTN_MASK_CAUSAL, Warp34AttentionBatch};
 
 use crate::cuda::{CudaGraph, Result, Tp2Collectives, check_rc};
-use crate::model::{FfnBlockWeights, Qwen3_5ModelRank, loader_err};
+use crate::model::{FfnBlockWeights, HcStepContext, Qwen3_5ModelRank, TapExport, loader_err};
 
-use super::{BATCHED_MTP_META_I32_LEN, MAX_MTP_BATCH_SLOTS, Qwen3_5MtpRank};
+use super::{BATCHED_MTP_META_I32_LEN, MAX_MTP_BATCH_SLOTS, MtpInputFusion, Qwen3_5MtpRank};
 
 const MAX_CACHED_BATCHED_PROPOSE_GRAPHS: usize = 16;
+
+struct BatchedProposeBufs {
+    normed_buf: u64,
+    fc_embed_buf: u64,
+    embed: u64,
+    concat: u64,
+    hc_norm_buf: u64,
+    hc_residual_buf: u64,
+    hc_inj_weights_buf: u64,
+    hc_scratch_a: u64,
+    hc_scratch_b: u64,
+    hc_scratch_c: u64,
+    qkv_proj_buf: u64,
+    q_buf: u64,
+    k_buf: u64,
+    gate_buf: u64,
+    attn_out_buf: u64,
+    gated_attn_buf: u64,
+    block_out_buf: u64,
+    mlp_out_buf: u64,
+    qsa_qk_buf: u64,
+    qsa_q_buf: u64,
+    qsa_k_buf: u64,
+    gate_up_buf: u64,
+    act_buf: u64,
+    moe_router_logits_buf: u64,
+    moe_topk_weights_buf: u64,
+    moe_topk_ids_buf: u64,
+    moe_interm_buf: u64,
+    moe_sh_gu_buf: u64,
+    moe_sh_act_buf: u64,
+    moe_sh_out_buf: u64,
+    moe_sh_gate_buf: u64,
+    logits_buf: u64,
+    local_id: u64,
+    local_val: u64,
+    global_val: u64,
+}
 
 /// Per-slot shifted token span for batched multi-slot MTP `KV`-only ingest.
 pub(crate) struct MtpIngestSlice<'a> {
@@ -17,7 +55,11 @@ pub(crate) struct MtpIngestSlice<'a> {
 impl Qwen3_5MtpRank {
     fn validate_distinct_batch_slots(&self, slots: &[usize], extra_tokens: &[usize]) -> Result<()> {
         let slot_count = self.batch_slot_count();
-        if !self.batch_mode || !self.supports_cuda_graph() || slots.len() != extra_tokens.len() {
+        if !self.batch_mode
+            || !self.supports_cuda_graph()
+            || slots.len() != extra_tokens.len()
+            || slots.len() > self.max_batch_rows
+        {
             return Err(loader_err("invalid batched MTP slot configuration"));
         }
         let mut seen = 0u16;
@@ -79,6 +121,8 @@ impl Qwen3_5MtpRank {
         t.device.make_current()?;
         self.scratch.reset();
         let h_dim = t.cfg.hidden_size;
+        let hc_count = self.hidden_size / h_dim;
+        let hc_lowrank = t.cfg.hc_lowrank.max(1);
         let head_dim = t.cfg.head_dim;
         let local_q_heads = t.cfg.num_attention_heads / t.tp_size;
         let local_kv_heads = t.cfg.local_kv_heads(t.tp_size);
@@ -87,9 +131,24 @@ impl Qwen3_5MtpRank {
 
         let embed = self.scratch.alloc_aligned(total_tokens * h_dim * 2)?;
         let norm_e = self.scratch.alloc_aligned(total_tokens * h_dim * 2)?;
-        let norm_h = self.scratch.alloc_aligned(total_tokens * h_dim * 2)?;
+        let fc_embed_buf = self.scratch.alloc_aligned(total_tokens * h_dim * 2)?;
         let concat = self.scratch.alloc_aligned(total_tokens * 2 * h_dim * 2)?;
-        let residual_buf = self.scratch.alloc_aligned(total_tokens * h_dim * 2)?;
+        let hc_norm_buf = self
+            .scratch
+            .alloc_aligned(total_tokens * hc_count * h_dim * 2)?;
+        let hc_residual_buf = self
+            .scratch
+            .alloc_aligned(total_tokens * hc_count * h_dim * 2)?;
+        let hc_inj_weights_buf = self.scratch.alloc_aligned(total_tokens * hc_count * 4)?;
+        let hc_scratch_a = self
+            .scratch
+            .alloc_aligned(total_tokens * hc_count * h_dim * 2)?;
+        let hc_scratch_b = self
+            .scratch
+            .alloc_aligned(total_tokens * hc_count * h_dim * 2)?;
+        let hc_scratch_c = self
+            .scratch
+            .alloc_aligned(total_tokens * (hc_lowrank + hc_count) * 2)?;
         let qkv_proj_buf = self
             .scratch
             .alloc_aligned(total_tokens * (q_gate_dim + 2 * kv_dim) * 2)?;
@@ -100,6 +159,24 @@ impl Qwen3_5MtpRank {
         let gate_buf = self
             .scratch
             .alloc_aligned(total_tokens * (local_q_heads * head_dim) * 2)?;
+        let qsa_qk_cols = (t.cfg.indexer_n_heads + t.cfg.indexer_kv_heads) * t.cfg.indexer_head_dim;
+        let qsa_qk_buf = if qsa_qk_cols > 0 {
+            self.scratch.alloc_aligned(total_tokens * qsa_qk_cols * 2)?
+        } else {
+            0
+        };
+        let qsa_q_buf = if qsa_qk_cols > 0 {
+            self.scratch
+                .alloc_aligned(total_tokens * t.cfg.indexer_n_heads * t.cfg.indexer_head_dim * 2)?
+        } else {
+            0
+        };
+        let qsa_k_buf = if qsa_qk_cols > 0 {
+            self.scratch
+                .alloc_aligned(total_tokens * t.cfg.indexer_kv_heads * t.cfg.indexer_head_dim * 2)?
+        } else {
+            0
+        };
 
         let slot_pages = self.max_slot_page_count();
         let num_reqs = nonempty.len();
@@ -160,80 +237,140 @@ impl Qwen3_5MtpRank {
             },
             "MTP batched ingest embed",
         )?;
-        for (input, weight, output) in [
-            (embed, self.norms[0], norm_e),
-            (packed_hidden, self.norms[1], norm_h),
-        ] {
-            check_rc(
-                // SAFETY: input and output hold total_tokens * h_dim FP16 elements on t.stream.
-                unsafe {
-                    ffi::warp34_gemma_rms_norm_f16(
-                        &ex,
-                        input as *const c_void,
-                        weight as *const c_void,
-                        output as *mut c_void,
-                        core::ptr::null(),
-                        total_tokens as i32,
-                        h_dim as i32,
-                        t.cfg.rms_norm_eps,
-                    )
-                },
-                "MTP batched ingest pre FC norm",
-            )?;
+        match &self.input_fusion {
+            MtpInputFusion::ConcatLinear { fc } => {
+                for (input, weight, output) in [
+                    (embed, self.norms[0], norm_e),
+                    (packed_hidden, self.norms[1], hc_norm_buf),
+                ] {
+                    check_rc(
+                        // SAFETY: input and output hold total_tokens * h_dim FP16 elements on t.stream.
+                        unsafe {
+                            ffi::warp34_gemma_rms_norm_f16(
+                                &ex,
+                                input as *const c_void,
+                                weight as *const c_void,
+                                output as *mut c_void,
+                                core::ptr::null(),
+                                total_tokens as i32,
+                                h_dim as i32,
+                                t.cfg.rms_norm_eps,
+                            )
+                        },
+                        "MTP batched ingest pre FC norm",
+                    )?;
+                }
+                check_rc(
+                    // SAFETY: norm_e and hc_norm_buf hold total_tokens * h_dim elements; concat holds 2x that.
+                    unsafe {
+                        ffi::warp34_concat_cols_2_f16(
+                            &ex,
+                            norm_e as *const c_void,
+                            hc_norm_buf as *const c_void,
+                            concat as *mut c_void,
+                            total_tokens as i32,
+                            h_dim as i32,
+                            h_dim as i32,
+                        )
+                    },
+                    "MTP batched ingest concat",
+                )?;
+                Self::project(fc, &ex, t, concat, hc_residual_buf, total_tokens)?;
+            }
+            MtpInputFusion::DualStreamBroadcast {
+                fc_embedding,
+                fc_hidden,
+            } => {
+                check_rc(
+                    // SAFETY: embed and norm_e hold total_tokens * h_dim FP16 elements.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            &ex,
+                            embed as *const c_void,
+                            self.norms[0] as *const c_void,
+                            norm_e as *mut c_void,
+                            core::ptr::null(),
+                            total_tokens as i32,
+                            h_dim as i32,
+                            t.cfg.rms_norm_eps,
+                        )
+                    },
+                    "MTP batched ingest pre_fc_norm_embedding",
+                )?;
+                Self::project(fc_embedding, &ex, t, norm_e, fc_embed_buf, total_tokens)?;
+                check_rc(
+                    // SAFETY: packed_hidden and hc_norm_buf hold total_tokens * hc_count * h_dim FP16 elements.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            &ex,
+                            packed_hidden as *const c_void,
+                            self.norms[1] as *const c_void,
+                            hc_norm_buf as *mut c_void,
+                            core::ptr::null(),
+                            total_tokens as i32,
+                            (hc_count * h_dim) as i32,
+                            t.cfg.rms_norm_eps,
+                        )
+                    },
+                    "MTP batched ingest pre_fc_norm_hidden",
+                )?;
+                Self::project(
+                    fc_hidden,
+                    &ex,
+                    t,
+                    hc_norm_buf,
+                    hc_residual_buf,
+                    total_tokens * hc_count,
+                )?;
+                check_rc(
+                    // SAFETY: fc_embed_buf holds [total_tokens, h_dim] and hc_residual_buf holds [total_tokens * hc_count, h_dim].
+                    unsafe {
+                        ffi::warp34_qwen4_mtp_broadcast_add_f16(
+                            &ex,
+                            fc_embed_buf as *const c_void,
+                            hc_residual_buf as *const c_void,
+                            hc_residual_buf as *mut c_void,
+                            total_tokens as i32,
+                            hc_count as i32,
+                            h_dim as i32,
+                        )
+                    },
+                    "MTP batched ingest broadcast add",
+                )?;
+            }
         }
-        check_rc(
-            // SAFETY: norm_e and norm_h hold total_tokens * h_dim elements; concat holds 2x that.
-            unsafe {
-                ffi::warp34_concat_cols_2_f16(
-                    &ex,
-                    norm_e as *const c_void,
-                    norm_h as *const c_void,
-                    concat as *mut c_void,
-                    total_tokens as i32,
-                    h_dim as i32,
-                    h_dim as i32,
-                )
-            },
-            "MTP batched ingest concat",
-        )?;
-        Self::project(
-            self.concat_fc()?,
-            &ex,
-            t,
-            concat,
-            residual_buf,
-            total_tokens,
-        )?;
+        let marlin_ws_ptr = t.marlin_ws.addr();
+        let marlin_ws_ints = t.marlin_ws.len_bytes / 4;
+        let hc_ctx = HcStepContext {
+            ex: &ex,
+            cublas: &t.cublas,
+            marlin_ws_ptr,
+            marlin_ws_ints,
+            residual_buf: hc_residual_buf,
+            hc_residual_buf,
+            hc_inj_weights_buf,
+            ple_bufs: [hc_scratch_a, hc_scratch_b, hc_scratch_c],
+            num_tokens: total_tokens,
+            hc_count,
+            hc_lowrank,
+            h_dim,
+            eps: t.cfg.rms_norm_eps,
+        };
         let fa = &self.fa;
-        let [qkv_norm_out, qkv_norm_had64] =
-            fa.pre_attn_norm_targets(norm_e, &ex, total_tokens, h_dim);
-        let fuse_qkv_h64 = qkv_norm_had64 != 0;
-        check_rc(
-            // SAFETY: residual_buf and norm_e hold total_tokens * h_dim FP16 elements.
-            unsafe {
-                ffi::warp34_gemma_rms_norm_hadamard_f16(
-                    &ex,
-                    residual_buf as *const c_void,
-                    self.residual
-                        .single_stream_input_norm_ptr()
-                        .ok_or_else(|| loader_err("MTP requires single-stream residual"))?
-                        as *const c_void,
-                    qkv_norm_out as *mut c_void,
-                    qkv_norm_had64 as *mut c_void,
-                    core::ptr::null(),
-                    total_tokens as i32,
-                    h_dim as i32,
-                    t.cfg.rms_norm_eps,
-                )
-            },
-            "MTP batched ingest input norm",
-        )?;
+        let pre_attn_targets = fa.pre_attn_norm_targets(norm_e, &ex, total_tokens, h_dim);
+        let fuse_qkv_h64 = pre_attn_targets[1] != 0;
+        self.residual
+            .pre_attn_with_targets(0, &hc_ctx, pre_attn_targets)?;
         Self::project_maybe_prerotated(
             &fa.qkv_proj,
             fuse_qkv_h64,
             &ex,
             t,
-            norm_e,
+            if fuse_qkv_h64 {
+                pre_attn_targets[1]
+            } else {
+                norm_e
+            },
             qkv_proj_buf,
             total_tokens,
         )?;
@@ -294,7 +431,8 @@ impl Qwen3_5MtpRank {
             sm_scale: (head_dim as f32).powf(-0.5),
             reserved: 0,
         };
-        let kv_layout = &self.kv.layers[fa.kv_layer_ordinal].layout;
+        let kv_bufs = &self.kv.layers[fa.kv_layer_ordinal];
+        let kv_layout = &kv_bufs.layout;
         check_rc(
             // SAFETY: kv_layout and ws_ptr describe valid disjoint slot pages for total_tokens rows.
             unsafe {
@@ -310,6 +448,65 @@ impl Qwen3_5MtpRank {
             },
             "MTP batched ingest kv write",
         )?;
+        if let Some(qsa) = &fa.qsa_indexer {
+            qsa.index_qk_proj.forward(
+                &ex,
+                &t.cublas,
+                marlin_ws_ptr,
+                marlin_ws_ints,
+                norm_e,
+                qsa_qk_buf,
+                total_tokens,
+            )?;
+            crate::ple::gpu_ops::qsa_indexer_norm_rope_f16(
+                &ex,
+                qsa_qk_buf,
+                qsa.q_layernorm_ptr,
+                qsa.k_layernorm_ptr,
+                pos_ptr,
+                qsa_q_buf,
+                qsa_k_buf,
+                0,
+                total_tokens,
+                t.cfg.indexer_n_heads,
+                t.cfg.indexer_kv_heads,
+                t.cfg.indexer_head_dim,
+                t.cfg.rotary_dim,
+                t.cfg.rope_theta,
+                t.cfg.rms_norm_eps,
+                t.cfg.mrope_section[0],
+                t.cfg.mrope_section[1],
+                0,
+            )?;
+            let raw_k_cache_ptr = kv_bufs
+                .qsa_raw_k_buf
+                .as_ref()
+                .ok_or_else(|| loader_err("missing MTP qsa_raw_k_buf"))?
+                .addr();
+            let comp_k_cache_ptr = kv_bufs
+                .qsa_comp_k_buf
+                .as_ref()
+                .ok_or_else(|| loader_err("missing MTP qsa_comp_k_buf"))?
+                .addr();
+            crate::ple::gpu_ops::qsa_indexer_cache_update_f16(
+                &ex,
+                qsa_k_buf,
+                raw_k_cache_ptr,
+                comp_k_cache_ptr,
+                qsa.k_layernorm_ptr,
+                pos_ptr,
+                ws_ptr,
+                0,
+                total_tokens,
+                t.cfg.indexer_head_dim,
+                t.cfg.rotary_dim,
+                t.cfg.rope_theta,
+                t.cfg.rms_norm_eps,
+                t.cfg.mrope_section[0],
+                t.cfg.mrope_section[1],
+                0,
+            )?;
+        }
         for s in &nonempty {
             let new_len = self.slot_len(s.slot) + s.tokens.len();
             self.set_slot_state(s.slot, new_len, new_len);
@@ -340,6 +537,8 @@ impl Qwen3_5MtpRank {
     ) -> Result<()> {
         self.graph_io.propose_arena.reset();
         let h_dim = t.cfg.hidden_size;
+        let hc_count = self.hidden_size / h_dim;
+        let hc_lowrank = t.cfg.hc_lowrank.max(1);
         let head_dim = t.cfg.head_dim;
         let local_q_heads = t.cfg.num_attention_heads / t.tp_size;
         let local_kv_heads = t.cfg.local_kv_heads(t.tp_size);
@@ -350,11 +549,16 @@ impl Qwen3_5MtpRank {
         let slot_cap = slot_pages * 16;
 
         let arena = &mut self.graph_io.propose_arena;
-        let residual_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
         let normed_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
-        let norm_h_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
+        let fc_embed_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
         let embed = arena.alloc_aligned(b_reqs * h_dim * 2)?;
         let concat = arena.alloc_aligned(b_reqs * (2 * h_dim) * 2)?;
+        let hc_norm_buf = arena.alloc_aligned(b_reqs * hc_count * h_dim * 2)?;
+        let hc_residual_buf = arena.alloc_aligned(b_reqs * hc_count * h_dim * 2)?;
+        let hc_inj_weights_buf = arena.alloc_aligned(b_reqs * hc_count * 4)?;
+        let hc_scratch_a = arena.alloc_aligned(b_reqs * hc_count * h_dim * 2)?;
+        let hc_scratch_b = arena.alloc_aligned(b_reqs * hc_count * h_dim * 2)?;
+        let hc_scratch_c = arena.alloc_aligned(b_reqs * (hc_lowrank + hc_count) * 2)?;
         let qkv_proj_buf = arena.alloc_aligned(b_reqs * (q_gate_dim + 2 * kv_dim) * 2)?;
         let q_buf = arena.alloc_aligned(b_reqs * (local_q_heads * head_dim) * 2)?;
         let k_buf = arena.alloc_aligned(b_reqs * kv_dim * 2)?;
@@ -363,6 +567,22 @@ impl Qwen3_5MtpRank {
         let gated_attn_buf = arena.alloc_aligned(b_reqs * (local_q_heads * head_dim) * 2)?;
         let block_out_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
         let mlp_out_buf = arena.alloc_aligned(b_reqs * h_dim * 2)?;
+        let qsa_qk_cols = (t.cfg.indexer_n_heads + t.cfg.indexer_kv_heads) * t.cfg.indexer_head_dim;
+        let qsa_qk_buf = if qsa_qk_cols > 0 {
+            arena.alloc_aligned(b_reqs * qsa_qk_cols * 2)?
+        } else {
+            0
+        };
+        let qsa_q_buf = if qsa_qk_cols > 0 {
+            arena.alloc_aligned(b_reqs * t.cfg.indexer_n_heads * t.cfg.indexer_head_dim * 2)?
+        } else {
+            0
+        };
+        let qsa_k_buf = if qsa_qk_cols > 0 {
+            arena.alloc_aligned(b_reqs * t.cfg.indexer_kv_heads * t.cfg.indexer_head_dim * 2)?
+        } else {
+            0
+        };
         let (
             gate_up_buf,
             act_buf,
@@ -382,6 +602,44 @@ impl Qwen3_5MtpRank {
         let (ws_ptr, ws_cap) = arena.remaining_workspace();
         let ex = t.stream.exec(ws_ptr, ws_cap);
 
+        let bufs = BatchedProposeBufs {
+            normed_buf,
+            fc_embed_buf,
+            embed,
+            concat,
+            hc_norm_buf,
+            hc_residual_buf,
+            hc_inj_weights_buf,
+            hc_scratch_a,
+            hc_scratch_b,
+            hc_scratch_c,
+            qkv_proj_buf,
+            q_buf,
+            k_buf,
+            gate_buf,
+            attn_out_buf,
+            gated_attn_buf,
+            block_out_buf,
+            mlp_out_buf,
+            qsa_qk_buf,
+            qsa_q_buf,
+            qsa_k_buf,
+            gate_up_buf,
+            act_buf,
+            moe_router_logits_buf,
+            moe_topk_weights_buf,
+            moe_topk_ids_buf,
+            moe_interm_buf,
+            moe_sh_gu_buf,
+            moe_sh_act_buf,
+            moe_sh_out_buf,
+            moe_sh_gate_buf,
+            logits_buf,
+            local_id,
+            local_val,
+            global_val,
+        };
+
         let meta_base = self.graph_io.batched.meta_dev.addr();
         let token_ids_ptr = meta_base;
         let qs_ptr = meta_base + (10 * MAX_MTP_BATCH_SLOTS * 4) as u64;
@@ -391,7 +649,6 @@ impl Qwen3_5MtpRank {
         let q_gate_ptr = qkv_proj_buf;
         let k_raw_ptr = qkv_proj_buf + (q_gate_dim * 2) as u64;
         let v_ptr = qkv_proj_buf + ((q_gate_dim + kv_dim) * 2) as u64;
-        let kv_layout = &self.kv.layers[self.fa.kv_layer_ordinal].layout;
 
         for step in 0..k {
             let positions_ptr = meta_base + ((1 + 3 * step) * MAX_MTP_BATCH_SLOTS * 4) as u64;
@@ -430,41 +687,15 @@ impl Qwen3_5MtpRank {
                 tp2,
                 token_ids_ptr,
                 positions_ptr,
+                slot_ptr,
                 hidden_ptr,
                 out_id,
                 &attn_batch,
-                kv_layout,
                 qkv_row_stride,
                 q_gate_ptr,
                 k_raw_ptr,
                 v_ptr,
-                residual_buf,
-                normed_buf,
-                norm_h_buf,
-                embed,
-                concat,
-                qkv_proj_buf,
-                q_buf,
-                k_buf,
-                gate_buf,
-                attn_out_buf,
-                gated_attn_buf,
-                block_out_buf,
-                mlp_out_buf,
-                gate_up_buf,
-                act_buf,
-                moe_router_logits_buf,
-                moe_topk_weights_buf,
-                moe_topk_ids_buf,
-                moe_interm_buf,
-                moe_sh_gu_buf,
-                moe_sh_act_buf,
-                moe_sh_out_buf,
-                moe_sh_gate_buf,
-                logits_buf,
-                local_id,
-                local_val,
-                global_val,
+                &bufs,
             )?;
         }
         Ok(())
@@ -545,43 +776,19 @@ impl Qwen3_5MtpRank {
         tp2: Option<&Tp2Collectives>,
         token_ids_ptr: u64,
         positions_ptr: u64,
+        slot_ptr: u64,
         hidden_ptr: u64,
         out_id: u64,
         attn_batch: &Warp34AttentionBatch,
-        kv_layout: &ffi::Warp34KvLayerLayout,
         qkv_row_stride: i32,
         q_gate_ptr: u64,
         k_raw_ptr: u64,
         v_ptr: u64,
-        residual_buf: u64,
-        normed_buf: u64,
-        norm_h_buf: u64,
-        embed: u64,
-        concat: u64,
-        qkv_proj_buf: u64,
-        q_buf: u64,
-        k_buf: u64,
-        gate_buf: u64,
-        attn_out_buf: u64,
-        gated_attn_buf: u64,
-        block_out_buf: u64,
-        mlp_out_buf: u64,
-        gate_up_buf: u64,
-        act_buf: u64,
-        moe_router_logits_buf: u64,
-        moe_topk_weights_buf: u64,
-        moe_topk_ids_buf: u64,
-        moe_interm_buf: u64,
-        moe_sh_gu_buf: u64,
-        moe_sh_act_buf: u64,
-        moe_sh_out_buf: u64,
-        moe_sh_gate_buf: u64,
-        logits_buf: u64,
-        local_id: u64,
-        local_val: u64,
-        global_val: u64,
+        bufs: &BatchedProposeBufs,
     ) -> Result<()> {
         let h_dim = t.cfg.hidden_size;
+        let hc_count = self.hidden_size / h_dim;
+        let hc_lowrank = t.cfg.hc_lowrank.max(1);
         let head_dim = t.cfg.head_dim;
         let local_q_heads = t.cfg.num_attention_heads / t.tp_size;
         let local_kv_heads = t.cfg.local_kv_heads(t.tp_size);
@@ -595,7 +802,7 @@ impl Qwen3_5MtpRank {
                     ex,
                     token_ids_ptr as *const i32,
                     t.embed_tokens_ptr as *const c_void,
-                    embed as *mut c_void,
+                    bufs.embed as *mut c_void,
                     core::ptr::null(),
                     b_reqs as i32,
                     h_dim as i32,
@@ -604,75 +811,149 @@ impl Qwen3_5MtpRank {
             },
             "MTP batched embed",
         )?;
-        for (input, weight, output) in [
-            (embed, self.norms[0], normed_buf),
-            (hidden_ptr, self.norms[1], norm_h_buf),
-        ] {
-            check_rc(
-                // SAFETY: input and output hold b_reqs * h_dim FP16 elements.
-                unsafe {
-                    ffi::warp34_gemma_rms_norm_f16(
-                        ex,
-                        input as *const c_void,
-                        weight as *const c_void,
-                        output as *mut c_void,
-                        core::ptr::null(),
-                        b_reqs as i32,
-                        h_dim as i32,
-                        t.cfg.rms_norm_eps,
-                    )
-                },
-                "MTP batched pre FC norm",
-            )?;
+        match &self.input_fusion {
+            MtpInputFusion::ConcatLinear { fc } => {
+                for (input, weight, output) in [
+                    (bufs.embed, self.norms[0], bufs.normed_buf),
+                    (hidden_ptr, self.norms[1], bufs.hc_norm_buf),
+                ] {
+                    check_rc(
+                        // SAFETY: input and output hold b_reqs * h_dim FP16 elements.
+                        unsafe {
+                            ffi::warp34_gemma_rms_norm_f16(
+                                ex,
+                                input as *const c_void,
+                                weight as *const c_void,
+                                output as *mut c_void,
+                                core::ptr::null(),
+                                b_reqs as i32,
+                                h_dim as i32,
+                                t.cfg.rms_norm_eps,
+                            )
+                        },
+                        "MTP batched pre FC norm",
+                    )?;
+                }
+                check_rc(
+                    // SAFETY: normed_buf and hc_norm_buf hold b_reqs * h_dim elements; concat holds 2x that.
+                    unsafe {
+                        ffi::warp34_concat_cols_2_f16(
+                            ex,
+                            bufs.normed_buf as *const c_void,
+                            bufs.hc_norm_buf as *const c_void,
+                            bufs.concat as *mut c_void,
+                            b_reqs as i32,
+                            h_dim as i32,
+                            h_dim as i32,
+                        )
+                    },
+                    "MTP batched concat",
+                )?;
+                Self::project(fc, ex, t, bufs.concat, bufs.hc_residual_buf, b_reqs)?;
+            }
+            MtpInputFusion::DualStreamBroadcast {
+                fc_embedding,
+                fc_hidden,
+            } => {
+                check_rc(
+                    // SAFETY: embed and normed_buf hold b_reqs * h_dim FP16 elements.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            ex,
+                            bufs.embed as *const c_void,
+                            self.norms[0] as *const c_void,
+                            bufs.normed_buf as *mut c_void,
+                            core::ptr::null(),
+                            b_reqs as i32,
+                            h_dim as i32,
+                            t.cfg.rms_norm_eps,
+                        )
+                    },
+                    "MTP batched pre_fc_norm_embedding",
+                )?;
+                Self::project(
+                    fc_embedding,
+                    ex,
+                    t,
+                    bufs.normed_buf,
+                    bufs.fc_embed_buf,
+                    b_reqs,
+                )?;
+                check_rc(
+                    // SAFETY: hidden_ptr and hc_norm_buf hold b_reqs * hc_count * h_dim FP16 elements.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            ex,
+                            hidden_ptr as *const c_void,
+                            self.norms[1] as *const c_void,
+                            bufs.hc_norm_buf as *mut c_void,
+                            core::ptr::null(),
+                            b_reqs as i32,
+                            (hc_count * h_dim) as i32,
+                            t.cfg.rms_norm_eps,
+                        )
+                    },
+                    "MTP batched pre_fc_norm_hidden",
+                )?;
+                Self::project(
+                    fc_hidden,
+                    ex,
+                    t,
+                    bufs.hc_norm_buf,
+                    bufs.hc_residual_buf,
+                    b_reqs * hc_count,
+                )?;
+                check_rc(
+                    // SAFETY: fc_embed_buf holds [b_reqs, h_dim] and hc_residual_buf holds [b_reqs * hc_count, h_dim].
+                    unsafe {
+                        ffi::warp34_qwen4_mtp_broadcast_add_f16(
+                            ex,
+                            bufs.fc_embed_buf as *const c_void,
+                            bufs.hc_residual_buf as *const c_void,
+                            bufs.hc_residual_buf as *mut c_void,
+                            b_reqs as i32,
+                            hc_count as i32,
+                            h_dim as i32,
+                        )
+                    },
+                    "MTP batched broadcast add",
+                )?;
+            }
         }
-        check_rc(
-            // SAFETY: normed_buf and norm_h_buf hold b_reqs * h_dim elements; concat holds 2x that.
-            unsafe {
-                ffi::warp34_concat_cols_2_f16(
-                    ex,
-                    normed_buf as *const c_void,
-                    norm_h_buf as *const c_void,
-                    concat as *mut c_void,
-                    b_reqs as i32,
-                    h_dim as i32,
-                    h_dim as i32,
-                )
-            },
-            "MTP batched concat",
-        )?;
-        Self::project(self.concat_fc()?, ex, t, concat, residual_buf, b_reqs)?;
 
+        let marlin_ws_ptr = t.marlin_ws.addr();
+        let marlin_ws_ints = t.marlin_ws.len_bytes / 4;
+        let hc_ctx = HcStepContext {
+            ex,
+            cublas: &t.cublas,
+            marlin_ws_ptr,
+            marlin_ws_ints,
+            residual_buf: bufs.hc_residual_buf,
+            hc_residual_buf: bufs.hc_residual_buf,
+            hc_inj_weights_buf: bufs.hc_inj_weights_buf,
+            ple_bufs: [bufs.hc_scratch_a, bufs.hc_scratch_b, bufs.hc_scratch_c],
+            num_tokens: b_reqs,
+            hc_count,
+            hc_lowrank,
+            h_dim,
+            eps: t.cfg.rms_norm_eps,
+        };
         let fa = &self.fa;
-        let [qkv_norm_out, qkv_norm_had64] =
-            fa.pre_attn_norm_targets(normed_buf, ex, b_reqs, h_dim);
-        let fuse_qkv_h64 = qkv_norm_had64 != 0;
-        check_rc(
-            // SAFETY: residual_buf and normed_buf hold b_reqs * h_dim half elements.
-            unsafe {
-                ffi::warp34_gemma_rms_norm_hadamard_f16(
-                    ex,
-                    residual_buf as *const c_void,
-                    self.residual
-                        .single_stream_input_norm_ptr()
-                        .ok_or_else(|| loader_err("MTP graph requires single-stream residual"))?
-                        as *const c_void,
-                    qkv_norm_out as *mut c_void,
-                    qkv_norm_had64 as *mut c_void,
-                    core::ptr::null(),
-                    b_reqs as i32,
-                    h_dim as i32,
-                    t.cfg.rms_norm_eps,
-                )
-            },
-            "MTP batched input norm",
-        )?;
+        let pre_attn_targets = fa.pre_attn_norm_targets(bufs.normed_buf, ex, b_reqs, h_dim);
+        let fuse_qkv_h64 = pre_attn_targets[1] != 0;
+        self.residual
+            .pre_attn_with_targets(0, &hc_ctx, pre_attn_targets)?;
         Self::project_maybe_prerotated(
             &fa.qkv_proj,
             fuse_qkv_h64,
             ex,
             t,
-            normed_buf,
-            qkv_proj_buf,
+            if fuse_qkv_h64 {
+                pre_attn_targets[1]
+            } else {
+                bufs.normed_buf
+            },
+            bufs.qkv_proj_buf,
             b_reqs,
         )?;
         check_rc(
@@ -686,9 +967,9 @@ impl Qwen3_5MtpRank {
                     fa.k_norm_ptr as *const c_void,
                     positions_ptr as *const i32,
                     core::ptr::null(),
-                    q_buf as *mut c_void,
-                    k_buf as *mut c_void,
-                    gate_buf as *mut c_void,
+                    bufs.q_buf as *mut c_void,
+                    bufs.k_buf as *mut c_void,
+                    bufs.gate_buf as *mut c_void,
                     b_reqs as i32,
                     0,
                     local_q_heads as i32,
@@ -710,6 +991,8 @@ impl Qwen3_5MtpRank {
             },
             "MTP batched rope",
         )?;
+        let kv_bufs = &self.kv.layers[fa.kv_layer_ordinal];
+        let kv_layout = &kv_bufs.layout;
         check_rc(
             // SAFETY: kv_layout and attn_batch describe valid paged memory for b_reqs tokens.
             unsafe {
@@ -717,7 +1000,7 @@ impl Qwen3_5MtpRank {
                     ex,
                     kv_layout,
                     attn_batch,
-                    k_buf as *const c_void,
+                    bufs.k_buf as *const c_void,
                     v_ptr as *const c_void,
                     kv_dim as i32,
                     qkv_row_stride,
@@ -725,53 +1008,156 @@ impl Qwen3_5MtpRank {
             },
             "MTP batched kv write",
         )?;
-        check_rc(
-            // SAFETY: kv_layout and attn_batch describe valid b_reqs-request paged attention.
-            unsafe {
-                ffi::warp34_paged_attention_f16(
-                    ex,
-                    kv_layout,
-                    attn_batch,
-                    q_buf as *const c_void,
-                    attn_out_buf as *mut c_void,
-                    local_q_heads as i32,
-                )
-            },
-            "MTP batched paged attention",
-        )?;
         let fuse_o_h64 = fa.o_proj.can_fuse_h64_from_producer();
-        let gate_fn = if fuse_o_h64 {
-            ffi::warp34_apply_attn_output_gate_hadamard_f16
+        if let Some(qsa) = &fa.qsa_indexer {
+            let qsa_ws = self
+                .qsa
+                .as_ref()
+                .ok_or_else(|| loader_err("missing MTP QSA helpers"))?;
+            let select_k_blocks =
+                (t.cfg.indexer_budget / t.cfg.indexer_compress_ratio.max(1)).clamp(1, 512) + 1;
+            qsa.index_qk_proj.forward(
+                ex,
+                &t.cublas,
+                marlin_ws_ptr,
+                marlin_ws_ints,
+                bufs.normed_buf,
+                bufs.qsa_qk_buf,
+                b_reqs,
+            )?;
+            crate::ple::gpu_ops::qsa_indexer_norm_rope_f16(
+                ex,
+                bufs.qsa_qk_buf,
+                qsa.q_layernorm_ptr,
+                qsa.k_layernorm_ptr,
+                positions_ptr,
+                bufs.qsa_q_buf,
+                bufs.qsa_k_buf,
+                0,
+                b_reqs,
+                t.cfg.indexer_n_heads,
+                t.cfg.indexer_kv_heads,
+                t.cfg.indexer_head_dim,
+                t.cfg.rotary_dim,
+                t.cfg.rope_theta,
+                t.cfg.rms_norm_eps,
+                t.cfg.mrope_section[0],
+                t.cfg.mrope_section[1],
+                0,
+            )?;
+            let raw_k_cache_ptr = kv_bufs
+                .qsa_raw_k_buf
+                .as_ref()
+                .ok_or_else(|| loader_err("missing MTP qsa_raw_k_buf"))?
+                .addr();
+            let comp_k_cache_ptr = kv_bufs
+                .qsa_comp_k_buf
+                .as_ref()
+                .ok_or_else(|| loader_err("missing MTP qsa_comp_k_buf"))?
+                .addr();
+            crate::ple::gpu_ops::qsa_indexer_cache_update_f16(
+                ex,
+                bufs.qsa_k_buf,
+                raw_k_cache_ptr,
+                comp_k_cache_ptr,
+                qsa.k_layernorm_ptr,
+                positions_ptr,
+                slot_ptr,
+                0,
+                b_reqs,
+                t.cfg.indexer_head_dim,
+                t.cfg.rotary_dim,
+                t.cfg.rope_theta,
+                t.cfg.rms_norm_eps,
+                t.cfg.mrope_section[0],
+                t.cfg.mrope_section[1],
+                0,
+            )?;
+            crate::ple::gpu_ops::qsa_select_blocks_f16(
+                ex,
+                bufs.qsa_q_buf,
+                comp_k_cache_ptr,
+                attn_batch,
+                qsa_ws.qsa_sel_phys_buf.addr(),
+                qsa_ws.qsa_sel_log_buf.addr(),
+                qsa_ws.qsa_num_sel_buf.addr(),
+                qsa_ws.qsa_seq_pos_buf.addr(),
+                t.cfg.indexer_n_heads,
+                t.cfg.indexer_head_dim,
+                16,
+                select_k_blocks,
+                0,
+                0,
+            )?;
+            let attn_fn = if fuse_o_h64 {
+                crate::ple::gpu_ops::qsa_sparse_paged_attn_hadamard_f16
+            } else {
+                crate::ple::gpu_ops::qsa_sparse_paged_attn_f16
+            };
+            attn_fn(
+                ex,
+                bufs.q_buf,
+                bufs.gate_buf,
+                kv_layout,
+                qsa_ws.qsa_sel_phys_buf.addr(),
+                qsa_ws.qsa_sel_log_buf.addr(),
+                qsa_ws.qsa_num_sel_buf.addr(),
+                qsa_ws.qsa_seq_pos_buf.addr(),
+                0,
+                bufs.gated_attn_buf,
+                b_reqs,
+                local_q_heads,
+                select_k_blocks,
+                attn_batch.sm_scale,
+            )?;
         } else {
-            ffi::warp34_apply_attn_output_gate_f16
-        };
-        check_rc(
-            // SAFETY: attn_out_buf, gate_buf, and gated_attn_buf hold b_reqs * local_q_heads * head_dim halves.
-            unsafe {
-                gate_fn(
-                    ex,
-                    attn_out_buf as *const c_void,
-                    gate_buf as *const c_void,
-                    gated_attn_buf as *mut c_void,
-                    core::ptr::null(),
-                    b_reqs as i32,
-                    (local_q_heads * head_dim) as i32,
-                )
-            },
-            "MTP batched attn gate",
-        )?;
+            check_rc(
+                // SAFETY: kv_layout and attn_batch describe valid b_reqs-request paged attention.
+                unsafe {
+                    ffi::warp34_paged_attention_f16(
+                        ex,
+                        kv_layout,
+                        attn_batch,
+                        bufs.q_buf as *const c_void,
+                        bufs.attn_out_buf as *mut c_void,
+                        local_q_heads as i32,
+                    )
+                },
+                "MTP batched paged attention",
+            )?;
+            let gate_fn = if fuse_o_h64 {
+                ffi::warp34_apply_attn_output_gate_hadamard_f16
+            } else {
+                ffi::warp34_apply_attn_output_gate_f16
+            };
+            check_rc(
+                // SAFETY: attn_out_buf, gate_buf, and gated_attn_buf hold b_reqs * local_q_heads * head_dim halves.
+                unsafe {
+                    gate_fn(
+                        ex,
+                        bufs.attn_out_buf as *const c_void,
+                        bufs.gate_buf as *const c_void,
+                        bufs.gated_attn_buf as *mut c_void,
+                        core::ptr::null(),
+                        b_reqs as i32,
+                        (local_q_heads * head_dim) as i32,
+                    )
+                },
+                "MTP batched attn gate",
+            )?;
+        }
         Self::project_maybe_prerotated(
             &fa.o_proj,
             fuse_o_h64,
             ex,
             t,
-            gated_attn_buf,
-            block_out_buf,
+            bufs.gated_attn_buf,
+            bufs.block_out_buf,
             b_reqs,
         )?;
         self.enqueue_batched_post_attn_and_ffn(
             t,
-            ex,
+            &hc_ctx,
             b_reqs,
             is_last_step,
             has_next_step,
@@ -779,26 +1165,8 @@ impl Qwen3_5MtpRank {
             token_ids_ptr,
             hidden_ptr,
             out_id,
-            h_dim,
             local_interm,
-            residual_buf,
-            normed_buf,
-            block_out_buf,
-            mlp_out_buf,
-            gate_up_buf,
-            act_buf,
-            moe_router_logits_buf,
-            moe_topk_weights_buf,
-            moe_topk_ids_buf,
-            moe_interm_buf,
-            moe_sh_gu_buf,
-            moe_sh_act_buf,
-            moe_sh_out_buf,
-            moe_sh_gate_buf,
-            logits_buf,
-            local_id,
-            local_val,
-            global_val,
+            bufs,
         )
     }
 
@@ -806,7 +1174,7 @@ impl Qwen3_5MtpRank {
     fn enqueue_batched_post_attn_and_ffn(
         &self,
         t: &Qwen3_5ModelRank,
-        ex: &ffi::Warp34Exec,
+        hc_ctx: &HcStepContext<'_>,
         b_reqs: usize,
         is_last_step: bool,
         has_next_step: bool,
@@ -814,196 +1182,121 @@ impl Qwen3_5MtpRank {
         token_ids_ptr: u64,
         hidden_ptr: u64,
         out_id: u64,
-        h_dim: usize,
         local_interm: usize,
-        residual_buf: u64,
-        normed_buf: u64,
-        block_out_buf: u64,
-        mlp_out_buf: u64,
-        gate_up_buf: u64,
-        act_buf: u64,
-        moe_router_logits_buf: u64,
-        moe_topk_weights_buf: u64,
-        moe_topk_ids_buf: u64,
-        moe_interm_buf: u64,
-        moe_sh_gu_buf: u64,
-        moe_sh_act_buf: u64,
-        moe_sh_out_buf: u64,
-        moe_sh_gate_buf: u64,
-        logits_buf: u64,
-        local_id: u64,
-        local_val: u64,
-        global_val: u64,
+        bufs: &BatchedProposeBufs,
     ) -> Result<()> {
-        let post_ln_ptr = self
-            .residual
-            .single_stream_post_attn_norm_ptr()
-            .ok_or_else(|| loader_err("MTP graph requires single-stream residual"))?;
-        let [mlp_norm_out, mlp_norm_had64] =
+        let ex = hc_ctx.ex;
+        let h_dim = hc_ctx.h_dim;
+        let multi_row_bytes = hc_ctx.hc_count * h_dim * 2;
+        let pre_mlp_targets =
             self.ffn
-                .pre_mlp_norm_targets(normed_buf, mlp_out_buf, ex, b_reqs, h_dim);
-        if let Some(comm) = tp2 {
-            comm.all_reduce_residual_gemma_rms_norm_hadamard_f16(
+                .pre_mlp_norm_targets(bufs.normed_buf, bufs.mlp_out_buf, ex, b_reqs, h_dim);
+        self.residual.post_attn_pre_mlp_with_targets(
+            hc_ctx,
+            tp2,
+            t.rank,
+            bufs.block_out_buf,
+            pre_mlp_targets,
+            false,
+        )?;
+        if let FfnBlockWeights::Dense {
+            gate_up_proj,
+            down_proj,
+        } = &self.ffn
+            && matches!(self.input_fusion, MtpInputFusion::ConcatLinear { .. })
+        {
+            Self::project_maybe_prerotated(
+                gate_up_proj,
+                pre_mlp_targets[1] != 0,
                 ex,
-                block_out_buf,
-                0,
-                residual_buf,
-                post_ln_ptr,
-                mlp_norm_out,
-                mlp_norm_had64,
-                0,
-                t.rank as i32,
-                b_reqs as i32,
-                h_dim as i32,
-                t.cfg.rms_norm_eps,
-                0,
-                0,
+                t,
+                bufs.normed_buf,
+                bufs.gate_up_buf,
+                b_reqs,
             )?;
-        } else {
+            let fuse_down_h64 = down_proj.can_fuse_h64_from_producer();
+            let silu_fn = if fuse_down_h64 {
+                ffi::warp34_silu_and_mul_hadamard_f16
+            } else {
+                ffi::warp34_silu_and_mul_f16
+            };
             check_rc(
-                // SAFETY: block_out_buf, residual_buf, and mlp_norm_out hold b_reqs * h_dim halves.
+                // SAFETY: gate_up_buf and act_buf hold b_reqs rows of local_interm halves.
                 unsafe {
-                    ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard_f16(
+                    silu_fn(
                         ex,
-                        block_out_buf as *const c_void,
-                        residual_buf as *mut c_void,
-                        post_ln_ptr as *const c_void,
-                        mlp_norm_out as *mut c_void,
-                        mlp_norm_had64 as *mut c_void,
-                        core::ptr::null_mut(),
+                        bufs.gate_up_buf as *const c_void,
+                        bufs.act_buf as *mut c_void,
                         core::ptr::null(),
                         b_reqs as i32,
-                        h_dim as i32,
-                        t.cfg.rms_norm_eps,
-                        0,
-                        0,
+                        local_interm as i32,
                     )
                 },
-                "MTP batched post_attn norm",
+                "MTP batched silu",
+            )?;
+            Self::project_maybe_prerotated(
+                down_proj,
+                fuse_down_h64,
+                ex,
+                t,
+                bufs.act_buf,
+                bufs.mlp_out_buf,
+                b_reqs,
+            )?;
+        } else {
+            self.ffn.forward_with_prerotated_input(
+                ex,
+                &t.cublas,
+                t.marlin_ws.addr(),
+                t.marlin_ws.len_bytes / 4,
+                bufs.normed_buf,
+                bufs.mlp_out_buf,
+                b_reqs,
+                h_dim,
+                local_interm,
+                bufs.gate_up_buf,
+                bufs.act_buf,
+                bufs.moe_router_logits_buf,
+                bufs.moe_topk_weights_buf,
+                bufs.moe_topk_ids_buf,
+                bufs.moe_interm_buf,
+                bufs.moe_sh_gu_buf,
+                bufs.moe_sh_act_buf,
+                bufs.moe_sh_out_buf,
+                bufs.moe_sh_gate_buf,
+                pre_mlp_targets[1],
             )?;
         }
-        match &self.ffn {
-            FfnBlockWeights::Dense {
-                gate_up_proj,
-                down_proj,
-            } => {
-                Self::project_maybe_prerotated(
-                    gate_up_proj,
-                    mlp_norm_had64 != 0,
-                    ex,
-                    t,
-                    normed_buf,
-                    gate_up_buf,
-                    b_reqs,
-                )?;
-                let fuse_down_h64 = down_proj.can_fuse_h64_from_producer();
-                let silu_fn = if fuse_down_h64 {
-                    ffi::warp34_silu_and_mul_hadamard_f16
-                } else {
-                    ffi::warp34_silu_and_mul_f16
-                };
-                check_rc(
-                    // SAFETY: gate_up_buf and act_buf hold b_reqs rows of local_interm halves.
-                    unsafe {
-                        silu_fn(
-                            ex,
-                            gate_up_buf as *const c_void,
-                            act_buf as *mut c_void,
-                            core::ptr::null(),
-                            b_reqs as i32,
-                            local_interm as i32,
-                        )
-                    },
-                    "MTP batched silu",
-                )?;
-                Self::project_maybe_prerotated(
-                    down_proj,
-                    fuse_down_h64,
-                    ex,
-                    t,
-                    act_buf,
-                    mlp_out_buf,
-                    b_reqs,
-                )?;
-            }
-            FfnBlockWeights::Moe(_) => {
-                self.ffn.forward_with_prerotated_input(
-                    ex,
-                    &t.cublas,
-                    t.marlin_ws.addr(),
-                    t.marlin_ws.len_bytes / 4,
-                    normed_buf,
-                    mlp_out_buf,
-                    b_reqs,
-                    h_dim,
-                    local_interm,
-                    gate_up_buf,
-                    act_buf,
-                    moe_router_logits_buf,
-                    moe_topk_weights_buf,
-                    moe_topk_ids_buf,
-                    moe_interm_buf,
-                    moe_sh_gu_buf,
-                    moe_sh_act_buf,
-                    moe_sh_out_buf,
-                    moe_sh_gate_buf,
-                    mlp_norm_had64,
-                )?;
-            }
-        }
         let export_pre_norm = self.final_residual.exports_pre_norm_hidden();
-        let lm_norm_out = if export_pre_norm {
-            normed_buf
+        let post_mlp_norm_out = if export_pre_norm {
+            bufs.normed_buf
         } else {
             hidden_ptr
         };
-        let final_ln_ptr = self
-            .final_residual
-            .single_stream_norm_ptr()
-            .ok_or_else(|| loader_err("MTP graph requires single-stream final norm"))?;
-        if let Some(comm) = tp2 {
-            comm.all_reduce_residual_gemma_rms_norm_f16(
-                ex,
-                mlp_out_buf,
-                0,
-                residual_buf,
-                final_ln_ptr,
-                lm_norm_out,
-                0,
-                t.rank as i32,
-                b_reqs as i32,
-                h_dim as i32,
-                t.cfg.rms_norm_eps,
-                0,
-                0,
-            )?;
+        self.residual.post_mlp(
+            hc_ctx,
+            tp2,
+            t.rank,
+            bufs.mlp_out_buf,
+            [
+                self.final_residual.single_stream_norm_ptr().unwrap_or(0),
+                post_mlp_norm_out,
+            ],
+            TapExport::default(),
+        )?;
+        let pre_norm_src = if self.final_residual.is_hyper_connection() {
+            bufs.hc_residual_buf
         } else {
-            check_rc(
-                // SAFETY: mlp_out_buf, residual_buf, and lm_norm_out hold b_reqs * h_dim halves.
-                unsafe {
-                    ffi::warp34_fused_add_gemma_rms_norm_f16(
-                        ex,
-                        mlp_out_buf as *const c_void,
-                        residual_buf as *mut c_void,
-                        final_ln_ptr as *const c_void,
-                        lm_norm_out as *mut c_void,
-                        core::ptr::null(),
-                        b_reqs as i32,
-                        h_dim as i32,
-                        t.cfg.rms_norm_eps,
-                    )
-                },
-                "MTP batched final norm",
-            )?;
-        }
+            hc_ctx.residual_buf
+        };
         if export_pre_norm && has_next_step {
             check_rc(
-                // SAFETY: hidden_ptr and residual_buf hold >= b_reqs * h_dim * 2 bytes on t.stream.
+                // SAFETY: hidden_ptr and pre_norm_src hold >= b_reqs * multi_row_bytes on t.stream.
                 unsafe {
                     ffi::warp34_memcpy_d2d_async(
                         hidden_ptr as *mut c_void,
-                        residual_buf as *const c_void,
-                        b_reqs * h_dim * 2,
+                        pre_norm_src as *const c_void,
+                        b_reqs * multi_row_bytes,
                         t.stream.handle,
                     )
                 },
@@ -1012,34 +1305,43 @@ impl Qwen3_5MtpRank {
         }
         if is_last_step {
             let tail_src = if export_pre_norm {
-                residual_buf
+                pre_norm_src
             } else {
                 hidden_ptr
             };
             check_rc(
-                // SAFETY: batch_hidden and tail_src hold >= b_reqs * h_dim * 2 bytes on t.stream.
+                // SAFETY: batch_hidden and tail_src hold >= b_reqs * multi_row_bytes on t.stream.
                 unsafe {
                     ffi::warp34_memcpy_d2d_async(
                         self.batch_hidden.addr() as *mut c_void,
                         tail_src as *const c_void,
-                        b_reqs * h_dim * 2,
+                        b_reqs * multi_row_bytes,
                         t.stream.handle,
                     )
                 },
                 "MTP batched hidden tail",
             )?;
         }
-        Self::project(self.lm_head(t)?, ex, t, lm_norm_out, logits_buf, b_reqs)?;
+        let lm_input = if self.final_residual.is_hyper_connection() {
+            self.final_residual
+                .finish_stack(hc_ctx, &t.stream, bufs.normed_buf, None)?;
+            bufs.normed_buf
+        } else if export_pre_norm {
+            bufs.normed_buf
+        } else {
+            hidden_ptr
+        };
+        Self::project(self.lm_head(t)?, ex, t, lm_input, bufs.logits_buf, b_reqs)?;
         check_rc(
             // SAFETY: logits_buf holds b_reqs * local_vocab_size halves; output holds b_reqs i32/f32s.
             unsafe {
                 ffi::warp34_sampler_greedy_top5_f16(
                     ex,
-                    logits_buf as *const c_void,
-                    if tp2.is_some() { local_id } else { out_id } as *mut i32,
+                    bufs.logits_buf as *const c_void,
+                    if tp2.is_some() { bufs.local_id } else { out_id } as *mut i32,
                     core::ptr::null_mut(),
                     if tp2.is_some() {
-                        local_val as *mut f32
+                        bufs.local_val as *mut f32
                     } else {
                         core::ptr::null_mut()
                     },
@@ -1053,9 +1355,9 @@ impl Qwen3_5MtpRank {
         if let Some(comm) = tp2 {
             comm.all_gather_top1_f32_i32(
                 ex,
-                local_val,
-                local_id,
-                global_val,
+                bufs.local_val,
+                bufs.local_id,
+                bufs.global_val,
                 out_id,
                 t.rank as i32,
                 b_reqs as i32,

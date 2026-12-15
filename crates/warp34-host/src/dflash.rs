@@ -2160,6 +2160,9 @@ impl DFlash2Rank {
                 .unwrap_or(0)
         }
     }
+    pub fn single_slot_capacity(&self) -> usize {
+        self.total_capacity
+    }
     pub fn slot_capacity(&self, slot: usize) -> usize {
         if self.ring_pages_dev_buf.is_some() {
             self.total_capacity

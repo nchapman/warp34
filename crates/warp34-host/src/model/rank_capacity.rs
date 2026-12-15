@@ -1022,27 +1022,73 @@ pub(super) fn clamp_state_slots(
     }
 }
 
+/// Minimum free VRAM (`384 MiB`) preserved after loading a resident MoE MTP rank
+/// when no lazy vision reserve is present (covers CUDA graph capture and runtime warmup).
 #[cfg(any(test, feature = "cuda"))]
+pub(super) const RESIDENT_MOE_MTP_POST_HEADROOM_NO_VISION_BYTES: usize = 384 * 1024 * 1024;
+
+/// Minimum free VRAM (`256 MiB`) added on top of `vision_lazy_extra_headroom` (`512 MiB`,
+/// yielding `768 MiB` total free after loading a resident MoE MTP rank) to cover both
+/// CUDA graph capture (`~300 MiB`) and lazy vision encoder loading (`~320 MiB`).
+#[cfg(any(test, feature = "cuda"))]
+pub(super) const RESIDENT_MOE_MTP_POST_HEADROOM_WITH_VISION_BYTES: usize = 256 * 1024 * 1024;
+
+#[cfg(any(test, feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resident_moe_mtp_serving_reserve_for_budget(
+    cfg: &ModelConfig,
+    tp_size: usize,
+    pages: usize,
+    is_serving: bool,
+    native_mtp: bool,
+    mtp_experts_w4: bool,
+    archive_weight_base_bytes: Option<usize>,
+    base_headroom: usize,
+    has_vision: bool,
+) -> usize {
+    if !(is_serving
+        && native_mtp
+        && cfg.num_experts > 0
+        && !cfg.uses_tiered_moe()
+        && !cfg.uses_host_f16_experts())
+    {
+        return 0;
+    }
+    let mtp_total = crate::mtp::mtp_resident_moe_total_bytes(
+        cfg,
+        tp_size,
+        pages.saturating_mul(16),
+        archive_weight_base_bytes,
+        mtp_experts_w4,
+    );
+    let post_headroom = if has_vision {
+        RESIDENT_MOE_MTP_POST_HEADROOM_WITH_VISION_BYTES
+    } else {
+        RESIDENT_MOE_MTP_POST_HEADROOM_NO_VISION_BYTES
+    };
+    mtp_total
+        .saturating_add(post_headroom)
+        .saturating_sub(base_headroom)
+}
+
+#[cfg(test)]
 pub(super) fn resident_moe_mtp_serving_reserve(
     cfg: &ModelConfig,
     is_serving: bool,
     native_mtp: bool,
     mtp_experts_w4: bool,
 ) -> usize {
-    if is_serving
-        && native_mtp
-        && cfg.num_experts > 0
-        && !cfg.uses_tiered_moe()
-        && !cfg.uses_host_f16_experts()
-    {
-        if mtp_experts_w4 {
-            768 * 1024 * 1024
-        } else {
-            1600 * 1024 * 1024
-        }
-    } else {
-        0
-    }
+    resident_moe_mtp_serving_reserve_for_budget(
+        cfg,
+        1,
+        16_384,
+        is_serving,
+        native_mtp,
+        mtp_experts_w4,
+        None,
+        crate::cuda::MIN_HEADROOM_BYTES,
+        false,
+    )
 }
 
 /// Evaluates whether a candidate `(kv_policy, pages)` serving allocation passes both
@@ -1128,6 +1174,7 @@ pub(super) fn tiered_moe_min_state_slots_for_budget(
 }
 
 #[cfg(any(test, feature = "cuda"))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_serving_kv_candidate_budget(
     cfg: &ModelConfig,
@@ -1142,6 +1189,50 @@ pub(super) fn evaluate_serving_kv_candidate_budget(
     requested_state_slots: usize,
     native_mtp: bool,
     mtp_experts_w4: bool,
+    archive_has_vision: bool,
+    dflash_reserve_bytes: usize,
+    dflash_min_state_slots: usize,
+    lora_reserve: LoraCapacityReserve,
+    auto_fit_mode: bool,
+) -> Option<(usize, bool, usize)> {
+    evaluate_serving_kv_candidate_budget_with_mtp_weights(
+        cfg,
+        tp_size,
+        kv_policy,
+        supports_fp8_kv,
+        pages,
+        raw_est_weight_bytes,
+        staging_bytes,
+        marlin_ws_bytes,
+        free_vram,
+        requested_state_slots,
+        native_mtp,
+        mtp_experts_w4,
+        None,
+        archive_has_vision,
+        dflash_reserve_bytes,
+        dflash_min_state_slots,
+        lora_reserve,
+        auto_fit_mode,
+    )
+}
+
+#[cfg(any(test, feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_serving_kv_candidate_budget_with_mtp_weights(
+    cfg: &ModelConfig,
+    tp_size: usize,
+    kv_policy: KvFormatPolicy,
+    supports_fp8_kv: bool,
+    pages: usize,
+    raw_est_weight_bytes: usize,
+    staging_bytes: usize,
+    marlin_ws_bytes: usize,
+    free_vram: usize,
+    requested_state_slots: usize,
+    native_mtp: bool,
+    mtp_experts_w4: bool,
+    mtp_weight_base_bytes: Option<usize>,
     archive_has_vision: bool,
     dflash_reserve_bytes: usize,
     dflash_min_state_slots: usize,
@@ -1186,8 +1277,17 @@ pub(super) fn evaluate_serving_kv_candidate_budget(
         .saturating_add(mtp_dense_reserve);
     let steady_bytes =
         steady_without_states.saturating_add(state_bytes.saturating_mul(min_state_floor));
-    let resident_moe_mtp_reserve =
-        resident_moe_mtp_serving_reserve(cfg, true, native_mtp, mtp_experts_w4);
+    let resident_moe_mtp_reserve = resident_moe_mtp_serving_reserve_for_budget(
+        cfg,
+        tp_size,
+        pages,
+        true,
+        native_mtp,
+        mtp_experts_w4,
+        mtp_weight_base_bytes,
+        base_headroom,
+        archive_has_vision && auto_fit_mode,
+    );
     let desired_slots = requested_state_slots.max(min_state_floor);
     let vision_extra = if archive_has_vision {
         vision_lazy_reserve_bytes(cfg, tp_size).saturating_sub(base_headroom)
@@ -1327,6 +1427,7 @@ pub(super) fn evaluate_serving_kv_candidate_budget(
 /// on 1–2× 24 GiB GPUs), the planner selects tiered `HotExpertCache` + `HostExpertStore`
 /// instead of OOMing.
 #[cfg(any(test, feature = "cuda"))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_resident_moe_fits(
     cfg: &ModelConfig,
@@ -1347,11 +1448,55 @@ pub(super) fn plan_resident_moe_fits(
     lora_reserve: LoraCapacityReserve,
     auto_fit_mode: bool,
 ) -> bool {
+    plan_resident_moe_fits_with_mtp_weights(
+        cfg,
+        tp_size,
+        free_vram,
+        resident_raw_est_weight_bytes,
+        staging_bytes,
+        marlin_ws_bytes,
+        archive_has_vision,
+        kv_policy,
+        supports_fp8_kv,
+        pages,
+        requested_state_slots,
+        native_mtp,
+        mtp_experts_w4,
+        None,
+        dflash_reserve_bytes,
+        dflash_min_state_slots,
+        lora_reserve,
+        auto_fit_mode,
+    )
+}
+
+#[cfg(any(test, feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_resident_moe_fits_with_mtp_weights(
+    cfg: &ModelConfig,
+    tp_size: usize,
+    free_vram: usize,
+    resident_raw_est_weight_bytes: usize,
+    staging_bytes: usize,
+    marlin_ws_bytes: usize,
+    archive_has_vision: bool,
+    kv_policy: KvFormatPolicy,
+    supports_fp8_kv: bool,
+    pages: usize,
+    requested_state_slots: usize,
+    native_mtp: bool,
+    mtp_experts_w4: bool,
+    mtp_weight_base_bytes: Option<usize>,
+    dflash_reserve_bytes: usize,
+    dflash_min_state_slots: usize,
+    lora_reserve: LoraCapacityReserve,
+    auto_fit_mode: bool,
+) -> bool {
     if !cfg.supports_tiered_moe() {
         return true;
     }
     let resident_cfg = cfg.with_tiered_moe_override(false);
-    evaluate_serving_kv_candidate_budget(
+    evaluate_serving_kv_candidate_budget_with_mtp_weights(
         &resident_cfg,
         tp_size,
         kv_policy,
@@ -1364,6 +1509,7 @@ pub(super) fn plan_resident_moe_fits(
         requested_state_slots,
         native_mtp,
         mtp_experts_w4,
+        mtp_weight_base_bytes,
         archive_has_vision,
         dflash_reserve_bytes,
         dflash_min_state_slots,

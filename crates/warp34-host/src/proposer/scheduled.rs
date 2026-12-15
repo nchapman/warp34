@@ -50,12 +50,6 @@ pub(crate) fn try_lookup_scheduled_suffix_drafts(
 
 impl NativeProposer {
     #[inline]
-    pub(crate) fn fits_capacity(&self, prompt_len: usize, max_new: usize) -> Option<usize> {
-        let total = prompt_len.checked_add(max_new.max(1))?;
-        (total <= self.capacity).then_some(total)
-    }
-
-    #[inline]
     pub(crate) fn can_restore_prefix(&self, prefix: &[i32], prompt_len: usize) -> bool {
         self.can_restore_for_prompt(prefix, prompt_len)
     }
@@ -67,6 +61,32 @@ impl NativeProposer {
         prompt_len: usize,
     ) -> bool {
         self.can_restore_for_prompt_with_cap(prefix, prompt_len, self.batch_slot_capacity_for(slot))
+    }
+
+    /// Returns true if the proposer is in MTP batch mode and at least one batch slot both
+    /// fits `prompt_len` and already holds a resident GPU KV match for `prefix` (exact tail
+    /// or `64`-token checkpoint), so switching back to single-slot mode would unnecessarily
+    /// discard warm multi-session GPU draft KV slots.
+    pub(crate) fn has_warm_resident_mtp_slot_for(&self, prefix: &[i32], prompt_len: usize) -> bool {
+        if !self.is_mtp_batch_mode() || !matches!(self.ranks, Ranks::Mtp(_)) || prefix.is_empty() {
+            return false;
+        }
+        let n = prefix.len();
+        let slot_count = self.batch_slot_count().min(self.mtp_batch_slots.len());
+        (0..slot_count).any(|slot| {
+            if !self.fits_mtp_batch_slot(slot, prompt_len) {
+                return false;
+            }
+            let (res, ckpts) = if slot == self.mtp_batch_active_slot {
+                (&self.resident_tokens, &self.resident_checkpoints)
+            } else {
+                (
+                    &self.mtp_batch_slots[slot].resident_tokens,
+                    &self.mtp_batch_slots[slot].resident_checkpoints,
+                )
+            };
+            res.starts_with(prefix) && (n == res.len() || ckpts.has_checkpoint(n))
+        })
     }
 
     pub(crate) fn restore_prefix(
@@ -672,6 +692,7 @@ impl NativeProposer {
         };
         for slot in &mut self.mtp_batch_slots {
             slot.resident_tokens.clear();
+            slot.resident_checkpoints.clear();
             slot.resident_valid_from = 0;
             slot.resident_sliding_valid_from = 0;
             slot.processed = 0;
@@ -679,6 +700,7 @@ impl NativeProposer {
             slot.last_used_tick = 0;
         }
         self.resident_tokens.clear();
+        self.resident_checkpoints.clear();
         self.resident_valid_from = 0;
         self.resident_sliding_valid_from = 0;
         self.processed = 0;
@@ -723,6 +745,7 @@ impl NativeProposer {
         for (idx, slot) in self.mtp_batch_slots.iter_mut().enumerate() {
             if idx != 0 {
                 slot.resident_tokens.clear();
+                slot.resident_checkpoints.clear();
                 slot.resident_valid_from = 0;
                 slot.resident_sliding_valid_from = 0;
                 slot.processed = 0;
@@ -790,6 +813,10 @@ impl NativeProposer {
             &mut self.mtp_batch_slots[prev].resident_tokens,
         );
         std::mem::swap(
+            &mut self.resident_checkpoints,
+            &mut self.mtp_batch_slots[prev].resident_checkpoints,
+        );
+        std::mem::swap(
             &mut self.resident_valid_from,
             &mut self.mtp_batch_slots[prev].resident_valid_from,
         );
@@ -808,6 +835,10 @@ impl NativeProposer {
         std::mem::swap(
             &mut self.resident_tokens,
             &mut self.mtp_batch_slots[slot].resident_tokens,
+        );
+        std::mem::swap(
+            &mut self.resident_checkpoints,
+            &mut self.mtp_batch_slots[slot].resident_checkpoints,
         );
         std::mem::swap(
             &mut self.resident_valid_from,
@@ -919,6 +950,7 @@ impl NativeProposer {
             }
         }
         self.resident_tokens.clear();
+        self.resident_checkpoints.clear();
         self.resident_valid_from = 0;
         self.resident_sliding_valid_from = 0;
         self.processed = 0;
@@ -943,6 +975,10 @@ impl NativeProposer {
                 &mut self.mtp_batch_slots[src].resident_tokens,
             );
             std::mem::swap(
+                &mut self.resident_checkpoints,
+                &mut self.mtp_batch_slots[src].resident_checkpoints,
+            );
+            std::mem::swap(
                 &mut self.resident_valid_from,
                 &mut self.mtp_batch_slots[src].resident_valid_from,
             );
@@ -959,6 +995,7 @@ impl NativeProposer {
                 &mut right[0].captured_verify_hidden,
             );
             self.mtp_batch_slots[src].resident_tokens.clear();
+            self.mtp_batch_slots[src].resident_checkpoints.clear();
             self.mtp_batch_slots[src].resident_valid_from = 0;
             self.mtp_batch_slots[src].resident_sliding_valid_from = 0;
             self.mtp_batch_slots[src].processed = 0;
@@ -972,6 +1009,10 @@ impl NativeProposer {
             std::mem::swap(
                 &mut self.resident_tokens,
                 &mut self.mtp_batch_slots[dst].resident_tokens,
+            );
+            std::mem::swap(
+                &mut self.resident_checkpoints,
+                &mut self.mtp_batch_slots[dst].resident_checkpoints,
             );
             std::mem::swap(
                 &mut self.resident_valid_from,
@@ -990,6 +1031,7 @@ impl NativeProposer {
                 &mut right[0].captured_verify_hidden,
             );
             self.resident_tokens.clear();
+            self.resident_checkpoints.clear();
             self.resident_valid_from = 0;
             self.resident_sliding_valid_from = 0;
             self.processed = 0;
@@ -1001,6 +1043,7 @@ impl NativeProposer {
             }
             self.mtp_batch_slots.swap(src, dst);
             self.mtp_batch_slots[src].resident_tokens.clear();
+            self.mtp_batch_slots[src].resident_checkpoints.clear();
             self.mtp_batch_slots[src].resident_valid_from = 0;
             self.mtp_batch_slots[src].resident_sliding_valid_from = 0;
             self.mtp_batch_slots[src].processed = 0;
@@ -1016,6 +1059,7 @@ impl NativeProposer {
         if slot == 0 {
             self.commit_current_memo();
             self.resident_tokens.clear();
+            self.resident_checkpoints.clear();
             self.resident_valid_from = 0;
             self.resident_sliding_valid_from = 0;
             self.processed = 0;
@@ -1025,6 +1069,7 @@ impl NativeProposer {
                 super::push_mtp_memo_with_budget(&mut self.memos, memo, self.memo_budget);
             }
             s.resident_tokens.clear();
+            s.resident_checkpoints.clear();
             s.resident_valid_from = 0;
             s.resident_sliding_valid_from = 0;
             s.processed = 0;
@@ -1262,11 +1307,24 @@ impl NativeProposer {
             active_pages_need + w_need + empty_need <= total_pages
         };
         let target_slots = if active_count == 0 {
-            let mut candidate = max_slots;
-            while candidate > min_slots && cap_for_slots(candidate) < max_req_tokens {
-                candidate /= 2;
-            }
-            candidate
+            let max_warm_resident_len = if self.is_mtp_batch_mode() {
+                (0..cur_slots.min(self.mtp_batch_slots.len()))
+                    .map(|s| self.batch_slot_resident_tokens(s).len())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            choose_idle_mtp_batch_slot_count(
+                self.is_mtp_batch_mode(),
+                cur_slots,
+                min_slots,
+                max_slots,
+                max_req_tokens,
+                max_warm_resident_len,
+                cap_for_slots,
+                fits_total_demand_for_slots(cur_slots),
+            )
         } else if cur_slots >= min_slots && fits_total_demand_for_slots(cur_slots) {
             // Keep `cur_slots` whenever total asymmetric demand fits in `total_pages` to avoid
             // unnecessary `4 -> 2 -> 4` shrink/expand thrashing and graph invalidations.
@@ -1936,10 +1994,74 @@ pub(crate) fn rank_batch_slot_candidate(
     }
 }
 
+/// Chooses the target power-of-two batch slot count when `active_count == 0`.
+/// Preserves warm long-context resident slots (e.g. `4×65K` slots holding `46K` sessions)
+/// instead of expanding back to `max_slots` (`8×32K`) on a smaller/shorter arrival, while
+/// still expanding when `min_slots > cur_slots` demands more concurrent slots.
+#[allow(clippy::too_many_arguments)]
+fn choose_idle_mtp_batch_slot_count(
+    is_batch_mode: bool,
+    cur_slots: usize,
+    min_slots: usize,
+    max_slots: usize,
+    max_req_tokens: usize,
+    max_warm_resident_len: usize,
+    cap_for_slots: impl Fn(usize) -> usize,
+    cur_slots_fits_demand: bool,
+) -> usize {
+    let mut candidate = max_slots;
+    while candidate > min_slots && cap_for_slots(candidate) < max_req_tokens {
+        candidate /= 2;
+    }
+    if is_batch_mode
+        && cur_slots >= min_slots
+        && cur_slots < candidate
+        && cur_slots_fits_demand
+        && max_warm_resident_len > cap_for_slots(candidate)
+    {
+        cur_slots
+    } else {
+        candidate
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{rank_batch_slot_candidate, try_lookup_scheduled_suffix_drafts};
+    use super::{
+        choose_idle_mtp_batch_slot_count, rank_batch_slot_candidate,
+        try_lookup_scheduled_suffix_drafts,
+    };
     use crate::parser::{SamplerV1, SamplingParams};
+
+    #[test]
+    fn idle_mtp_batch_slot_count_preserves_warm_long_slots_on_short_arrival() {
+        let cap_for_slots = |slots: usize| 262_144 / slots;
+
+        // 4 warm 46K sessions in 4×65K slots: a short 200-token arrival (min_slots=2) must
+        // keep 4 slots instead of expanding to 8×32K and wiping the warm 46K slots.
+        assert_eq!(
+            choose_idle_mtp_batch_slot_count(true, 4, 2, 8, 205, 46_700, cap_for_slots, true),
+            4
+        );
+
+        // When no warm resident slot exceeds 8×32K, expanding back to 8 slots is allowed.
+        assert_eq!(
+            choose_idle_mtp_batch_slot_count(true, 4, 2, 8, 205, 16_000, cap_for_slots, true),
+            8
+        );
+
+        // When an 8-way short burst genuinely requires min_slots=8, expand to 8 slots.
+        assert_eq!(
+            choose_idle_mtp_batch_slot_count(true, 4, 8, 8, 205, 46_700, cap_for_slots, true),
+            8
+        );
+
+        // When not yet in batch mode, always pick the candidate slot count for incoming demand.
+        assert_eq!(
+            choose_idle_mtp_batch_slot_count(false, 4, 2, 8, 205, 46_700, cap_for_slots, true),
+            8
+        );
+    }
 
     #[test]
     fn batch_slot_ranking_prefers_session_continuation_then_empty_then_shared_prefix() {

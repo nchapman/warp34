@@ -193,6 +193,189 @@ impl MemoFeatures {
     }
 }
 
+/// Checkpoint stride (`64` tokens, matching `MambaRadixCache`'s `C = 64` checkpoint stride)
+/// for compact host-side MTP tail-row retention alongside resident GPU draft KV.
+const RESIDENT_TAIL_CHECKPOINT_STRIDE: usize = 64;
+
+/// Compact host-side store of single `row_bytes` MTP hidden rows at each `64`-token
+/// checkpoint boundary (`n = 64, 128, 192, ...`, storing `hidden[n - 1]`).
+///
+/// Kept in 1:1 lockstep with a slot's `resident_tokens` so warm multi-session MTP restores
+/// can truncate resident GPU draft KV and load the single tail row in O(1) even after the
+/// full `PrefixMemo` (`~64×` larger) has been evicted under `memo_budget`.
+#[derive(Clone, Default)]
+struct ResidentTailCheckpoints {
+    rows: Vec<u8>,
+    row_bytes: usize,
+}
+
+impl ResidentTailCheckpoints {
+    fn new(row_bytes: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            row_bytes,
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        self.rows.len().checked_div(self.row_bytes).unwrap_or(0)
+    }
+
+    #[inline]
+    fn has_checkpoint(&self, n: usize) -> bool {
+        self.row_bytes > 0
+            && n > 0
+            && n.is_multiple_of(RESIDENT_TAIL_CHECKPOINT_STRIDE)
+            && (n / RESIDENT_TAIL_CHECKPOINT_STRIDE) <= self.count()
+    }
+
+    #[inline]
+    fn checkpoint_row(&self, n: usize) -> Option<&[u8]> {
+        if !self.has_checkpoint(n) {
+            return None;
+        }
+        let idx = (n / RESIDENT_TAIL_CHECKPOINT_STRIDE) - 1;
+        let off = idx * self.row_bytes;
+        Some(&self.rows[off..off + self.row_bytes])
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    #[inline]
+    fn truncate_to_tokens(&mut self, token_len: usize) {
+        if self.row_bytes == 0 {
+            self.rows.clear();
+            return;
+        }
+        let keep = (token_len / RESIDENT_TAIL_CHECKPOINT_STRIDE).saturating_mul(self.row_bytes);
+        if self.rows.len() > keep {
+            self.rows.truncate(keep);
+        }
+    }
+
+    fn copy_prefix_from(&mut self, src: &Self, token_len: usize) {
+        self.row_bytes = src.row_bytes;
+        self.rows.clear();
+        if self.row_bytes == 0 {
+            return;
+        }
+        let need = (token_len / RESIDENT_TAIL_CHECKPOINT_STRIDE)
+            .min(src.count())
+            .saturating_mul(self.row_bytes);
+        self.rows.extend_from_slice(&src.rows[..need]);
+    }
+
+    fn populate_from_memo_features(&mut self, token_len: usize, features: &MemoFeatures) {
+        self.rows.clear();
+        if self.row_bytes == 0 {
+            return;
+        }
+        let ckpts = token_len / RESIDENT_TAIL_CHECKPOINT_STRIDE;
+        if ckpts == 0 || features.len() < token_len.saturating_mul(self.row_bytes) {
+            return;
+        }
+        self.rows.reserve(ckpts.saturating_mul(self.row_bytes));
+        for k in 1..=ckpts {
+            let tok_idx = k * RESIDENT_TAIL_CHECKPOINT_STRIDE - 1;
+            let start = tok_idx * self.row_bytes;
+            let row = features.slice_range(start, start + self.row_bytes);
+            self.rows.extend_from_slice(&row);
+        }
+    }
+
+    /// Appends any `64`-token checkpoint rows crossed in `(start_tok + 1)..=(start_tok + num_tokens)`
+    /// directly from a `MemoFeatures` buffer whose length covers at least `start_tok + num_tokens`.
+    fn record_from_memo_features(
+        &mut self,
+        start_tok: usize,
+        num_tokens: usize,
+        features: &MemoFeatures,
+    ) {
+        if self.row_bytes == 0 || num_tokens == 0 {
+            return;
+        }
+        let end_tok = start_tok.saturating_add(num_tokens);
+        if features.len() < end_tok.saturating_mul(self.row_bytes) {
+            return;
+        }
+        let first_k = (start_tok / RESIDENT_TAIL_CHECKPOINT_STRIDE) + 1;
+        let last_k = end_tok / RESIDENT_TAIL_CHECKPOINT_STRIDE;
+        for k in first_k..=last_k {
+            if self.count() + 1 != k {
+                continue;
+            }
+            let tok_idx = k * RESIDENT_TAIL_CHECKPOINT_STRIDE - 1;
+            let start = tok_idx * self.row_bytes;
+            let row = features.slice_range(start, start + self.row_bytes);
+            self.rows.extend_from_slice(&row);
+        }
+    }
+
+    /// Commits previously staged checkpoint rows (`(checkpoint_k_1based, row_bytes_vec)`).
+    fn commit_staged(&mut self, staged: Vec<(usize, Vec<u8>)>) {
+        if self.row_bytes == 0 {
+            return;
+        }
+        for (k, bytes) in staged {
+            if bytes.len() == self.row_bytes && self.count() + 1 == k {
+                self.rows.extend_from_slice(&bytes);
+            }
+        }
+    }
+}
+
+/// Stages async D2H copies of any `64`-token checkpoint rows crossed in
+/// `(start_tok + 1)..=(start_tok + num_tokens)` directly from `dev_src`.
+/// The returned buffers stay pinned/live until `stream` synchronizes before `commit_staged`.
+fn stage_resident_checkpoint_rows_d2h(
+    existing_count: usize,
+    start_tok: usize,
+    num_tokens: usize,
+    row_bytes: usize,
+    dev_src: u64,
+    stream: &crate::cuda::CudaStream,
+) -> Result<Vec<(usize, Vec<u8>)>> {
+    if row_bytes == 0 || num_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let end_tok = start_tok.saturating_add(num_tokens);
+    let first_k = (start_tok / RESIDENT_TAIL_CHECKPOINT_STRIDE) + 1;
+    let last_k = end_tok / RESIDENT_TAIL_CHECKPOINT_STRIDE;
+    if first_k > last_k {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(last_k - first_k + 1);
+    let mut next_expected = existing_count + 1;
+    for k in first_k..=last_k {
+        if k != next_expected {
+            continue;
+        }
+        let rel_row = (k * RESIDENT_TAIL_CHECKPOINT_STRIDE - 1) - start_tok;
+        let mut buf = vec![0u8; row_bytes];
+        let src_ptr = dev_src + (rel_row * row_bytes) as u64;
+        check_rc(
+            // SAFETY: `src_ptr` spans `row_bytes` on `stream`; `buf` stays owned in `out`
+            // until caller synchronizes `stream` before reading or committing.
+            unsafe {
+                ffi::warp34_memcpy_d2h_async(
+                    buf.as_mut_ptr().cast(),
+                    src_ptr as *const _,
+                    row_bytes,
+                    stream.handle,
+                )
+            },
+            "proposer resident checkpoint tail copy",
+        )?;
+        out.push((k, buf));
+        next_expected += 1;
+    }
+    Ok(out)
+}
+
 struct PrefixMemo {
     tokens: Vec<i32>,
     features: MemoFeatures,
@@ -201,6 +384,7 @@ struct MtpBatchSlot {
     tail: Vec<DeviceBuffer>,
     captured_verify_hidden: Vec<DeviceBuffer>,
     resident_tokens: Vec<i32>,
+    resident_checkpoints: ResidentTailCheckpoints,
     resident_valid_from: usize,
     resident_sliding_valid_from: usize,
     processed: usize,
@@ -226,6 +410,7 @@ pub struct NativeProposer {
     memo_pinned_staging: Option<crate::cuda::MappedHostBuffer>,
     pending_plain_tap_rows: usize,
     resident_tokens: Vec<i32>,
+    resident_checkpoints: ResidentTailCheckpoints,
     resident_valid_from: usize,
     resident_sliding_valid_from: usize,
     processed: usize,
@@ -654,6 +839,7 @@ impl NativeProposer {
                     tail: slot_tail,
                     captured_verify_hidden,
                     resident_tokens: vec![],
+                    resident_checkpoints: ResidentTailCheckpoints::new(row_bytes),
                     resident_valid_from: 0,
                     resident_sliding_valid_from: 0,
                     processed: 0,
@@ -705,6 +891,7 @@ impl NativeProposer {
             memo_pinned_staging,
             pending_plain_tap_rows: 0,
             resident_tokens: vec![],
+            resident_checkpoints: ResidentTailCheckpoints::new(row_bytes),
             resident_valid_from: 0,
             resident_sliding_valid_from: 0,
             processed: 0,
@@ -821,6 +1008,7 @@ impl NativeProposer {
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.resident_tokens.clear();
+        self.resident_checkpoints.clear();
         self.resident_valid_from = 0;
         self.resident_sliding_valid_from = 0;
         self.processed = 0;
@@ -928,22 +1116,104 @@ impl NativeProposer {
                         }))
                     || (tokens.len() <= cap && has_memo)
             }
-            Ranks::Mtp(_) => {
-                let need_bytes = tokens.len().saturating_mul(self.row_bytes);
-                tokens.len() <= cap
-                    && self
-                        .memos
-                        .iter()
-                        .chain(self.current.iter())
-                        .chain(self.plain_memos.values())
-                        .chain(
-                            self.mtp_batch_slots
-                                .iter()
-                                .filter_map(|s| s.current.as_ref()),
-                        )
-                        .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes)
+            Ranks::Mtp(rs) => {
+                let n = tokens.len();
+                if n > cap {
+                    return false;
+                }
+                let resident_slot_ok = |res: &[i32], ckpts: &ResidentTailCheckpoints| -> bool {
+                    res.starts_with(tokens) && (n == res.len() || ckpts.has_checkpoint(n))
+                };
+                if resident_slot_ok(&self.resident_tokens, &self.resident_checkpoints) {
+                    return true;
+                }
+                if rs.first().is_some_and(|r| r.is_batch_mode()) {
+                    let slot_count = rs[0].batch_slot_count().min(self.mtp_batch_slots.len());
+                    if (0..slot_count).any(|s| {
+                        s != self.mtp_batch_active_slot
+                            && resident_slot_ok(
+                                &self.mtp_batch_slots[s].resident_tokens,
+                                &self.mtp_batch_slots[s].resident_checkpoints,
+                            )
+                    }) {
+                        return true;
+                    }
+                }
+                let need_bytes = n.saturating_mul(self.row_bytes);
+                self.memos
+                    .iter()
+                    .chain(self.current.iter())
+                    .chain(self.plain_memos.values())
+                    .chain(
+                        self.mtp_batch_slots
+                            .iter()
+                            .filter_map(|s| s.current.as_ref()),
+                    )
+                    .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes)
             }
         }
+    }
+
+    pub(crate) fn single_slot_capacity(&self) -> usize {
+        match &self.ranks {
+            Ranks::Mtp(rs) => rs
+                .first()
+                .map_or(0, |r| r.kv_pool().num_pages.saturating_mul(16)),
+            Ranks::DFlash(rs) => rs.first().map_or(0, |r| r.single_slot_capacity()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fits_single_slot_capacity(
+        &self,
+        prompt_len: usize,
+        max_new: usize,
+    ) -> Option<usize> {
+        let total = prompt_len.checked_add(max_new.max(1))?;
+        (total <= self.single_slot_capacity()).then_some(total)
+    }
+
+    /// Returns true if `tokens` will still be restorable after calling
+    /// `set_mtp_batch_mode(false)`. When already in single-slot mode this matches
+    /// `can_restore_for_prompt`; when exiting batch mode it excludes GPU batch slots that
+    /// `set_mtp_batch_mode(false)` clears, allowing only host memos (or DFlash ring windows
+    /// whose suffix exceeds the sliding window).
+    pub(crate) fn can_restore_after_exiting_batch_mode(
+        &self,
+        tokens: &[i32],
+        prompt_len: usize,
+    ) -> bool {
+        if tokens.is_empty() {
+            return true;
+        }
+        if !self.is_mtp_batch_mode() {
+            return self.can_restore_for_prompt(tokens, prompt_len);
+        }
+        let cap = self.single_slot_capacity();
+        if tokens.len() > cap {
+            return false;
+        }
+        if let Ranks::DFlash(rs) = &self.ranks {
+            let ring_pages = rs.first().and_then(|r| r.ring_phys_pages_per_slot());
+            let window = rs.first().map_or(0, |r| r.sliding_window());
+            if window > 0
+                && ring_pages.is_some()
+                && prompt_len.saturating_sub(tokens.len()) >= window
+            {
+                return true;
+            }
+        }
+        let need_bytes = tokens.len().saturating_mul(self.row_bytes);
+        self.memos
+            .iter()
+            .chain(self.current.iter())
+            .chain(self.plain_memos.values())
+            .chain(
+                self.mtp_batch_slots
+                    .iter()
+                    .filter_map(|s| s.current.as_ref()),
+            )
+            .any(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_bytes)
     }
 
     pub(crate) fn row_bytes(&self) -> usize {
@@ -1838,6 +2108,103 @@ impl NativeProposer {
         Ok(())
     }
 
+    fn try_clone_mtp_donor_slot_prefix(
+        &mut self,
+        engine: &Qwen3_5Engine,
+        tokens: &[i32],
+    ) -> Result<bool> {
+        let n = tokens.len();
+        if self.resident_tokens.starts_with(tokens) {
+            return Ok(self.resident_tokens.len() == n);
+        }
+        let Ranks::Mtp(rs) = &mut self.ranks else {
+            return Ok(false);
+        };
+        if !rs.first().is_some_and(|r| r.is_batch_mode()) {
+            return Ok(false);
+        }
+        let slot_count = rs[0].batch_slot_count();
+        let donor = (0..slot_count)
+            .find(|&s| {
+                s != self.mtp_batch_active_slot
+                    && self.mtp_batch_slots[s].resident_tokens.starts_with(tokens)
+                    && (self.mtp_batch_slots[s].resident_tokens.len() == n
+                        || self.mtp_batch_slots[s]
+                            .resident_checkpoints
+                            .has_checkpoint(n))
+            })
+            .or_else(|| {
+                (0..slot_count).find(|&s| {
+                    s != self.mtp_batch_active_slot
+                        && self.mtp_batch_slots[s].resident_tokens.starts_with(tokens)
+                })
+            });
+        let Some(donor) = donor else {
+            return Ok(false);
+        };
+        let dst = self.mtp_batch_active_slot;
+        for (r, t) in rs.iter_mut().zip(&engine.ranks) {
+            r.copy_kv_from_slot(t, donor, dst, n.saturating_sub(1))?;
+        }
+        let donor_exact = self.mtp_batch_slots[donor].resident_tokens.len() == n;
+        if donor_exact {
+            for (ri, t) in engine.ranks.iter().enumerate() {
+                t.device.make_current()?;
+                check_rc(
+                    // SAFETY: both `tail` buffers hold `row_bytes` on `t.device`.
+                    unsafe {
+                        ffi::warp34_memcpy_d2d_async(
+                            self.tail[ri].addr() as *mut _,
+                            self.mtp_batch_slots[donor].tail[ri].addr() as *const _,
+                            self.row_bytes,
+                            t.stream.handle,
+                        )
+                    },
+                    "MTP donor exact tail copy",
+                )?;
+            }
+        }
+        let donor_ckpts = self.mtp_batch_slots[donor].resident_checkpoints.clone();
+        self.resident_checkpoints.copy_prefix_from(&donor_ckpts, n);
+        self.resident_tokens.clear();
+        self.resident_tokens.extend_from_slice(tokens);
+        Ok(donor_exact)
+    }
+
+    fn try_restore_mtp_compact_resident(
+        &mut self,
+        engine: &Qwen3_5Engine,
+        tokens: &[i32],
+        tail_in_place_for_exact: bool,
+    ) -> Result<bool> {
+        let n = tokens.len();
+        if !self.resident_tokens.starts_with(tokens) {
+            return Ok(false);
+        }
+        let Ranks::Mtp(rs) = &mut self.ranks else {
+            return Ok(false);
+        };
+        if tail_in_place_for_exact {
+            for r in rs.iter_mut() {
+                r.truncate(n - 1)?;
+            }
+        } else if let Some(tail_row) = self.resident_checkpoints.checkpoint_row(n) {
+            for ((r, t), tail) in rs.iter_mut().zip(&engine.ranks).zip(&self.tail) {
+                r.truncate(n - 1)?;
+                tail.copy_from_host(tail_row, &t.stream)?;
+            }
+        } else {
+            return Ok(false);
+        }
+        self.resident_tokens.truncate(n);
+        self.resident_checkpoints.truncate_to_tokens(n);
+        self.processed = n;
+        self.clear_round_log();
+        self.last_restored_tokens = n;
+        self.current = None;
+        Ok(true)
+    }
+
     fn restore(&mut self, engine: &mut Qwen3_5Engine, tokens: &[i32]) -> Result<()> {
         self.commit_current_memo();
         if tokens.is_empty() {
@@ -1851,29 +2218,11 @@ impl NativeProposer {
         if matches!(self.ranks, Ranks::DFlash(_)) {
             return self.restore_dflash(engine, tokens);
         }
+        let n = tokens.len();
         let need_mtp_bytes = matches!(self.ranks, Ranks::Mtp(_))
-            .then(|| tokens.len().saturating_mul(self.row_bytes))
+            .then(|| n.saturating_mul(self.row_bytes))
             .unwrap_or(0);
-        // If another MTP batch slot already holds `tokens` in its resident GPU KV cache,
-        // clone its `(n - 1)` KV tokens via D2D copy so we hit the O(1) GPU fast path below.
-        if !self.resident_tokens.starts_with(tokens)
-            && let Ranks::Mtp(rs) = &mut self.ranks
-            && rs.first().is_some_and(|r| r.is_batch_mode())
-        {
-            let slot_count = rs[0].batch_slot_count();
-            if let Some(donor) = (0..slot_count).find(|&s| {
-                s != self.mtp_batch_active_slot
-                    && self.mtp_batch_slots[s].resident_tokens.starts_with(tokens)
-            }) {
-                let dst = self.mtp_batch_active_slot;
-                let n = tokens.len();
-                for (r, t) in rs.iter_mut().zip(&engine.ranks) {
-                    r.copy_kv_from_slot(t, donor, dst, n.saturating_sub(1))?;
-                }
-                self.resident_tokens.clear();
-                self.resident_tokens.extend_from_slice(tokens);
-            }
-        }
+        let tail_in_place_for_exact = self.try_clone_mtp_donor_slot_prefix(engine, tokens)?;
         // If the matching memo is currently held in another active slot's `current` or an
         // in-flight `step_plain` memo, clone its `n`-token prefix into `self.memos` so
         // `restore()` is symmetric with `can_restore_for_prompt()`.
@@ -1888,7 +2237,6 @@ impl NativeProposer {
                 .chain(self.plain_memos.values_mut())
                 .find(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_mtp_bytes)
         {
-            let n = tokens.len();
             let f = donor_memo.features.clone_prefix(n * self.row_bytes);
             push_mtp_memo_with_budget(
                 &mut self.memos,
@@ -1909,7 +2257,6 @@ impl NativeProposer {
                 .rposition(|m| m.tokens.starts_with(tokens) && m.features.len() >= need_mtp_bytes)
         {
             let mut memo = self.memos.remove(idx);
-            let n = tokens.len();
             match &mut self.ranks {
                 Ranks::DFlash(rs) => {
                     for r in rs {
@@ -1924,6 +2271,8 @@ impl NativeProposer {
                         r.truncate(n - 1)?;
                         tail.copy_from_host(&tail_bytes, &t.stream)?;
                     }
+                    self.resident_checkpoints
+                        .populate_from_memo_features(n, &memo.features);
                 }
             }
             self.resident_tokens.truncate(n);
@@ -1957,6 +2306,12 @@ impl NativeProposer {
                     features,
                 });
             }
+            return Ok(());
+        }
+        // Compact resident-KV fast path (no full `PrefixMemo` required): when resident MTP KV
+        // already starts with `tokens`, restore using either the exact GPU `self.tail` or the
+        // checkpoint-aligned `row_bytes` tail row stored in `self.resident_checkpoints`.
+        if self.try_restore_mtp_compact_resident(engine, tokens, tail_in_place_for_exact)? {
             return Ok(());
         }
         let idx = self
@@ -2079,6 +2434,8 @@ impl NativeProposer {
                     tail.copy_from_host(&tail_bytes, &t.stream)?;
                 }
                 self.resident_tokens.truncate(reuse_lcp);
+                self.resident_checkpoints
+                    .populate_from_memo_features(reuse_lcp, memo_features);
                 self.processed = reuse_lcp;
                 self.clear_round_log();
                 self.current = None;
@@ -2317,58 +2674,70 @@ impl NativeProposer {
             }
         }
         let mut pending_pinned_memo_copy: Option<(usize, usize)> = None;
-        if matches!(self.ranks, Ranks::Mtp(_))
-            && let Some(memo) = &mut self.current
-        {
-            let t0 = &engine.ranks[0];
-            if let Err(e) = t0.device.make_current() {
-                self.current = None;
-                return Err(e);
-            }
-            let len_bytes = tokens.len() * self.row_bytes;
-            let old_len = memo.features.len();
-            grow_memo_features(&mut memo.features, old_len + len_bytes, self.row_bytes);
-            let copy_res = if let Some(pinned) = &self.memo_pinned_staging
-                && len_bytes > 0
-                && len_bytes <= pinned.len_bytes
-            {
-                let r = check_rc(
-                    // SAFETY: `features[0]` spans `len_bytes` on `t0.stream`, and `pinned`
-                    // remains live until `t0.stream` synchronizes at the end of `ingest`.
-                    unsafe {
-                        ffi::warp34_memcpy_d2h_async(
-                            pinned.host_ptr,
-                            features[0] as *const _,
-                            len_bytes,
-                            t0.stream.handle,
-                        )
-                    },
-                    "proposer pinned memo copy",
-                );
-                if r.is_ok() {
-                    pending_pinned_memo_copy = Some((old_len, len_bytes));
+        let mut staged_resident_ckpts: Vec<(usize, Vec<u8>)> = Vec::new();
+        if matches!(self.ranks, Ranks::Mtp(_)) {
+            if let Some(memo) = &mut self.current {
+                let t0 = &engine.ranks[0];
+                if let Err(e) = t0.device.make_current() {
+                    self.current = None;
+                    return Err(e);
                 }
-                r
+                let len_bytes = tokens.len() * self.row_bytes;
+                let old_len = memo.features.len();
+                grow_memo_features(&mut memo.features, old_len + len_bytes, self.row_bytes);
+                let copy_res = if let Some(pinned) = &self.memo_pinned_staging
+                    && len_bytes > 0
+                    && len_bytes <= pinned.len_bytes
+                {
+                    let r = check_rc(
+                        // SAFETY: `features[0]` spans `len_bytes` on `t0.stream`, and `pinned`
+                        // remains live until `t0.stream` synchronizes at the end of `ingest`.
+                        unsafe {
+                            ffi::warp34_memcpy_d2h_async(
+                                pinned.host_ptr,
+                                features[0] as *const _,
+                                len_bytes,
+                                t0.stream.handle,
+                            )
+                        },
+                        "proposer pinned memo copy",
+                    );
+                    if r.is_ok() {
+                        pending_pinned_memo_copy = Some((old_len, len_bytes));
+                    }
+                    r
+                } else {
+                    check_rc(
+                        // SAFETY: features[0] spans rows*row_bytes on rank 0's stream, and
+                        // rank 0's stream is synchronized before ingest returns below.
+                        unsafe {
+                            ffi::warp34_memcpy_d2h_async(
+                                memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
+                                features[0] as *const _,
+                                len_bytes,
+                                t0.stream.handle,
+                            )
+                        },
+                        "proposer memo copy",
+                    )
+                };
+                if let Err(e) = copy_res {
+                    self.current = None;
+                    return Err(e);
+                }
+                memo.tokens.extend_from_slice(tokens);
             } else {
-                check_rc(
-                    // SAFETY: features[0] spans rows*row_bytes on rank 0's stream, and
-                    // rank 0's stream is synchronized before ingest returns below.
-                    unsafe {
-                        ffi::warp34_memcpy_d2h_async(
-                            memo.features.tail_mut_from(old_len).as_mut_ptr().cast(),
-                            features[0] as *const _,
-                            len_bytes,
-                            t0.stream.handle,
-                        )
-                    },
-                    "proposer memo copy",
-                )
-            };
-            if let Err(e) = copy_res {
-                self.current = None;
-                return Err(e);
+                let t0 = &engine.ranks[0];
+                t0.device.make_current()?;
+                staged_resident_ckpts = stage_resident_checkpoint_rows_d2h(
+                    self.resident_checkpoints.count(),
+                    self.resident_tokens.len(),
+                    tokens.len(),
+                    self.row_bytes,
+                    features[0],
+                    &t0.stream,
+                )?;
             }
-            memo.tokens.extend_from_slice(tokens);
         }
         let pool = engine.tp_workers.clone();
         let ingest_res: Result<()> = match &mut self.ranks {
@@ -2535,6 +2904,19 @@ impl NativeProposer {
                     memo.features.tail_mut_from(old_len).as_mut_ptr(),
                     len_bytes,
                 );
+            }
+        }
+        if matches!(self.ranks, Ranks::Mtp(_)) {
+            let start_tok = self.resident_tokens.len();
+            if let Some(memo) = &self.current {
+                self.resident_checkpoints.record_from_memo_features(
+                    start_tok,
+                    tokens.len(),
+                    &memo.features,
+                );
+            } else {
+                self.resident_checkpoints
+                    .commit_staged(staged_resident_ckpts);
             }
         }
         self.resident_tokens.extend_from_slice(tokens);
@@ -2757,6 +3139,7 @@ impl NativeProposer {
                     .as_ref()
                     .map(|m| (m.tokens.len(), m.features.len()));
                 let mut pending_pinned_memo_copy: Option<(usize, usize)> = None;
+                let mut staged_resident_ckpts: Vec<(usize, Vec<u8>)> = Vec::new();
                 if let Some(memo) = &mut self.current {
                     let t0 = &engine.ranks[0];
                     t0.device.make_current()?;
@@ -2797,6 +3180,17 @@ impl NativeProposer {
                         )?;
                     }
                     memo.tokens.extend_from_slice(tokens);
+                } else {
+                    let t0 = &engine.ranks[0];
+                    t0.device.make_current()?;
+                    staged_resident_ckpts = stage_resident_checkpoint_rows_d2h(
+                        self.resident_checkpoints.count(),
+                        self.resident_tokens.len(),
+                        tokens.len(),
+                        self.row_bytes,
+                        features[0],
+                        &t0.stream,
+                    )?;
                 }
                 let use_graph = engine.use_cuda_graph;
                 for r in rs.iter_mut() {
@@ -2993,6 +3387,17 @@ impl NativeProposer {
                         );
                     }
                 }
+                let start_tok = self.resident_tokens.len();
+                if let Some(memo) = &self.current {
+                    self.resident_checkpoints.record_from_memo_features(
+                        start_tok,
+                        tokens.len(),
+                        &memo.features,
+                    );
+                } else {
+                    self.resident_checkpoints
+                        .commit_staged(staged_resident_ckpts);
+                }
                 self.resident_tokens.extend_from_slice(tokens);
                 self.processed += tokens.len();
                 Ok(outputs.into_iter().next().unwrap())
@@ -3138,13 +3543,18 @@ impl NativeProposer {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn stage_batched_mtp_memo_d2h(
         &mut self,
         t0: &crate::model::Qwen3_5ModelRank,
         slots: &[usize],
         pending_ingests: &[&[i32]],
-    ) -> Result<Vec<Option<(usize, usize, usize)>>> {
+    ) -> Result<(
+        Vec<Option<(usize, usize, usize)>>,
+        Vec<Vec<(usize, Vec<u8>)>>,
+    )> {
         let mut staged = vec![None; slots.len()];
+        let mut staged_ckpts: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); slots.len()];
         let mut pinned_cursor = 0usize;
         let pinned_cap = self.memo_pinned_staging.as_ref().map_or(0, |p| p.len_bytes);
         let pinned_ptr = self
@@ -3156,12 +3566,47 @@ impl NativeProposer {
                 continue;
             }
             let src = self.mtp_batch_slots[slot].captured_verify_hidden[0].addr();
+            let (slot_tok_len, slot_ckpt_count) = if slot == self.mtp_batch_active_slot {
+                (
+                    self.resident_tokens.len(),
+                    self.resident_checkpoints.count(),
+                )
+            } else {
+                (
+                    self.mtp_batch_slots[slot].resident_tokens.len(),
+                    self.mtp_batch_slots[slot].resident_checkpoints.count(),
+                )
+            };
             let memo_opt = if slot == self.mtp_batch_active_slot {
                 &mut self.current
             } else {
                 &mut self.mtp_batch_slots[slot].current
             };
+            if let Some(memo) = memo_opt.as_ref() {
+                let aligned =
+                    memo.features.len() == memo.tokens.len().saturating_mul(self.row_bytes);
+                if !aligned
+                    || !memo_fits_budget_limit(
+                        SpeculativeKind::Mtp,
+                        memo.tokens.len(),
+                        toks.len(),
+                        self.row_bytes,
+                        self.memo_budget,
+                    )
+                {
+                    *memo_opt = None;
+                }
+            }
             let Some(memo) = memo_opt else {
+                t0.device.make_current()?;
+                staged_ckpts[b] = stage_resident_checkpoint_rows_d2h(
+                    slot_ckpt_count,
+                    slot_tok_len,
+                    toks.len(),
+                    self.row_bytes,
+                    src,
+                    &t0.stream,
+                )?;
                 continue;
             };
             t0.device.make_current()?;
@@ -3199,7 +3644,7 @@ impl NativeProposer {
                 )?;
             }
         }
-        Ok(staged)
+        Ok((staged, staged_ckpts))
     }
 
     fn finish_batched_mtp_slot_commits(
@@ -3207,18 +3652,27 @@ impl NativeProposer {
         slots: &[usize],
         pending_ingests: &[&[i32]],
         staged_memos: &[Option<(usize, usize, usize)>],
+        mut staged_ckpts: Vec<Vec<(usize, Vec<u8>)>>,
     ) {
+        let is_mtp = matches!(self.ranks, Ranks::Mtp(_));
         let pinned_ptr = self
             .memo_pinned_staging
             .as_ref()
             .map_or(core::ptr::null(), |p| p.host_ptr.cast::<u8>());
         for (b, (&slot, &toks)) in slots.iter().zip(pending_ingests).enumerate() {
             if !toks.is_empty() {
-                let memo_opt = if slot == self.mtp_batch_active_slot {
+                let is_active = slot == self.mtp_batch_active_slot;
+                let start_tok = if is_active {
+                    self.resident_tokens.len()
+                } else {
+                    self.mtp_batch_slots[slot].resident_tokens.len()
+                };
+                let memo_opt = if is_active {
                     &mut self.current
                 } else {
                     &mut self.mtp_batch_slots[slot].current
                 };
+                let mut had_memo = false;
                 if let Some(memo) = memo_opt {
                     if let Some((pinned_off, old_len, len_bytes)) = staged_memos[b]
                         && !pinned_ptr.is_null()
@@ -3233,8 +3687,40 @@ impl NativeProposer {
                         }
                     }
                     memo.tokens.extend_from_slice(toks);
+                    had_memo = true;
                 }
-                if slot == self.mtp_batch_active_slot {
+                if is_mtp {
+                    if had_memo {
+                        if is_active {
+                            if let Some(memo) = &self.current {
+                                self.resident_checkpoints.record_from_memo_features(
+                                    start_tok,
+                                    toks.len(),
+                                    &memo.features,
+                                );
+                            }
+                        } else {
+                            let s = &mut self.mtp_batch_slots[slot];
+                            if let Some(memo) = &s.current {
+                                s.resident_checkpoints.record_from_memo_features(
+                                    start_tok,
+                                    toks.len(),
+                                    &memo.features,
+                                );
+                            }
+                        }
+                    } else if let Some(rows) = staged_ckpts.get_mut(b) {
+                        let rows = std::mem::take(rows);
+                        if is_active {
+                            self.resident_checkpoints.commit_staged(rows);
+                        } else {
+                            self.mtp_batch_slots[slot]
+                                .resident_checkpoints
+                                .commit_staged(rows);
+                        }
+                    }
+                }
+                if is_active {
                     self.resident_tokens.extend_from_slice(toks);
                     self.processed += toks.len();
                 } else {
@@ -3556,7 +4042,7 @@ impl NativeProposer {
             return Err(loader_err("DFlash batched TP token disagreement"));
         }
 
-        self.finish_batched_mtp_slot_commits(slots, pending_ingests, &staged_memos);
+        self.finish_batched_mtp_slot_commits(slots, pending_ingests, &staged_memos, Vec::new());
         let mut drafts = outputs.swap_remove(0);
         for (d, &kb) in drafts.iter_mut().zip(k_budgets) {
             d.truncate(kb);
@@ -3624,7 +4110,7 @@ impl NativeProposer {
             return Ok(None);
         }
 
-        let staged_memos =
+        let (staged_memos, staged_ckpts) =
             self.stage_batched_mtp_memo_d2h(&engine.ranks[0], slots, pending_ingests)?;
         let num_ranks = engine.ranks.len();
         let tail_ptrs_per_rank: Vec<Vec<u64>> = (0..num_ranks)
@@ -3763,7 +4249,12 @@ impl NativeProposer {
 
         match drafts_res {
             Ok(drafts) => {
-                self.finish_batched_mtp_slot_commits(slots, pending_ingests, &staged_memos);
+                self.finish_batched_mtp_slot_commits(
+                    slots,
+                    pending_ingests,
+                    &staged_memos,
+                    staged_ckpts,
+                );
                 Ok(Some(drafts))
             }
             Err(e) => {
@@ -4702,5 +5193,60 @@ mod tests {
             memo_collection_bytes(memos.iter()),
             parent.base.as_ref().unwrap().capacity()
         );
+    }
+
+    #[test]
+    fn resident_tail_checkpoints_track_64_token_boundaries_and_truncate_cleanly() {
+        let row_bytes = 16usize;
+        let total_tokens = 200usize; // checkpoints at 64, 128, 192
+        let mut features = MemoFeatures::new();
+        grow_memo_features(&mut features, total_tokens * row_bytes, row_bytes);
+        for tok in 0..total_tokens {
+            let start = tok * row_bytes;
+            let row = [tok as u8; 16];
+            features.tail_mut_from(start)[..row_bytes].copy_from_slice(&row);
+        }
+
+        let mut ckpts = ResidentTailCheckpoints::new(row_bytes);
+        // Simulate incremental ingests across unaligned chunk sizes (prefill + decode steps).
+        let mut pos = 0usize;
+        for step in [50usize, 14, 1, 3, 60, 4, 65, 3] {
+            ckpts.record_from_memo_features(pos, step, &features);
+            pos += step;
+        }
+        assert_eq!(pos, total_tokens);
+        assert_eq!(ckpts.count(), 3);
+        assert!(!ckpts.has_checkpoint(0));
+        assert!(!ckpts.has_checkpoint(63));
+        assert!(ckpts.has_checkpoint(64));
+        assert!(!ckpts.has_checkpoint(65));
+        assert!(ckpts.has_checkpoint(128));
+        assert!(ckpts.has_checkpoint(192));
+        assert!(!ckpts.has_checkpoint(256));
+        assert_eq!(ckpts.checkpoint_row(64), Some([63u8; 16].as_slice()));
+        assert_eq!(ckpts.checkpoint_row(128), Some([127u8; 16].as_slice()));
+        assert_eq!(ckpts.checkpoint_row(192), Some([191u8; 16].as_slice()));
+
+        // Copy prefix for a donor slot restore at n=128, then truncate to n=64.
+        let mut dst = ResidentTailCheckpoints::new(row_bytes);
+        dst.copy_prefix_from(&ckpts, 128);
+        assert_eq!(dst.count(), 2);
+        assert_eq!(dst.checkpoint_row(128), Some([127u8; 16].as_slice()));
+        assert!(!dst.has_checkpoint(192));
+
+        dst.truncate_to_tokens(127);
+        assert_eq!(dst.count(), 1);
+        assert!(dst.has_checkpoint(64));
+        assert!(!dst.has_checkpoint(128));
+
+        // Direct commit_staged (used when full PrefixMemo was dropped under memo_budget).
+        dst.commit_staged(vec![(2, vec![127u8; 16]), (3, vec![191u8; 16])]);
+        assert_eq!(dst.count(), 3);
+        assert_eq!(dst.checkpoint_row(192), Some([191u8; 16].as_slice()));
+
+        // Bulk populate from memo matches incremental recording byte-for-byte.
+        let mut bulk = ResidentTailCheckpoints::new(row_bytes);
+        bulk.populate_from_memo_features(total_tokens, &features);
+        assert_eq!(bulk.rows, ckpts.rows);
     }
 }

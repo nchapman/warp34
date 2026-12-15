@@ -1469,7 +1469,9 @@ mod serving_capacity_tests {
 
     #[test]
     fn resident_moe_mtp_serving_reserve_matches_expert_precision_and_mode() {
-        use super::super::rank::resident_moe_mtp_serving_reserve;
+        use super::super::rank::{
+            resident_moe_mtp_serving_reserve, resident_moe_mtp_serving_reserve_for_budget,
+        };
         let mib = 1024 * 1024;
         let mut cfg = sample_qwen4_exp_config();
         // Resident MoE (35B-A3B geometry: 40 layers, hidden=2048, moe_inter=512, 256 experts < 20 GiB).
@@ -1481,13 +1483,53 @@ mod serving_capacity_tests {
         cfg.num_experts = 256;
         cfg.hc_count = 1;
         cfg.indexer_n_heads = 0;
-        assert_eq!(
-            resident_moe_mtp_serving_reserve(&cfg, true, true, true),
-            768 * mib
+        let w4_256k = resident_moe_mtp_serving_reserve(&cfg, true, true, true);
+        let fp16_256k = resident_moe_mtp_serving_reserve(&cfg, true, true, false);
+        assert!(
+            w4_256k > 256 * mib && w4_256k < 640 * mib,
+            "W4 resident MoE MTP reserve at 256K should reflect compact W4 weights, got {} MiB",
+            w4_256k / mib
         );
-        assert_eq!(
-            resident_moe_mtp_serving_reserve(&cfg, true, true, false),
-            1600 * mib
+        assert!(
+            fp16_256k > w4_256k + 900 * mib,
+            "FP16 experts must reserve substantially more than W4 ({} vs {} MiB)",
+            fp16_256k / mib,
+            w4_256k / mib
+        );
+        // Reserve scales down cleanly with shorter context and TP=2 sharding.
+        let w4_64k = resident_moe_mtp_serving_reserve_for_budget(
+            &cfg,
+            1,
+            4_096,
+            true,
+            true,
+            true,
+            None,
+            crate::cuda::MIN_HEADROOM_BYTES,
+            false,
+        );
+        assert!(
+            w4_64k < w4_256k,
+            "shorter context should lower MTP KV reserve ({} vs {} MiB)",
+            w4_64k / mib,
+            w4_256k / mib
+        );
+        let fp16_tp2 = resident_moe_mtp_serving_reserve_for_budget(
+            &cfg,
+            2,
+            16_384,
+            true,
+            true,
+            false,
+            None,
+            crate::cuda::MIN_HEADROOM_BYTES,
+            false,
+        );
+        assert!(
+            fp16_tp2 < fp16_256k,
+            "TP=2 should shard resident MoE MTP weights and KV ({} vs {} MiB)",
+            fp16_tp2 / mib,
+            fp16_256k / mib
         );
         // Non-serving or non-MTP leaves single-request / non-MTP budgets untouched.
         assert_eq!(resident_moe_mtp_serving_reserve(&cfg, false, true, true), 0);
@@ -1501,10 +1543,35 @@ mod serving_capacity_tests {
         );
         let resident_qwen4 = tiered.with_tiered_moe_override(false);
         assert!(resident_qwen4.uses_qsa());
-        assert_eq!(
-            resident_moe_mtp_serving_reserve(&resident_qwen4, true, true, true),
-            768 * mib
+        let qwen4_w4_with_archive = resident_moe_mtp_serving_reserve_for_budget(
+            &resident_qwen4,
+            1,
+            16_384,
+            true,
+            true,
+            true,
+            Some(468 * mib),
+            crate::cuda::MIN_HEADROOM_BYTES,
+            true,
         );
+        assert!(
+            qwen4_w4_with_archive > 300 * mib && qwen4_w4_with_archive < 460 * mib,
+            "Qwen4-35B-A3B archive-sized W4 MTP reserve with vision should stay ~400 MiB (not 768 MiB), got {} MiB",
+            qwen4_w4_with_archive / mib
+        );
+        // Without vision, post-MTP headroom increases by 128 MiB so CUDA graphs still fit.
+        let qwen4_w4_no_vision = resident_moe_mtp_serving_reserve_for_budget(
+            &resident_qwen4,
+            1,
+            16_384,
+            true,
+            true,
+            true,
+            Some(468 * mib),
+            crate::cuda::MIN_HEADROOM_BYTES,
+            false,
+        );
+        assert_eq!(qwen4_w4_no_vision - qwen4_w4_with_archive, 128 * mib);
         cfg.num_experts = 0;
         assert_eq!(resident_moe_mtp_serving_reserve(&cfg, true, true, true), 0);
     }

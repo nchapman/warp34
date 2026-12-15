@@ -1139,6 +1139,17 @@ impl Qwen3_5ModelRank {
                 || archive
                     .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
                     .is_some());
+        let mtp_weight_base_bytes = if native_mtp
+            && cfg.num_experts > 0
+            && !cfg.uses_tiered_moe()
+            && !cfg.uses_host_f16_experts()
+        {
+            crate::mtp::estimate_mtp_weight_base_bytes_from_archive(
+                cfg, archive, tp_size, false, false,
+            )
+        } else {
+            None
+        };
 
         let max_cap_tokens = if dflash_draft_dir.is_some() {
             crate::dflash::DFLASH2_MAX_KV_CAPACITY
@@ -1178,7 +1189,7 @@ impl Qwen3_5ModelRank {
                 Some(budget) => budget.resident_bytes_for_pages(pages).ok()?,
                 None => 0,
             };
-            evaluate_serving_kv_candidate_budget(
+            evaluate_serving_kv_candidate_budget_with_mtp_weights(
                 cfg,
                 tp_size,
                 policy,
@@ -1191,6 +1202,7 @@ impl Qwen3_5ModelRank {
                 requested_state_slots,
                 native_mtp,
                 mtp_experts_w4,
+                mtp_weight_base_bytes,
                 archive_has_vision,
                 dflash_res,
                 dflash_slots_upper,
@@ -1479,7 +1491,21 @@ impl Qwen3_5ModelRank {
                 || archive
                     .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
                     .is_some());
-        let fits_resident = plan_resident_moe_fits(
+        let mtp_weight_base_bytes = if capacity.native_mtp
+            && resident_cfg.num_experts > 0
+            && !resident_cfg.uses_host_f16_experts()
+        {
+            crate::mtp::estimate_mtp_weight_base_bytes_from_archive(
+                &resident_cfg,
+                archive,
+                tp_size,
+                false,
+                false,
+            )
+        } else {
+            None
+        };
+        let fits_resident = plan_resident_moe_fits_with_mtp_weights(
             &resident_cfg,
             tp_size,
             min_free_vram,
@@ -1493,6 +1519,7 @@ impl Qwen3_5ModelRank {
             capacity.state_slots.unwrap_or(MIN_ACTIVE_STATE_SLOTS),
             capacity.native_mtp,
             mtp_experts_w4,
+            mtp_weight_base_bytes,
             capacity.dflash_reserve_bytes,
             capacity.dflash_min_state_slots,
             capacity.lora_reserve,
@@ -1612,11 +1639,29 @@ impl Qwen3_5ModelRank {
                 || archive
                     .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
                     .is_some());
-        let resident_moe_mtp_reserve = resident_moe_mtp_serving_reserve(
+        let mtp_weight_base_bytes = if capacity.state_slots.is_some()
+            && capacity.native_mtp
+            && cfg.num_experts > 0
+            && !cfg.uses_tiered_moe()
+            && !cfg.uses_host_f16_experts()
+        {
+            crate::mtp::estimate_mtp_weight_base_bytes_from_archive(
+                cfg, archive, tp_size, false, false,
+            )
+        } else {
+            None
+        };
+        let pre_pool_base_headroom = target_base_headroom(cfg, tp_size, pages, free_vram);
+        let resident_moe_mtp_reserve = resident_moe_mtp_serving_reserve_for_budget(
             cfg,
+            tp_size,
+            pages,
             capacity.state_slots.is_some(),
             capacity.native_mtp,
             mtp_experts_w4,
+            mtp_weight_base_bytes,
+            pre_pool_base_headroom,
+            archive_has_vision,
         );
         let desired_gpu_steady_bytes = capacity.state_slots.map(|req_slots| {
             let desired_slots = req_slots.max(min_state_floor);
@@ -2359,11 +2404,29 @@ impl PrePoolModelRank {
                 || archive
                     .resolve_name("mtp.layers.0.mlp.experts.0.gate_proj.weight_packed")
                     .is_some());
-        let resident_moe_mtp_reserve = resident_moe_mtp_serving_reserve(
+        let mtp_weight_base_bytes = if capacity.state_slots.is_some()
+            && capacity.native_mtp
+            && cfg.num_experts > 0
+            && !cfg.uses_tiered_moe()
+            && !cfg.uses_host_f16_experts()
+        {
+            crate::mtp::estimate_mtp_weight_base_bytes_from_archive(
+                &cfg, archive, tp_size, false, false,
+            )
+        } else {
+            None
+        };
+        let finalize_pages = default_pages.unwrap_or(DEFAULT_TARGET_KV_PAGES);
+        let resident_moe_mtp_reserve = resident_moe_mtp_serving_reserve_for_budget(
             &cfg,
+            tp_size,
+            finalize_pages,
             capacity.state_slots.is_some(),
             capacity.native_mtp,
             mtp_experts_w4,
+            mtp_weight_base_bytes,
+            base_headroom,
+            has_vision_weights(&cfg, archive),
         );
         // When DFlash2 is active (`dflash_reserve_bytes > 0`), native MTP is not loaded,
         // so `dflash_reserve_bytes` replaces `post_pool_moe_reserve` rather than stacking on top.

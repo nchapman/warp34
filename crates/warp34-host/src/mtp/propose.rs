@@ -614,7 +614,7 @@ impl Qwen3_5MtpRank {
         let long_ctx = self.propose_graph_long_ctx(k);
         target.device.make_current()?;
         target.stream.synchronize()?;
-        let graph = if self.supports_cuda_graph() {
+        let graph = if self.supports_single_stream_graph() {
             CudaGraph::capture(&target.stream, || {
                 self.enqueue_propose_steps(target, k, long_ctx, tp2)
             })?

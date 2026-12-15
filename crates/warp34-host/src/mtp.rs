@@ -29,8 +29,14 @@ mod propose;
 
 pub(crate) use batched::MtpIngestSlice;
 
-// Shared by pre-placement serving admission and the actual loader. The arena remains
-// FP16-sized even for quantized checkpoints; do not budget only its used bytes.
+/// Alignment/padding margin (`16 MiB`) added to archive-estimated MTP weight bytes.
+const MTP_WEIGHT_ARENA_ARCHIVE_MARGIN_BYTES: usize = 16 * 1024 * 1024;
+/// Rounding quantum (`2 MiB`) for archive-estimated MTP weight arena capacity.
+const MTP_WEIGHT_ARENA_ALIGNMENT_BYTES: usize = 2 * 1024 * 1024;
+/// Minimum archive-estimated MTP weight arena allocation (`32 MiB`) for tiny synthetic models.
+const MIN_MTP_WEIGHT_ARENA_BYTES: usize = 32 * 1024 * 1024;
+
+// Analytical fallback used by pre-placement dense admission and tests without an MTP archive.
 fn weight_arena_bytes(c: &ModelConfig, tp: usize, capacity: usize, ffn: usize) -> usize {
     let h = c.hidden_size;
     let q = c.num_attention_heads * c.head_dim;
@@ -49,6 +55,345 @@ fn weight_arena_bytes(c: &ModelConfig, tp: usize, capacity: usize, ffn: usize) -
         .saturating_add(ffn)
         .saturating_add(capacity.div_ceil(16).saturating_mul(4))
         .saturating_add(32 * 1024 * 1024)
+}
+
+fn mtp_fused_row_siblings(base_name: &str) -> Option<(&str, &'static [&'static str])> {
+    for (suffix, group) in [
+        (".self_attn.q_proj", &["q_proj", "k_proj", "v_proj"][..]),
+        (".self_attn.k_proj", &["q_proj", "k_proj", "v_proj"][..]),
+        (".self_attn.v_proj", &["q_proj", "k_proj", "v_proj"][..]),
+        (".mlp.gate_proj", &["gate_proj", "up_proj"][..]),
+        (".mlp.up_proj", &["gate_proj", "up_proj"][..]),
+        (".shared_expert.gate_proj", &["gate_proj", "up_proj"][..]),
+        (".shared_expert.up_proj", &["gate_proj", "up_proj"][..]),
+    ] {
+        if base_name.ends_with(suffix) {
+            let stem_end = base_name.rfind('.').unwrap_or(base_name.len());
+            return Some((&base_name[..stem_end], group));
+        }
+    }
+    None
+}
+
+/// Estimates per-rank MTP `weight_arena` raw tensor bytes (excluding page table and arena margin)
+/// directly from `archive`, accounting for quantized weight packing, Marlin fallback dequantization,
+/// and TP/KV-head sharding. Returns `None` if `archive` contains no `mtp.*` tensors.
+pub(crate) fn estimate_mtp_weight_base_bytes_from_archive(
+    c: &ModelConfig,
+    archive: &SafetensorsArchive,
+    tp: usize,
+    is_tiered_moe_mtp: bool,
+    mapped_mtp_experts: bool,
+) -> Option<usize> {
+    let tp = tp.max(1);
+    let bits = c.quant.bits();
+    let pack_factor = if bits == 8 { 4usize } else { 8usize };
+    let mut found_mtp = false;
+    let mut per_rank_bytes = 0usize;
+
+    for (name, info) in archive.iter_entries() {
+        if !(name.starts_with("mtp.") || name.contains(".mtp.")) {
+            continue;
+        }
+        found_mtp = true;
+        if name.ends_with(".g_idx")
+            || name.ends_with(".weight_g_idx")
+            || name.ends_with(".weight_shape")
+            || (name.ends_with(".qzeros") && !c.quant.expects_zero_points())
+            || ((is_tiered_moe_mtp || mapped_mtp_experts) && name.contains(".experts."))
+        {
+            continue;
+        }
+        let is_kv_proj = name.contains(".self_attn.k_proj.") || name.contains(".self_attn.v_proj.");
+        let is_replicated = name.starts_with("mtp.fc.")
+            || name.contains(".mtp.fc.")
+            || name.starts_with("mtp.fc_embedding.")
+            || name.contains(".mtp.fc_embedding.")
+            || name.starts_with("mtp.fc_hidden.")
+            || name.contains(".mtp.fc_hidden.")
+            || name.contains("norm.")
+            || name.contains("hyper_connection")
+            || name.contains(".indexer.")
+            || name.ends_with(".mlp.gate.weight")
+            || name.ends_with(".mlp.gate.weight_packed")
+            || name.ends_with(".mlp.gate.weight_scale")
+            || name.ends_with(".mlp.gate.weight_zero_point")
+            || name.ends_with(".mlp.gate.qweight")
+            || name.ends_with(".mlp.gate.scales")
+            || name.ends_with(".mlp.gate.qzeros")
+            || name.contains(".shared_expert_gate.");
+        let is_col_sharded = name.contains(".o_proj.") || name.contains(".down_proj.");
+
+        let raw_gpu_bytes = match info.dtype.as_str() {
+            "F16" | "BF16" => {
+                let mut elems = info.num_elems();
+                if c.uses_hyper_connection()
+                    && name.ends_with(".hc_norm.weight")
+                    && elems == c.hidden_size
+                {
+                    elems = elems.saturating_mul(c.hc_count.max(1));
+                }
+                elems.saturating_mul(2)
+            }
+            "F32" => info.num_elems().saturating_mul(2),
+            "I32" | "U32" => {
+                let is_expert = name.contains(".experts.");
+                if info.shape.len() == 2
+                    && (name.ends_with(".weight_packed") || name.ends_with(".qweight"))
+                {
+                    let base_name = name
+                        .trim_end_matches(".weight_packed")
+                        .trim_end_matches(".qweight");
+                    let dequant_check = c.quant.for_linear(base_name).map(|t_quant| {
+                        let t_bits = t_quant.bits();
+                        let t_pf = match t_bits {
+                            2 => 16usize,
+                            8 => 4usize,
+                            _ => pack_factor,
+                        };
+                        let (n, k) = if t_quant.is_awq_packing() && name.ends_with(".qweight") {
+                            (info.shape[1] * 8, info.shape[0])
+                        } else if name.ends_with(".qweight") {
+                            (info.shape[1], info.shape[0] * t_pf)
+                        } else {
+                            (info.shape[0], info.shape[1] * t_pf)
+                        };
+                        let (local_n, local_k) = if is_replicated {
+                            (n, k)
+                        } else if is_kv_proj {
+                            (
+                                n.saturating_mul(c.local_kv_heads(tp))
+                                    .div_ceil(c.num_key_value_heads.max(1)),
+                                k,
+                            )
+                        } else if is_col_sharded {
+                            (n, k.div_ceil(tp))
+                        } else {
+                            (n.div_ceil(tp), k)
+                        };
+                        let marlin_ok = (local_n % 64 == 0 && local_k % 128 == 0)
+                            || (local_n % 128 == 0 && local_k % 64 == 0);
+                        let gs = t_quant.group_size_or(local_k);
+                        let gs_ok = (t_quant.is_channelwise() || matches!(gs, 32 | 64 | 128))
+                            && (gs == 0 || local_k.is_multiple_of(gs));
+                        if !marlin_ok || !gs_ok {
+                            Some(n.saturating_mul(k).saturating_mul(2))
+                        } else if !is_expert
+                            && let Some((parent, group)) = mtp_fused_row_siblings(base_name)
+                        {
+                            let mut dequant_f16 = false;
+                            let mut widen_w2_to_w4 = false;
+                            for sib in group {
+                                let sib_name = format!("{parent}.{sib}");
+                                let sib_has_packed = archive
+                                    .resolve_name(&format!("{sib_name}.weight_packed"))
+                                    .is_some()
+                                    || archive
+                                        .resolve_name(&format!("{sib_name}.qweight"))
+                                        .is_some();
+                                let sib_has_f16 = archive
+                                    .resolve_name(&format!("{sib_name}.weight"))
+                                    .is_some();
+                                if !sib_has_packed && sib_has_f16 {
+                                    dequant_f16 = true;
+                                    break;
+                                }
+                                let Ok(sib_quant) = c.quant.for_linear(&sib_name) else {
+                                    dequant_f16 = true;
+                                    break;
+                                };
+                                if sib_quant == t_quant {
+                                    continue;
+                                }
+                                if matches!(t_bits, 2 | 4)
+                                    && matches!(sib_quant.bits(), 2 | 4)
+                                    && !t_quant.expects_zero_points()
+                                    && !sib_quant.expects_zero_points()
+                                    && sib_quant.group_size_or(local_k) == gs
+                                {
+                                    if t_bits == 2 && sib_quant.bits() == 4 {
+                                        widen_w2_to_w4 = true;
+                                    }
+                                } else {
+                                    dequant_f16 = true;
+                                    break;
+                                }
+                            }
+                            if dequant_f16 {
+                                Some(n.saturating_mul(k).saturating_mul(2))
+                            } else if widen_w2_to_w4 {
+                                Some(n.saturating_mul(k) / 2)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    match dequant_check {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => info.len_bytes as usize,
+                        Err(_) => (info.len_bytes as usize).saturating_mul(4),
+                    }
+                } else {
+                    info.len_bytes as usize
+                }
+            }
+            _ => info.len_bytes as usize,
+        };
+
+        let rank_bytes = if is_replicated {
+            raw_gpu_bytes
+        } else if is_kv_proj {
+            raw_gpu_bytes
+                .saturating_mul(c.local_kv_heads(tp))
+                .div_ceil(c.num_key_value_heads.max(1))
+        } else {
+            raw_gpu_bytes.div_ceil(tp)
+        };
+        let aligned = rank_bytes.saturating_add(255) & !255;
+        per_rank_bytes = per_rank_bytes.saturating_add(aligned);
+    }
+
+    found_mtp.then_some(per_rank_bytes)
+}
+
+/// Converts archive-estimated base weight bytes into the final MTP `DeviceArena` capacity
+/// for `mtp_capacity` tokens (including `pages_dev`, margin, and `2 MiB` alignment).
+pub(crate) fn finalize_mtp_weight_arena_bytes(base_bytes: usize, mtp_capacity: usize) -> usize {
+    let pages_dev = mtp_capacity
+        .div_ceil(16)
+        .saturating_mul(4)
+        .saturating_add(255)
+        & !255;
+    base_bytes
+        .saturating_add(pages_dev)
+        .saturating_add(MTP_WEIGHT_ARENA_ARCHIVE_MARGIN_BYTES)
+        .div_ceil(MTP_WEIGHT_ARENA_ALIGNMENT_BYTES)
+        .saturating_mul(MTP_WEIGHT_ARENA_ALIGNMENT_BYTES)
+        .max(MIN_MTP_WEIGHT_ARENA_BYTES)
+}
+
+/// Estimates the full per-rank VRAM footprint of a resident MoE MTP predictor (weight arena,
+/// draft KV + QSA indexer caches, scratch + batched propose arenas, metadata, and proposer IO).
+pub(crate) fn mtp_resident_moe_total_bytes(
+    c: &ModelConfig,
+    tp: usize,
+    capacity: usize,
+    archive_weight_base_bytes: Option<usize>,
+    experts_are_w4: bool,
+) -> usize {
+    let tp = tp.max(1);
+    let pool = mtp_pool_capacity(capacity, tp, false);
+    let pages = pool.div_ceil(16);
+    let rows = capacity.min(256);
+    let slots = MAX_MTP_BATCH_SLOTS;
+    let h = c.hidden_size;
+    let local_moe_i = c.moe_intermediate_size / tp;
+    let local_sh_i = c.shared_expert_intermediate_size / tp;
+    let weights_bytes = if let Some(base) = archive_weight_base_bytes {
+        finalize_mtp_weight_arena_bytes(base, pool)
+    } else {
+        // Analytical fallback when no safetensors archive is available (e.g. unit tests):
+        // W4A16 packed weights + g128 scales use ~9/16 bytes/element; FP16 uses 2 bytes/element.
+        let routed_bytes = if experts_are_w4 {
+            c.num_experts
+                .saturating_mul(3)
+                .saturating_mul(h)
+                .saturating_mul(local_moe_i)
+                .saturating_mul(9)
+                / 16
+        } else {
+            c.num_experts
+                .saturating_mul(3)
+                .saturating_mul(h)
+                .saturating_mul(local_moe_i)
+                .saturating_mul(2)
+        };
+        let ffn = routed_bytes.saturating_add(
+            2usize.saturating_mul(
+                c.num_experts
+                    .saturating_mul(h)
+                    .saturating_add(3usize.saturating_mul(h).saturating_mul(local_sh_i))
+                    .saturating_add(h),
+            ),
+        );
+        let q = c.num_attention_heads.saturating_mul(c.head_dim);
+        let local_kv = c.local_kv_heads(tp).saturating_mul(c.head_dim);
+        let hc = if c.uses_hyper_connection() {
+            c.hc_count.max(1)
+        } else {
+            1
+        };
+        let non_ffn = 2usize.saturating_mul(
+            2usize
+                .saturating_mul(h)
+                .saturating_mul(h)
+                .saturating_add(2usize.saturating_mul(q).saturating_mul(h) / tp)
+                .saturating_add(2usize.saturating_mul(local_kv).saturating_mul(h))
+                .saturating_add(h.saturating_mul(q) / tp)
+                .saturating_add((5 + hc).saturating_mul(h))
+                .saturating_add(2usize.saturating_mul(c.head_dim)),
+        );
+        finalize_mtp_weight_arena_bytes(non_ffn.saturating_add(ffn), pool)
+    };
+    let top_k = c.num_experts_per_tok;
+    let ffn_elems = moe_row_elements(
+        c.num_experts,
+        top_k,
+        top_k.saturating_mul(local_moe_i),
+        local_sh_i,
+        h,
+    );
+    let row = scratch_row_elements(c, tp, ffn_elems).saturating_mul(2);
+    let hidden = c.hyper_hidden_size().saturating_mul(2);
+    let logits = c.vocab_size.div_ceil(tp).saturating_mul(2);
+    let mut page_bytes = 16usize
+        .saturating_mul(c.local_kv_heads(tp))
+        .saturating_mul(c.head_dim)
+        .saturating_mul(4);
+    let mut selection = 0usize;
+    if c.uses_qsa() {
+        let ratio = c.indexer_compress_ratio.max(1);
+        page_bytes = page_bytes.saturating_add(
+            (16usize
+                .saturating_mul(c.indexer_head_dim.saturating_add(8))
+                .saturating_add((16 / ratio).saturating_mul(c.indexer_head_dim)))
+            .saturating_mul(2),
+        );
+        let groups = (c.indexer_budget / ratio).clamp(1, 512) + 1;
+        selection = rows.saturating_mul(2 * groups + 2).saturating_mul(4);
+    }
+    let tap_rows = crate::proposer::plan_proposer_max_rows(
+        false,
+        crate::proposer::SpeculativeKind::Mtp,
+        tp,
+        capacity.div_ceil(16),
+    );
+    let proposer_io = tap_rows
+        .saturating_add(rows)
+        .saturating_add(1)
+        .saturating_add(5 * slots)
+        .saturating_mul(hidden)
+        .saturating_add(4usize.saturating_mul(logits));
+    [
+        weights_bytes,
+        pages.saturating_mul(page_bytes),
+        selection,
+        rows.saturating_mul(row)
+            .saturating_add(logits)
+            .saturating_add(MTP_SCRATCH_SLACK)
+            .saturating_add(capacity.div_ceil(16).saturating_mul(4)),
+        slots
+            .saturating_mul(row.saturating_add(logits))
+            .saturating_add(MTP_SCRATCH_SLACK),
+        (rows + 1 + slots).saturating_mul(hidden),
+        (BATCHED_MTP_META_I32_LEN + 3 * slots + 16 + 4) * 4,
+        pages.max(1).saturating_mul(slots * 4),
+        proposer_io,
+    ]
+    .into_iter()
+    .fold(0usize, usize::saturating_add)
 }
 
 fn repack_staging_bytes(c: &ModelConfig, tp: usize) -> usize {
@@ -498,7 +843,15 @@ impl Qwen3_5MtpRank {
         self.draft_lm_head = head;
     }
 
+    /// Returns true if this MTP rank supports batched multi-slot CUDA Graph capture
+    /// (every resident MTP rank, including Qwen4 HC + QSA).
     pub fn supports_cuda_graph(&self) -> bool {
+        self.tiered_moe.is_none()
+    }
+
+    /// Returns true if single-request `propose()` can use the specialized single-stream
+    /// `ConcatLinear` + non-QSA graph helper instead of `forward_inner_with_device_step`.
+    pub(super) fn supports_single_stream_graph(&self) -> bool {
         matches!(self.input_fusion, MtpInputFusion::ConcatLinear { .. })
             && !self.final_residual.is_hyper_connection()
             && self.qsa.is_none()
@@ -506,7 +859,7 @@ impl Qwen3_5MtpRank {
     }
 
     /// Single-request `propose()` supports CUDA Graph capture on every resident MTP rank
-    /// (including Qwen4 HC + QSA), while `supports_cuda_graph()` guards the batched graph path.
+    /// (including Qwen4 HC + QSA).
     pub fn supports_single_propose_cuda_graph(&self) -> bool {
         self.tiered_moe.is_none()
     }
@@ -583,7 +936,17 @@ impl Qwen3_5MtpRank {
             2 * 3 * h * (i / tp)
         };
         let mtp_capacity = mtp_pool_capacity(capacity, tp, is_tiered_moe_mtp);
-        let bytes = weight_arena_bytes(c, tp, mtp_capacity, ffn_weight_bytes);
+        let bytes = estimate_mtp_weight_base_bytes_from_archive(
+            c,
+            &archive,
+            tp,
+            is_tiered_moe_mtp,
+            mapped_mtp_experts,
+        )
+        .map_or_else(
+            || weight_arena_bytes(c, tp, mtp_capacity, ffn_weight_bytes),
+            |base| finalize_mtp_weight_arena_bytes(base, mtp_capacity),
+        );
         let mut weights =
             DeviceArena::new_on_stream(target.device.device_id, bytes, &target.stream)?;
         let staging_bytes = repack_staging_bytes(c, tp);
@@ -893,7 +1256,7 @@ impl Qwen3_5MtpRank {
             .and_then(|n| n.checked_add(single_row_logits_bytes))
             .and_then(|n| n.checked_add(MTP_SCRATCH_SLACK + capacity.div_ceil(16) * 4))
             .ok_or_else(|| loader_err("MTP scratch size overflow"))?;
-        let arena_rows = if is_tiered_moe_mtp || uses_hc || qsa.is_some() {
+        let arena_rows = if is_tiered_moe_mtp {
             1
         } else {
             MAX_MTP_BATCH_SLOTS
