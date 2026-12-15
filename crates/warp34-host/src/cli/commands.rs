@@ -1731,6 +1731,7 @@ pub(crate) fn run_serve(
                         effective_dp,
                         policy,
                         !explicit_kv_format,
+                        kv_pages.is_none(),
                         pages,
                         use_cuda_graph,
                         state_slot_seqs,

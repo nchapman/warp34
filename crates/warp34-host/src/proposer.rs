@@ -703,6 +703,7 @@ impl NativeProposer {
                         .map_err(|_| loader_err("resolve DFlash2 checkpoint"))?;
                     let dflash_max_rows = max_rows.min(DFLASH2_MAX_BATCH_ROWS);
                     let block_override = config.dflash_block_size;
+                    let dflash_capacity = capacity.min(crate::dflash::DFLASH2_MAX_KV_CAPACITY);
                     let ranks = if engine.ranks.len() <= 1 {
                         engine
                             .ranks
@@ -711,7 +712,7 @@ impl NativeProposer {
                                 let mut r = DFlash2Rank::load(
                                     t,
                                     &dir,
-                                    capacity,
+                                    dflash_capacity,
                                     dflash_max_rows,
                                     block_override,
                                 )?;
@@ -730,7 +731,7 @@ impl NativeProposer {
                                         let mut r = DFlash2Rank::load(
                                             t,
                                             dir_ref,
-                                            capacity,
+                                            dflash_capacity,
                                             dflash_max_rows,
                                             block_override,
                                         )?;

@@ -54,6 +54,12 @@ pub const DEFAULT_TARGET_KV_PAGES: usize = 256;
 /// Default serving KV page target (`2,048 * 16 = 32,768` tokens) when `--kv-pages` is omitted in serving mode.
 pub const DEFAULT_SERVING_TARGET_KV_PAGES: usize = 2048;
 
+/// Upper bound (`65,536 * 16 = 1,048,576` tokens) when expanding a multi-session serving KV pool
+/// into surplus VRAM beyond single-request `max_model_len` (when `--kv-pages` / `--ctx-size` is
+/// not explicitly pinned).
+#[cfg(any(test, feature = "cuda"))]
+pub(super) const MAX_SERVING_EXPANDED_KV_PAGES: usize = 65_536;
+
 /// Extra post-pool VRAM breathing room (`1.5 GiB`) preserved when auto-sizing serving KV pages.
 pub const AUTO_SERVING_KV_EXTRA_HEADROOM_BYTES: usize = 1536 * 1024 * 1024;
 
@@ -1520,4 +1526,55 @@ pub(super) fn plan_resident_moe_fits_with_mtp_weights(
         auto_fit_mode,
     )
     .is_some()
+}
+
+/// Expands an already-fitted serving KV pool beyond single-request `base_pages` into surplus
+/// VRAM (up to `min(base_pages * 4, MAX_SERVING_EXPANDED_KV_PAGES)` in 64-page increments)
+/// so multi-worker serving (especially `TP=2` with abundant free VRAM per rank) caches many
+/// concurrent long-context sessions instead of thrashing a 1-sequence pool.
+///
+/// Guarantees:
+/// - Never shrinks `estimated_state_slots` below `base_slots`.
+/// - Never flips `host_embed_offload` from `false` to `true` (`host_embed == base_host_embed`).
+/// - Only probes `eval_candidate` in strict `auto_mode = true` so full vision, CUDA-graph,
+///   and allocator headroom remain preserved.
+#[cfg(any(test, feature = "cuda"))]
+pub(super) fn expand_serving_kv_pool_pages<F>(
+    base_pages: usize,
+    base_slots: usize,
+    base_host_embed: bool,
+    mut eval_candidate: F,
+) -> (usize, usize, bool)
+where
+    F: FnMut(usize) -> Option<(usize, bool, usize)>,
+{
+    let max_pages = base_pages
+        .saturating_mul(4)
+        .min(MAX_SERVING_EXPANDED_KV_PAGES)
+        & !63;
+    if max_pages <= base_pages {
+        return (base_pages, base_slots, base_host_embed);
+    }
+    let base_step = base_pages / 64;
+    let max_step = max_pages / 64;
+    if max_step <= base_step {
+        return (base_pages, base_slots, base_host_embed);
+    }
+    let mut lo = base_step;
+    let mut hi = max_step;
+    let mut best = (base_pages, base_slots, base_host_embed);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate_pages = mid * 64;
+        if let Some((slots, host_embed, _)) = eval_candidate(candidate_pages)
+            && slots >= base_slots
+            && host_embed == base_host_embed
+        {
+            best = (candidate_pages, slots, host_embed);
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }

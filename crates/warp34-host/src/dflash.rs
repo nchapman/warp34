@@ -1143,7 +1143,8 @@ impl DFlashReserveBudget {
     pub(crate) fn resident_bytes_for_pages(&self, target_pages: usize) -> Result<usize> {
         let capacity = target_pages
             .checked_mul(16)
-            .ok_or_else(|| loader_err("DFlash context capacity overflow"))?;
+            .ok_or_else(|| loader_err("DFlash context capacity overflow"))?
+            .min(DFLASH2_MAX_KV_CAPACITY);
         let rows = sum(&[capacity, self.cfg.block_size])?;
         let logical_pages = rows.div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS);
         let rope_bytes = if rows > 8192 {
@@ -1163,6 +1164,7 @@ pub(crate) fn serving_reserve(
     capacity: usize,
     block_size_override: Option<usize>,
 ) -> Result<ServingReserve> {
+    let capacity = capacity.min(DFLASH2_MAX_KV_CAPACITY);
     let cfg = DFlash2Config::load(dir)?.with_block_size_override(block_size_override)?;
     if cfg.model.hidden_size != target.hidden_size || cfg.model.vocab_size != target.vocab_size {
         return Err(loader_err("DFlash target hidden/vocabulary/tap mismatch"));

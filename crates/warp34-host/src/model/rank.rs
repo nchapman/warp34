@@ -1073,6 +1073,7 @@ impl Qwen3_5ModelRank {
         devices: &[i32],
         requested_policy: KvFormatPolicy,
         allow_kv_format_stepdown: bool,
+        allow_kv_pool_expansion: bool,
         requested_kv_pages: Option<usize>,
         requested_state_slots: usize,
         native_mtp: bool,
@@ -1272,6 +1273,7 @@ impl Qwen3_5ModelRank {
             selected_fit = Some(tq4_all_fit);
             policy_adjusted = true;
         }
+        let fitted_in_auto_mode = selected_fit.is_some();
         if selected_fit.is_none() {
             selected_fit = find_for_policy_mode(selected_policy, false);
             if can_stepdown_tq4_all
@@ -1283,6 +1285,19 @@ impl Qwen3_5ModelRank {
                 selected_fit = Some(tq4_all_fit);
                 policy_adjusted = true;
             }
+        }
+        if allow_kv_pool_expansion
+            && fitted_in_auto_mode
+            && !cfg.uses_tiered_moe()
+            && let Some((base_pages, base_slots, base_host_embed)) = selected_fit
+            && base_pages >= goal_pages
+        {
+            selected_fit = Some(expand_serving_kv_pool_pages(
+                base_pages,
+                base_slots,
+                base_host_embed,
+                |pages| eval_candidate(selected_policy, pages, true),
+            ));
         }
 
         let fitted = selected_fit.is_some();
@@ -1334,6 +1349,7 @@ impl Qwen3_5ModelRank {
         devices: &[i32],
         requested_policy: KvFormatPolicy,
         allow_kv_format_stepdown: bool,
+        allow_kv_pool_expansion: bool,
         requested_kv_pages: Option<usize>,
         requested_state_slots: usize,
         native_mtp: bool,
@@ -1349,6 +1365,7 @@ impl Qwen3_5ModelRank {
                 devices,
                 requested_policy,
                 allow_kv_format_stepdown,
+                allow_kv_pool_expansion,
                 requested_kv_pages,
                 requested_state_slots,
                 native_mtp,
@@ -1375,6 +1392,7 @@ impl Qwen3_5ModelRank {
                 devices,
                 requested_policy,
                 allow_kv_format_stepdown,
+                allow_kv_pool_expansion,
                 requested_kv_pages,
                 requested_state_slots,
                 native_mtp,
@@ -1390,6 +1408,7 @@ impl Qwen3_5ModelRank {
             devices,
             requested_policy,
             allow_kv_format_stepdown,
+            allow_kv_pool_expansion,
             requested_kv_pages,
             requested_state_slots,
             native_mtp,
