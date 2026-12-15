@@ -80,9 +80,14 @@ FULL_SUITE_MODELS: tuple[ModelSpec, ...] = (
         required_files=("config.json", "model.safetensors"),
     ),
     ModelSpec(
-        repo_id="nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ",
-        revision="4f5de21c886d79e17af5b8a4bfc625e226703fb6",
-        required_files=("config.json", "model.safetensors.index.json", "tokenizer.json"),
+        repo_id="nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+        revision="3fee6d2019e2d7ab15c83aab0b53f2c5b43b8601",
+        required_files=("config.json", "model.safetensors.index.json"),
+    ),
+    ModelSpec(
+        repo_id="nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+        revision="326454a5816b305ff2adb889a919ddc3fac38ce5",
+        required_files=("config.json", "model.safetensors"),
     ),
     ModelSpec(
         repo_id="nchapman/Qwen3.8-Flash-Next-W4A16-HGPTQ",

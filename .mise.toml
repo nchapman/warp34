@@ -173,14 +173,14 @@ description = "Run all eight 1-GPU 27B TQ4/TQ4-all 32k-262k needle gates (set CU
 run = "python3 tools/oracle/needle_matrix.py"
 
 [tasks."oracle-dump"]
-description = "Run warp34 dump-diff TP=1 vs TP=2 parity across plain, Vision, MTP, and 35B-A3B MoE"
+description = "Run warp34 dump-diff TP=1 vs TP=2 parity across plain, Vision, MTP, and Qwen4-35B-A3B MoE"
 depends = ["build"]
 run = """
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --compare-tp2
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --image rgb://https://warp34.test/sample.ppm --compare-tp2
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative mtp --mtp-k 3 --compare-tp2
-./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2
-./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2
+./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2
+./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2
 """
 
 [tasks."oracle-greedy"]
@@ -216,6 +216,11 @@ run = """
 python3 tools/check_long_context_scaling.py --preset qwen35-9b --topologies single,tp2,dp2 --batch 4 --json-out outputs/longctx-qwen35-9b.json &&
 python3 tools/check_long_context_scaling.py --preset qwen38-27b --topologies tp2 --batch 4 --json-out outputs/longctx-qwen38-27b.json
 """
+
+[tasks."serving-matrix"]
+description = "Fast live serving matrix gate: KV formats (fp16/q8_0/tq4/tq4_all/host-swap), TP=1/TP=2/DP=2, JSON/tools/vision/disconnect, and Qwen4 DP=2 Plain/MTP/DFlash2 parity"
+depends = ["build"]
+run = "python3 tools/check_serving_matrix.py --include-qwen4"
 
 [tasks."bench-gate"]
 description = "Run quick benchmark regression gate (4B Plain/MTP-3) and render Markdown comparison table"

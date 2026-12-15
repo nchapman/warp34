@@ -143,8 +143,8 @@ def build_oracle_dump_shell_cmd() -> str:
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --image rgb://https://warp34.test/sample.ppm --compare-tp2 && "
         "./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative mtp --mtp-k 3 --compare-tp2 && "
-        "./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2 && "
-        "./target/release/warp34 dump-diff --offline --model nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2"
+        "./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2 && "
+        "./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2"
     )
 
 
@@ -344,7 +344,7 @@ def build_tier_stages(
                 (build_oracle_dump_shell_cmd(),),
                 "multi",
                 shell=True,
-                description="TP=1 vs TP=2 tensor parity (4B Plain/Vision/MTP + 35B MoE)",
+                description="TP=1 vs TP=2 tensor parity (4B Plain/Vision/MTP + Qwen4-35B-A3B MoE)",
             ),
             Stage(
                 "bench-gate-full",
@@ -359,7 +359,7 @@ def build_tier_stages(
                     str(run_dir / "bench-gate-full"),
                 ),
                 "multi",
-                description="Full-fleet throughput & parity regression gate (4B, 9B+LoRA, 27B, 35B MoE, Flash-Next)",
+                description="Full-fleet throughput & parity regression gate (4B, 9B+LoRA, 27B, Qwen4-35B-A3B, Flash-Next)",
             ),
             Stage(
                 "needle-gates",
@@ -386,14 +386,28 @@ def build_tier_stages(
                 description="Managed live-server soak (27B DFlash2 SWE, 4B DP=2, Qwen-Image-2.1, Bonsai 5-Trit)",
             ),
             Stage(
+                "serving-matrix",
+                (
+                    sys.executable,
+                    "tools/check_serving_matrix.py",
+                    "--include-qwen4",
+                    "--out-dir",
+                    str(run_dir / "serving-matrix"),
+                ),
+                "multi",
+                description="KV formats (fp16/q8_0/tq4/tq4_all/host-swap), TP=1/TP=2/DP=2, JSON/tools/vision/disconnect, Qwen4 DP=2 Plain/MTP/DFlash2 parity",
+            ),
+            Stage(
                 "swe-traces-128k",
                 (
                     sys.executable,
                     "benchmarks/perf/run_swe_traces.py",
                     "--spawn-server",
                     "--model",
-                    "nchapman/Qwen3.8-27B-W4A16-HGPTQ",
+                    "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
                     "--tp",
+                    "1",
+                    "--dp",
                     "2",
                     "--speculative",
                     "mtp",
@@ -421,7 +435,7 @@ def build_tier_stages(
                     "15.0",
                 ),
                 "multi",
-                description="Docker-free 128K+ synthetic SWE traces (8 workers, realistic tool waits, prefix/speed gates)",
+                description="Docker-free 128K+ synthetic SWE traces on Qwen4-35B-A3B DP=2 (8 workers, realistic tool waits, prefix/speed gates)",
             ),
         ]
 

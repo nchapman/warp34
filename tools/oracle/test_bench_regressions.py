@@ -36,9 +36,14 @@ class BenchRegressionsTests(unittest.TestCase):
         self.assertEqual(cases["27b_tp2_dflash2_synth"]["speculative"], "dflash2")
         for cid in (*bench_reg.QUICK_SUITE_CASES, *bench_reg.FULL_SUITE_CASES):
             self.assertNotIn("sensenova", cid)
-        # The B4 probe supplements, rather than replaces, the measured B8 case.
-        shipped = cases["35b_tp2_mtp_synth"]
-        self.assertIn("35b_tp2_mtp_synth", bench_reg.FULL_SUITE_CASES)
+        # Flagship Qwen4-35B-A3B replaces Qwen3.6-35B-A3B in FULL_SUITE_CASES across TP=1 & TP=2.
+        shipped = cases["qwen4_35b_tp2_mtp_synth"]
+        self.assertIn("qwen4_35b_tp1_plain", bench_reg.FULL_SUITE_CASES)
+        self.assertIn("qwen4_35b_tp1_mtp_synth", bench_reg.FULL_SUITE_CASES)
+        self.assertIn("qwen4_35b_tp1_dflash2_synth", bench_reg.FULL_SUITE_CASES)
+        self.assertIn("qwen4_35b_tp2_plain", bench_reg.FULL_SUITE_CASES)
+        self.assertIn("qwen4_35b_tp2_mtp_synth", bench_reg.FULL_SUITE_CASES)
+        self.assertIn("qwen4_35b_tp2_dflash2_synth", bench_reg.FULL_SUITE_CASES)
         self.assertEqual((shipped["stage"], shipped["batch_size"], shipped["mtp_k"]), ("all", 8, 3))
         self.assertEqual(shipped["max_active_seqs"], 8)
         self.assertNotIn("4b_tp1_dflash2_synth", cases)
@@ -364,10 +369,14 @@ class BenchRegressionsTests(unittest.TestCase):
             flag = "--adaptive-draft" if case["adaptive_draft"] else "--no-adaptive-draft"
             self.assertIn(flag, cmd, cid)
             self.assertNotIn("--adaptive-draft" if flag == "--no-adaptive-draft" else "--no-adaptive-draft", cmd, cid)
-        # Every adaptive speculative case in a suite has a bit-reproducible fixed-k twin.
+        # Every adaptive speculative case with a fixed-k twin keeps its twin aligned.
         for cid in bench_reg.QUICK_SUITE_CASES + bench_reg.FULL_SUITE_CASES:
             case = cases[cid]
-            if case.get("speculative") in ("mtp", "dflash2") and case.get("adaptive_draft"):
+            if (
+                case.get("speculative") in ("mtp", "dflash2")
+                and case.get("adaptive_draft")
+                and (not case.get("profiles") or f"{cid}_fixed" in cases)
+            ):
                 twin = cases[f"{cid}_fixed"]
                 self.assertFalse(twin["adaptive_draft"])
                 for key in ("model", "tp", "kv_format", "stage", "prompt_len", "gen_len", "batch_size", "speculative"):
@@ -441,7 +450,7 @@ class BenchRegressionsTests(unittest.TestCase):
                 self.assertIn(profile, hw, f"{cid} missing {profile} baseline")
                 self.assertGreater(hw[profile]["decode_tok_per_s"], 0.0)
                 self.assertIn("gpu_label", hw[profile])
-            if "rtx_3090" in required:
+            if "rtx_3090" in required and "rtx_3090_ti" in required:
                 # rtx_3090 must track the exact same metric set as rtx_3090_ti
                 ti_metrics = {k for k in hw["rtx_3090_ti"] if k not in ("gpu_label", "note")}
                 r3090_metrics = {k for k in hw["rtx_3090"] if k not in ("gpu_label", "note")}

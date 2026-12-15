@@ -27,11 +27,11 @@ repetitions = 3
 support = "unverified"
 cohort = "swe-traces-128k"
 base_url = "http://127.0.0.1:18834/v1"
-model = "nchapman/Qwen3.8-27B-W4A16-HGPTQ"
-model_revision = "ae51987e3339a2a70070702548571e10fe8bcbc2"
-source_model_revision = "Qwen/Qwen3.8-27B@main"
+model = "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ"
+model_revision = "3fee6d2019e2d7ab15c83aab0b53f2c5b43b8601"
+source_model_revision = "Qwen/Qwen4-35B-A3B@main"
 artifact_sha256 = "unknown"
-tokenizer_revision = "ae51987e3339a2a70070702548571e10fe8bcbc2"
+tokenizer_revision = "3fee6d2019e2d7ab15c83aab0b53f2c5b43b8601"
 chat_template_sha256 = "unknown"
 weight_format = "HGPTQ-W4A16"
 quantization_details = "Hadamard-rotated W4A16"
@@ -40,24 +40,45 @@ speculation = "mtp-3"
 request_overrides = {chat_template_kwargs = {enable_thinking = false}}
 
 [[engines]]
-id = "warp34-1gpu-27b-mtp3"
+id = "warp34-1gpu-qwen4-35b-tp1-mtp3"
 engine = "warp34"
 version = "unknown"
 gpu_count = 1
 gpu_ids = "unknown"
 parallelism = "single"
-cache_config = "TQ4 KV 262K max-model-len on 1x GPU, 4 workers"
-launch_command = "CUDA_VISIBLE_DEVICES=0 ./target/release/warp34 serve --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 1 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+cache_config = "TQ4 KV 262K max-model-len on 1x GPU TP=1 MTP-3, 4 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0 ./target/release/warp34 serve --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --tp 1 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
 
 [[engines]]
-id = "warp34-2gpu-27b-tp2-mtp3"
+id = "warp34-2gpu-qwen4-35b-tp2-mtp3"
 engine = "warp34"
 version = "unknown"
 gpu_count = 2
 gpu_ids = "unknown"
 parallelism = "tp2"
-cache_config = "TQ4 KV 262K max-model-len on 2x GPU TP=2, 8 workers"
-launch_command = "CUDA_VISIBLE_DEVICES=0,1 ./target/release/warp34 serve --model nchapman/Qwen3.8-27B-W4A16-HGPTQ --tp 2 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 32768 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+cache_config = "TQ4 KV 262K max-model-len on 2x GPU TP=2 MTP-3, 8 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0,1 ./target/release/warp34 serve --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --tp 2 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+
+[[engines]]
+id = "warp34-2gpu-qwen4-35b-dp2-mtp3"
+engine = "warp34"
+version = "unknown"
+gpu_count = 2
+gpu_ids = "unknown"
+parallelism = "dp2"
+cache_config = "TQ4 KV 262K max-model-len on 2x GPU DP=2 MTP-3, 8 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0,1 ./target/release/warp34 serve --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --tp 1 --dp 2 --speculative mtp --mtp-k 3 --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
+
+[[engines]]
+id = "warp34-2gpu-qwen4-35b-dp2-dflash2"
+engine = "warp34"
+version = "unknown"
+gpu_count = 2
+gpu_ids = "unknown"
+parallelism = "dp2"
+speculation = "dflash2"
+cache_config = "TQ4 KV 262K max-model-len on 2x GPU DP=2 DFlash2, 8 workers"
+launch_command = "CUDA_VISIBLE_DEVICES=0,1 ./target/release/warp34 serve --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --tp 1 --dp 2 --speculative dflash2 --draft-model nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ --kv-format tq4 --kv-pages 16384 --max-model-len 262144 --host 127.0.0.1 --port 18834"
 
 [[cases]]
 id = "swe-128k-c4"

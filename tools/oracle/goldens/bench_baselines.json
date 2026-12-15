@@ -805,6 +805,194 @@
         "rtx_3090_ti"
       ]
     },
+    "qwen4_35b_tp1_plain": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": null,
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 167.8,
+          "prefill_tok_per_s": 4039.8,
+          "radix_ttft_speedup_x": 5.09,
+          "scheduler_aggregate_decode_tok_per_s": 551.8
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ]
+    },
+    "qwen4_35b_tp1_mtp_synth": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, MTP-3 synthetic)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "max_active_seqs": 8,
+      "speculative": "mtp",
+      "mtp_k": 3,
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 344.2,
+          "prefill_tok_per_s": 3938.8,
+          "mean_accepted_drafts": 2.97,
+          "radix_ttft_speedup_x": 4.67,
+          "scheduler_aggregate_decode_tok_per_s": 553.0
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp1_dflash2_synth": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, DFlash2 synthetic)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "draft_model": "nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "max_active_seqs": 8,
+      "speculative": "dflash2",
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 600.8,
+          "prefill_tok_per_s": 3580.5,
+          "mean_accepted_drafts": 6.94,
+          "radix_ttft_speedup_x": 4.9,
+          "scheduler_aggregate_decode_tok_per_s": 498.6
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp2_plain": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=2)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 2,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": null,
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 171.9,
+          "prefill_tok_per_s": 3284.0,
+          "radix_ttft_speedup_x": 7.38,
+          "scheduler_aggregate_decode_tok_per_s": 732.4
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ]
+    },
+    "qwen4_35b_tp2_mtp_synth": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=2, MTP-3 synthetic)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 2,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "max_active_seqs": 8,
+      "speculative": "mtp",
+      "mtp_k": 3,
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 319.7,
+          "prefill_tok_per_s": 4531.7,
+          "mean_accepted_drafts": 2.97,
+          "radix_ttft_speedup_x": 4.16,
+          "scheduler_aggregate_decode_tok_per_s": 692.9
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp2_dflash2_synth": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=2, DFlash2 synthetic)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "draft_model": "nchapman/Qwen4-35B-A3B-Dflash2-W4A16-HGPTQ",
+      "tp": 2,
+      "kv_format": "tq4",
+      "stage": "all",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "max_active_seqs": 8,
+      "speculative": "dflash2",
+      "extra_args": [],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 638.2,
+          "prefill_tok_per_s": 4129.9,
+          "mean_accepted_drafts": 6.94,
+          "radix_ttft_speedup_x": 5.01,
+          "scheduler_aggregate_decode_tok_per_s": 603.9
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
     "35b_tp2_plain": {
       "label": "Qwen3.6-35B-A3B MoE (W4A16-HGPTQ, TP=2)",
       "model": "nchapman/Qwen3.6-35B-A3B-W4A16-HGPTQ",
