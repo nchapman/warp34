@@ -1657,9 +1657,8 @@ impl Qwen3_5MtpRank {
                 },
                 "MTP slot V copy",
             )?;
-            let total_pages = self.kv.num_pages.max(1);
+            let (_, _, raw_stride, comp_stride) = KvPool::layer_page_strides(layer);
             if let Some(ref raw_buf) = layer.qsa_raw_k_buf {
-                let raw_stride = raw_buf.len_bytes / total_pages;
                 let r_src = raw_buf.addr() + (src_page_start * raw_stride) as u64;
                 let r_dst = raw_buf.addr() + (dst_page_start * raw_stride) as u64;
                 crate::cuda::check_rc(
@@ -1676,7 +1675,6 @@ impl Qwen3_5MtpRank {
                 )?;
             }
             if let Some(ref comp_buf) = layer.qsa_comp_k_buf {
-                let comp_stride = comp_buf.len_bytes / total_pages;
                 let c_src = comp_buf.addr() + (src_page_start * comp_stride) as u64;
                 let c_dst = comp_buf.addr() + (dst_page_start * comp_stride) as u64;
                 crate::cuda::check_rc(
@@ -1712,22 +1710,17 @@ impl Qwen3_5MtpRank {
         // the idle `target.scratch_arena` in two bulk D2D copies instead.
         if step < pages_to_copy && pages_to_copy > step.saturating_mul(4) {
             let (scratch_ptr, scratch_bytes) = target.scratch_arena.remaining_workspace();
-            let total_pages = self.kv.num_pages.max(1);
             let max_layer_bytes = self
                 .kv
                 .layers
                 .iter()
                 .map(|layer| {
-                    let k = pages_to_copy * (layer.layout.k_page_stride_bytes as usize);
-                    let v = pages_to_copy * (layer.layout.v_page_stride_bytes as usize);
-                    let r = layer
-                        .qsa_raw_k_buf
-                        .as_ref()
-                        .map_or(0, |b| pages_to_copy * (b.len_bytes / total_pages));
-                    let c = layer
-                        .qsa_comp_k_buf
-                        .as_ref()
-                        .map_or(0, |b| pages_to_copy * (b.len_bytes / total_pages));
+                    let (k_stride, v_stride, raw_stride, comp_stride) =
+                        KvPool::layer_page_strides(layer);
+                    let k = pages_to_copy * k_stride;
+                    let v = pages_to_copy * v_stride;
+                    let r = pages_to_copy * raw_stride;
+                    let c = pages_to_copy * comp_stride;
                     k.max(v).max(r).max(c)
                 })
                 .max()
@@ -1766,27 +1759,17 @@ impl Qwen3_5MtpRank {
                         )
                     };
                 for layer in &self.kv.layers {
-                    staged_move(
-                        layer.k_buf.addr(),
-                        layer.layout.k_page_stride_bytes as usize,
-                        "MTP slot K staged copy",
-                    )?;
-                    staged_move(
-                        layer.v_buf.addr(),
-                        layer.layout.v_page_stride_bytes as usize,
-                        "MTP slot V staged copy",
-                    )?;
+                    let (k_stride, v_stride, raw_stride, comp_stride) =
+                        KvPool::layer_page_strides(layer);
+                    staged_move(layer.k_buf.addr(), k_stride, "MTP slot K staged copy")?;
+                    staged_move(layer.v_buf.addr(), v_stride, "MTP slot V staged copy")?;
                     if let Some(ref raw_buf) = layer.qsa_raw_k_buf {
-                        staged_move(
-                            raw_buf.addr(),
-                            raw_buf.len_bytes / total_pages,
-                            "MTP slot QSA raw K staged copy",
-                        )?;
+                        staged_move(raw_buf.addr(), raw_stride, "MTP slot QSA raw K staged copy")?;
                     }
                     if let Some(ref comp_buf) = layer.qsa_comp_k_buf {
                         staged_move(
                             comp_buf.addr(),
-                            comp_buf.len_bytes / total_pages,
+                            comp_stride,
                             "MTP slot QSA comp K staged copy",
                         )?;
                     }

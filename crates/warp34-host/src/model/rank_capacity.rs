@@ -211,7 +211,7 @@ pub const TIERED_MOE_COMPACT_STAGE_RESERVE_SLOTS: usize = 64;
 
 /// Free VRAM threshold (`12 GiB`) below which tiered-MoE ranks select the standard
 /// `512 MiB` scratch arena ([`crate::scheduler::DEFAULT_SCRATCH_ARENA_BYTES`] instead of
-/// `1,056 MiB` [`crate::scheduler::TIERED_MOE_SCRATCH_ARENA_BYTES`]) and `640 MiB` runtime
+/// `880 MiB` [`crate::scheduler::TIERED_MOE_SCRATCH_ARENA_BYTES`]) and `512 MiB` runtime
 /// headroom ([`crate::cuda::EXTREME_LONGCTX_HEADROOM_BYTES`]).
 pub const TIERED_MOE_COMPACT_VRAM_THRESHOLD_BYTES: usize = 12 * 1024 * 1024 * 1024;
 
@@ -245,12 +245,12 @@ pub const TIERED_MOE_TP4_STAGE_RESERVE_SLOTS: usize = 256;
 /// `QSA` workspace buffers, `128K+` MTP KV cache, and CUDA graph capture pools (`>= 512 MiB` free).
 pub const TIERED_MOE_MTP_AND_GRAPH_RESERVE_BYTES: usize = 896 * 1024 * 1024;
 
-/// Fixed post-target VRAM cushion (`128 MiB`) on `TP=1` / `TP=2` in Plain mode (no `MTP`/`DFlash2`)
-/// Metadata + CUDA allocator rounding reserve for `RankTieredMoe` when `DFlash2` is active
-/// (where `dflash_reserve_bytes` replaces `post_pool_moe_reserve` and `StateBundlePool` enforces
-/// a hard `dflash_min_state_slots` floor immediately after `RankTieredMoe::load_for_rank`).
+/// Metadata + CUDA allocator rounding reserve (`384 MiB`) for `RankTieredMoe` when `DFlash2` is
+/// active (where `dflash_reserve_bytes` replaces `post_pool_moe_reserve` and `StateBundlePool`
+/// enforces a hard `dflash_min_state_slots` floor immediately after `RankTieredMoe::load_for_rank`).
 pub const TIERED_MOE_DFLASH_METADATA_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 
+/// Fixed post-target VRAM cushion (`128 MiB`) on `TP=1` / `TP=2` in Plain mode (no `MTP`/`DFlash2`)
 /// for tiered-MoE slot-table metadata and graph capture slack beyond `base_headroom`.
 pub const TIERED_MOE_PLAIN_METADATA_RESERVE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -414,7 +414,7 @@ pub(super) fn select_tiered_moe_stage_capacity_with_bridge(
 }
 
 /// Selects the per-rank transient `scratch_arena` capacity (`336 MiB`, `384 MiB`,
-/// `512 MiB`, `960 MiB`, or `1,056 MiB`) based on model geometry, `tp_size`, estimated weight
+/// `512 MiB`, `880 MiB`, or `960 MiB`) based on model geometry, `tp_size`, estimated weight
 /// footprint, requested KV pages, and any pre-planned LoRA adapter traits.
 pub fn plan_scratch_arena_bytes_with_lora(
     cfg: &ModelConfig,
@@ -424,7 +424,7 @@ pub fn plan_scratch_arena_bytes_with_lora(
     lora: LoraCapacityReserve,
 ) -> usize {
     // Keep LoRA scratch sizing aligned with `attach_lora_adapters`, which requires
-    // 960 MiB (midloop) or 1,056 MiB (non-midloop) regardless of KV page count.
+    // 960 MiB (midloop) or 880 MiB (non-midloop) regardless of KV page count.
     if lora.has_midloop {
         MIDLOOP_LORA_SCRATCH_ARENA_BYTES
     } else if lora.requires_atomic_prefix || lora.device_bytes_per_rank > 0 {
@@ -452,7 +452,7 @@ pub fn plan_scratch_arena_bytes_with_lora(
 }
 
 /// Selects the per-rank transient `scratch_arena` capacity (`336 MiB`, `384 MiB`,
-/// `512 MiB`, or `1,056 MiB`) based on model geometry, `tp_size`, estimated weight
+/// `512 MiB`, or `880 MiB`) based on model geometry, `tp_size`, estimated weight
 /// footprint, and requested KV pages.
 pub fn plan_scratch_arena_bytes(
     cfg: &ModelConfig,
@@ -1286,7 +1286,7 @@ pub(super) fn evaluate_serving_kv_candidate_budget_with_mtp_weights(
         mtp_experts_w4,
         mtp_weight_base_bytes,
         base_headroom,
-        archive_has_vision && auto_fit_mode,
+        archive_has_vision,
     );
     let desired_slots = requested_state_slots.max(min_state_floor);
     let vision_extra = if archive_has_vision {
@@ -1365,7 +1365,10 @@ pub(super) fn evaluate_serving_kv_candidate_budget_with_mtp_weights(
             (0, dflash_reserve_bytes, 0)
         };
     let available_for_pools = post_weight_available.checked_sub(allocated_moe_bytes)?;
-    let vision_headroom = if archive_has_vision && auto_fit_mode {
+    // Keep vision headroom unconditional to match `finalize_runtime_and_pools` (`rank.rs`),
+    // which always reserves `vision_reserve` for vision checkpoints; `auto_fit_mode == false`
+    // relaxes only the `target_min_slots` floor below.
+    let vision_headroom = if archive_has_vision {
         vision_lazy_reserve_bytes(cfg, tp_size).saturating_sub(base_headroom)
     } else {
         0

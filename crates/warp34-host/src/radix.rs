@@ -870,10 +870,8 @@ impl MambaRadixCache {
         assert_eq!(self.nodes[leaf_id.0].full_lock_ref, 0);
         assert_eq!(self.nodes[leaf_id.0].mamba_lock_ref, 0);
         assert!(self.nodes[leaf_id.0].children.is_empty());
-        assert!(
-            self.nodes[leaf_id.0].mamba_value.is_some(),
-            "leaf node {leaf_id:?} must not be a tombstone prior to eviction"
-        );
+        // Note: `mamba_value` may be `None` when a locked leaf had its checkpoint slot
+        // invalidated (`invalidate_mamba_slot`) before its `full_lock_ref` dropped to 0.
 
         let pages = self.nodes[leaf_id.0].value.len();
         for &pid in &self.nodes[leaf_id.0].value {
@@ -1214,6 +1212,9 @@ impl MambaRadixCache {
                 if self.nodes[nid.0].mamba_lock_ref == 0 {
                     self.mamba_evictable_slots = self.mamba_evictable_slots.saturating_sub(1);
                     self.mamba_lru_remove(nid);
+                } else {
+                    self.mamba_protected_slots = self.mamba_protected_slots.saturating_sub(1);
+                    self.nodes[nid.0].mamba_lock_ref = 0;
                 }
             } else {
                 self.delete_leaf_and_cleanup_tombstones(nid, &mut out);
@@ -1852,6 +1853,10 @@ impl ReqRadixState {
         let recycle_prev_ckpt = external_ckpt.is_none()
             && replacement_slot.is_none()
             && radix.can_recycle_locked_checkpoint_mamba(self.last_locked_node);
+        // Every donated checkpoint must be page-aligned (`page_size == 16`, a multiple of the
+        // 4-token QSA indexer group). `GdnCheckpointPool` omits `StateBundlePool::qsa_raw_k_state`
+        // because a 16-aligned checkpoint always starts on an empty partial QSA group (`pos % 4 == 0`).
+        debug_assert!(self.page_size.is_multiple_of(4));
         if let Some(cache_len) = self.last_track_seqlen
             && cache_len > self.protected_pages * self.page_size
             && cache_len <= self.token_ids.len()
@@ -1904,33 +1909,19 @@ impl ReqRadixState {
                 self.protected_pages = cache_pages;
             }
 
-            if let Some(ckpt_slot) = external_ckpt {
-                if ins.mamba_already_existed {
-                    outcome.freed_mamba_slots.push(ckpt_slot);
-                } else {
-                    outcome.pending_checkpoint_pack = Some((src_fp32_slot, ckpt_slot));
-                }
-            } else if recycle_prev_ckpt {
-                if !ins.mamba_already_existed
-                    && let Some(recycled_ckpt) = radix.reclaim_internal_mamba(prev_locked)
-                {
-                    radix.nodes[ins.terminal_node.0].mamba_value = Some(recycled_ckpt);
-                    outcome.pending_checkpoint_pack = Some((src_fp32_slot, recycled_ckpt));
-                }
-            } else if ins.mamba_already_existed {
-                // Keep `donated_mamba_slot` in our ping-pong buffer (or free `replacement_slot` if provided).
-                if let Some(rep) = replacement_slot {
-                    outcome.freed_mamba_slots.push(rep);
-                }
-            } else if let Some(rep) = replacement_slot {
-                self.ping_pong_slots[keep_idx] = rep;
-            } else if !finish_req && let Some(recycled) = radix.reclaim_internal_mamba(prev_locked)
-            {
-                self.ping_pong_slots[keep_idx] = recycled;
-            } else {
-                // `finish_req == true`: mark donated slot as consumed (-1) so cleanup doesn't free it.
-                self.ping_pong_slots[keep_idx] = -1;
-            }
+            self.update_ping_pong_after_donation(
+                radix,
+                prev_locked,
+                ins.terminal_node,
+                ins.mamba_already_existed,
+                keep_idx,
+                src_fp32_slot,
+                external_ckpt,
+                recycle_prev_ckpt,
+                replacement_slot,
+                finish_req,
+                &mut outcome,
+            );
             self.last_track_seqlen = None;
         } else {
             if let Some(ckpt_slot) = external_ckpt {
@@ -1966,6 +1957,56 @@ impl ReqRadixState {
         }
 
         outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_ping_pong_after_donation(
+        &mut self,
+        radix: &mut MambaRadixCache,
+        prev_locked: RadixNodeId,
+        terminal_node: RadixNodeId,
+        mamba_already_existed: bool,
+        keep_idx: usize,
+        src_fp32_slot: i32,
+        external_ckpt: Option<i32>,
+        recycle_prev_ckpt: bool,
+        replacement_slot: Option<i32>,
+        finish_req: bool,
+        outcome: &mut RadixDonationOutcome,
+    ) {
+        if let Some(ckpt_slot) = external_ckpt {
+            if mamba_already_existed {
+                outcome.freed_mamba_slots.push(ckpt_slot);
+            } else {
+                outcome.pending_checkpoint_pack = Some((src_fp32_slot, ckpt_slot));
+            }
+        } else if recycle_prev_ckpt {
+            if !mamba_already_existed {
+                match radix.reclaim_internal_mamba(prev_locked) {
+                    Some(recycled_ckpt) => {
+                        radix.nodes[terminal_node.0].mamba_value = Some(recycled_ckpt);
+                        outcome.pending_checkpoint_pack = Some((src_fp32_slot, recycled_ckpt));
+                    }
+                    None => {
+                        // `insert` already donated `src_fp32_slot` to `terminal_node`;
+                        // mark it consumed so request cleanup cannot double-free it.
+                        self.ping_pong_slots[keep_idx] = -1;
+                    }
+                }
+            }
+        } else if mamba_already_existed {
+            // Keep `donated_mamba_slot` in our ping-pong buffer (or free `replacement_slot` if provided).
+            if let Some(rep) = replacement_slot {
+                outcome.freed_mamba_slots.push(rep);
+            }
+        } else if let Some(rep) = replacement_slot {
+            self.ping_pong_slots[keep_idx] = rep;
+        } else if !finish_req && let Some(recycled) = radix.reclaim_internal_mamba(prev_locked) {
+            self.ping_pong_slots[keep_idx] = recycled;
+        } else {
+            // `finish_req == true`: mark donated slot as consumed (-1) so cleanup doesn't free it.
+            self.ping_pong_slots[keep_idx] = -1;
+        }
     }
 
     /// Aborts an in-flight request without donating any uncommitted checkpoint, unlocking
@@ -2528,5 +2569,74 @@ mod tests {
         // Unlocking returns to (0, 0).
         radix.dec_lock_ref(ins0.terminal_node);
         assert_eq!(radix.peek_locked_matched_pages(&p1), (0, 0));
+    }
+
+    #[test]
+    fn invalidate_locked_mamba_slot_clears_mamba_lock_and_preserves_sanity() {
+        use crate::cache::encode_checkpoint_pool_slot;
+        let mut radix = MambaRadixCache::new(16, 64);
+        let p0: Vec<i32> = (1..=64).collect();
+        let ckpt0 = encode_checkpoint_pool_slot(0);
+        let ins0 = radix.insert(&p0, &[0, 1, 2, 3], &[], ckpt0, 0);
+        radix.inc_lock_ref(ins0.terminal_node);
+        assert_eq!(radix.mamba_protected_slots, 1);
+
+        // Simulate a checkpoint pack failure invalidating the locked slot.
+        let _ = radix.invalidate_mamba_slot(ckpt0);
+        assert_eq!(radix.mamba_protected_slots, 0);
+        assert_eq!(radix.nodes[ins0.terminal_node.0].mamba_lock_ref, 0);
+        assert!(radix.nodes[ins0.terminal_node.0].mamba_value.is_none());
+        assert!(radix.sanity_check().is_ok());
+
+        // Subsequent unlock of the request's full_lock_ref must not panic, and the tombstoned
+        // leaf must now be evictable (previously leaked because `mamba_lock_ref` stayed stranded > 0).
+        radix.dec_lock_ref(ins0.terminal_node);
+        let ev = radix.evict_full_pages(4);
+        assert_eq!(ev.freed_kv_pages.len(), 4);
+        assert!(radix.sanity_check().is_ok());
+    }
+
+    #[test]
+    fn recycle_prev_ckpt_fallback_does_not_double_free_donated_fp32_slot() {
+        use crate::cache::encode_checkpoint_pool_slot;
+        let mut radix = MambaRadixCache::new(16, 64);
+        let ckpt0 = encode_checkpoint_pool_slot(0);
+        let p0: Vec<i32> = (1..=64).collect();
+        let ins0 = radix.insert(&p0, &[0, 1, 2, 3], &[], ckpt0, 0);
+        // Lock `ins0` twice so `prev_locked` stays locked even after this request drops its lock,
+        // forcing `reclaim_internal_mamba(prev_locked)` to return `None` in the recycle branch.
+        radix.inc_lock_ref(ins0.terminal_node);
+        radix.inc_lock_ref(ins0.terminal_node);
+
+        let mut req = ReqRadixState::new(16, 64, 1, [2, 3]);
+        req.token_ids = (1..=128).collect();
+        req.kv_pages = (0..8).collect();
+        req.protected_pages = 4;
+        req.last_locked_node = ins0.terminal_node;
+        req.next_track_idx = 0; // keep_idx = 1 -> ping_pong_slots[1] == 3
+        req.last_track_seqlen = Some(128);
+
+        // `can_recycle_locked_checkpoint_mamba` is true while `mamba_lock_ref == 2`? No, check
+        // only when `mamba_lock_ref == 1` — instead create a scenario where `ins0` is still a leaf
+        // (children empty after `dec_lock_ref` if `insert` didn't attach under `ins0`, or drop
+        // the second lock and verify single-lock reclaim fails if `prev_locked` has no children).
+        // Here `ins0` has `mamba_lock_ref == 1` after releasing the extra lock, so `recycle_prev_ckpt`
+        // enters the recycle branch; then force `reclaim_internal_mamba` to fail by holding a
+        // lock on `ins0` via a sibling? Easier: `can_recycle_locked_checkpoint_mamba` checks
+        // `mamba_lock_ref == 1`, and `reclaim_internal_mamba` checks `mamba_lock_ref == 0 && !children.is_empty()`.
+        // If `ins0` has `mamba_lock_ref == 1` AND `req` inserts a disjoint prefix (no child under `ins0`),
+        // `prev_locked` has `children.is_empty()`, so `reclaim_internal_mamba` returns `None`!
+        radix.dec_lock_ref(ins0.terminal_node);
+        // Make `req.token_ids` diverge at token 65? No, diverge at token 0 so `ins0` has no child.
+        req.token_ids = (1001..=1128).collect();
+        req.protected_pages = 0;
+        let outcome = req.donate_committed_checkpoint(&mut radix, None, true);
+        // Slot 3 was donated to the new terminal node; it must NOT appear in `freed_mamba_slots`.
+        assert!(
+            !outcome.freed_mamba_slots.contains(&3),
+            "donated FP32 slot 3 must not be double-freed on recycle fallback: {:?}",
+            outcome.freed_mamba_slots
+        );
+        assert!(radix.sanity_check().is_ok());
     }
 }

@@ -350,26 +350,29 @@ impl HostKvSwapPool {
     pub fn new(
         device_id: i32,
         layers: &[KvLayerBuffer],
-        total_vram_pages: usize,
+        _total_vram_pages: usize,
         max_pages: usize,
     ) -> Self {
         let slab_pages = max_pages.clamp(1, HOST_KV_SLAB_PAGES);
         let num_slabs = max_pages.div_ceil(slab_pages);
-        let vram_pages = total_vram_pages.max(1);
         let mut layer_plans = Vec::with_capacity(layers.len());
         let mut slab_offset = 0usize;
         let mut page_bundle_bytes = 0usize;
         for layer in layers {
             let k_page_stride = layer.layout.k_page_stride_bytes as usize;
             let v_page_stride = layer.layout.v_page_stride_bytes as usize;
-            let raw_page_stride = layer
-                .qsa_raw_k_buf
-                .as_ref()
-                .map_or(0, |b| b.len_bytes / vram_pages);
-            let comp_page_stride = layer
-                .qsa_comp_k_buf
-                .as_ref()
-                .map_or(0, |b| b.len_bytes / vram_pages);
+            // Use the physical per-page strides recorded at allocation time; they remain
+            // invariant across `KvPool::truncate_pages` (unlike `len_bytes / num_pages`).
+            let raw_page_stride = if layer.qsa_raw_k_buf.is_some() {
+                layer.qsa_raw_k_page_stride
+            } else {
+                0
+            };
+            let comp_page_stride = if layer.qsa_comp_k_buf.is_some() {
+                layer.qsa_comp_k_page_stride
+            } else {
+                0
+            };
             let slab_k_offset = slab_offset;
             slab_offset += slab_pages * k_page_stride;
             let slab_v_offset = slab_offset;
@@ -596,94 +599,104 @@ impl HostKvSwapPool {
             }
         }
 
-        CudaDevice {
-            device_id: self.device_id,
-        }
-        .make_current()?;
+        let copy_res: Result<()> = (|| {
+            CudaDevice {
+                device_id: self.device_id,
+            }
+            .make_current()?;
 
-        for (layer, plan) in layers.iter().zip(self.layer_plans.iter()) {
-            for run in &runs {
-                let slab_ptr = self.slabs[run.slab_idx]
-                    .as_mut()
-                    .expect("slab allocated")
-                    .host_mut_ptr();
-                if plan.k_page_stride > 0 {
-                    let bytes = run.run_len * plan.k_page_stride;
-                    let src = layer.k_buf.addr() + (run.vram_start * plan.k_page_stride) as u64;
-                    let off = plan.slab_k_offset + run.slab_page_start * plan.k_page_stride;
-                    check_rc(
-                        // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
-                        // are bounds-checked within `total_vram_pages` and `slab_pages`.
-                        unsafe {
-                            ffi::warp34_memcpy_d2h_async(
-                                slab_ptr.add(off) as *mut c_void,
-                                src as *const c_void,
-                                bytes,
-                                stream.handle,
-                            )
-                        },
-                        "HostKvSwapPool swap_out K D2H",
-                    )?;
-                }
-                if plan.v_page_stride > 0 {
-                    let bytes = run.run_len * plan.v_page_stride;
-                    let src = layer.v_buf.addr() + (run.vram_start * plan.v_page_stride) as u64;
-                    let off = plan.slab_v_offset + run.slab_page_start * plan.v_page_stride;
-                    check_rc(
-                        // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
-                        // are bounds-checked within `total_vram_pages` and `slab_pages`.
-                        unsafe {
-                            ffi::warp34_memcpy_d2h_async(
-                                slab_ptr.add(off) as *mut c_void,
-                                src as *const c_void,
-                                bytes,
-                                stream.handle,
-                            )
-                        },
-                        "HostKvSwapPool swap_out V D2H",
-                    )?;
-                }
-                if plan.raw_page_stride > 0
-                    && let Some(raw_buf) = &layer.qsa_raw_k_buf
-                {
-                    let bytes = run.run_len * plan.raw_page_stride;
-                    let src = raw_buf.addr() + (run.vram_start * plan.raw_page_stride) as u64;
-                    let off = plan.slab_raw_offset + run.slab_page_start * plan.raw_page_stride;
-                    check_rc(
-                        // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
-                        // are bounds-checked within `total_vram_pages` and `slab_pages`.
-                        unsafe {
-                            ffi::warp34_memcpy_d2h_async(
-                                slab_ptr.add(off) as *mut c_void,
-                                src as *const c_void,
-                                bytes,
-                                stream.handle,
-                            )
-                        },
-                        "HostKvSwapPool swap_out qsa_raw_k D2H",
-                    )?;
-                }
-                if plan.comp_page_stride > 0
-                    && let Some(comp_buf) = &layer.qsa_comp_k_buf
-                {
-                    let bytes = run.run_len * plan.comp_page_stride;
-                    let src = comp_buf.addr() + (run.vram_start * plan.comp_page_stride) as u64;
-                    let off = plan.slab_comp_offset + run.slab_page_start * plan.comp_page_stride;
-                    check_rc(
-                        // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
-                        // are bounds-checked within `total_vram_pages` and `slab_pages`.
-                        unsafe {
-                            ffi::warp34_memcpy_d2h_async(
-                                slab_ptr.add(off) as *mut c_void,
-                                src as *const c_void,
-                                bytes,
-                                stream.handle,
-                            )
-                        },
-                        "HostKvSwapPool swap_out qsa_comp_k D2H",
-                    )?;
+            for (layer, plan) in layers.iter().zip(self.layer_plans.iter()) {
+                for run in &runs {
+                    let slab_ptr = self.slabs[run.slab_idx]
+                        .as_mut()
+                        .expect("slab allocated")
+                        .host_mut_ptr();
+                    if plan.k_page_stride > 0 {
+                        let bytes = run.run_len * plan.k_page_stride;
+                        let src = layer.k_buf.addr() + (run.vram_start * plan.k_page_stride) as u64;
+                        let off = plan.slab_k_offset + run.slab_page_start * plan.k_page_stride;
+                        check_rc(
+                            // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
+                            // are bounds-checked within `total_vram_pages` and `slab_pages`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2h_async(
+                                    slab_ptr.add(off) as *mut c_void,
+                                    src as *const c_void,
+                                    bytes,
+                                    stream.handle,
+                                )
+                            },
+                            "HostKvSwapPool swap_out K D2H",
+                        )?;
+                    }
+                    if plan.v_page_stride > 0 {
+                        let bytes = run.run_len * plan.v_page_stride;
+                        let src = layer.v_buf.addr() + (run.vram_start * plan.v_page_stride) as u64;
+                        let off = plan.slab_v_offset + run.slab_page_start * plan.v_page_stride;
+                        check_rc(
+                            // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
+                            // are bounds-checked within `total_vram_pages` and `slab_pages`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2h_async(
+                                    slab_ptr.add(off) as *mut c_void,
+                                    src as *const c_void,
+                                    bytes,
+                                    stream.handle,
+                                )
+                            },
+                            "HostKvSwapPool swap_out V D2H",
+                        )?;
+                    }
+                    if plan.raw_page_stride > 0
+                        && let Some(raw_buf) = &layer.qsa_raw_k_buf
+                    {
+                        let bytes = run.run_len * plan.raw_page_stride;
+                        let src = raw_buf.addr() + (run.vram_start * plan.raw_page_stride) as u64;
+                        let off = plan.slab_raw_offset + run.slab_page_start * plan.raw_page_stride;
+                        check_rc(
+                            // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
+                            // are bounds-checked within `total_vram_pages` and `slab_pages`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2h_async(
+                                    slab_ptr.add(off) as *mut c_void,
+                                    src as *const c_void,
+                                    bytes,
+                                    stream.handle,
+                                )
+                            },
+                            "HostKvSwapPool swap_out qsa_raw_k D2H",
+                        )?;
+                    }
+                    if plan.comp_page_stride > 0
+                        && let Some(comp_buf) = &layer.qsa_comp_k_buf
+                    {
+                        let bytes = run.run_len * plan.comp_page_stride;
+                        let src = comp_buf.addr() + (run.vram_start * plan.comp_page_stride) as u64;
+                        let off =
+                            plan.slab_comp_offset + run.slab_page_start * plan.comp_page_stride;
+                        check_rc(
+                            // SAFETY: `slab_ptr` holds `slab_bytes` host memory; `src` and `off`
+                            // are bounds-checked within `total_vram_pages` and `slab_pages`.
+                            unsafe {
+                                ffi::warp34_memcpy_d2h_async(
+                                    slab_ptr.add(off) as *mut c_void,
+                                    src as *const c_void,
+                                    bytes,
+                                    stream.handle,
+                                )
+                            },
+                            "HostKvSwapPool swap_out qsa_comp_k D2H",
+                        )?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            for allocated in host_pages {
+                self.free_host_page(allocated);
+            }
+            return Err(e);
         }
 
         self.swap_out_pages += vram_pages.len() as u64;
@@ -1077,6 +1090,70 @@ mod tests {
             stream.synchronize().unwrap();
             assert_eq!(&kh[4 * ks..7 * ks], expected_k[li].as_slice());
             assert_eq!(&vh[4 * vs..7 * vs], expected_v[li].as_slice());
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn kv_pool_host_swap_qsa_comp_roundtrips_after_truncate_pages() {
+        use crate::cache::{KvFormatPolicy, KvPool};
+        let stream = CudaStream::new(0).expect("stream");
+        let mut pool = KvPool::new_target_full_attn(0, &[3, 7], 2, 256, 16, 8, KvFormatPolicy::Tq4)
+            .expect("KvPool");
+        pool.init_qsa_comp_cache(128, 4).expect("qsa comp cache");
+        pool.enable_host_swap(16);
+        let expected_bundle = pool.page_bundle_bytes();
+        // Truncate logical page count (as in uneven TP rank alignment) without resizing buffers.
+        pool.truncate_pages(4);
+        assert_eq!(pool.page_bundle_bytes(), expected_bundle);
+        assert_eq!(
+            pool.host_swap.as_ref().unwrap().page_bundle_bytes,
+            expected_bundle
+        );
+
+        let p0 = pool.alloc_page().unwrap();
+        let p1 = pool.alloc_page().unwrap();
+        assert_eq!([p0, p1], [0, 1]);
+
+        let mut expected_comp = Vec::new();
+        for (li, layer) in pool.layers.iter().enumerate() {
+            let cs = layer.qsa_comp_k_page_stride;
+            assert!(cs > 0);
+            let comp_buf = layer.qsa_comp_k_buf.as_ref().unwrap();
+            let mut ch = vec![0u8; comp_buf.len_bytes];
+            for p in 0..2 {
+                for b in 0..cs {
+                    ch[p * cs + b] = ((li * 41 + p * 83 + b * 13 + 7) & 0xff) as u8;
+                }
+            }
+            comp_buf.copy_from_host(&ch, &stream).unwrap();
+            expected_comp.push(ch[..2 * cs].to_vec());
+        }
+
+        let host_pids = pool.swap_out_pages_to_host(&[0, 1], &stream).unwrap();
+        for layer in &pool.layers {
+            layer
+                .qsa_comp_k_buf
+                .as_ref()
+                .unwrap()
+                .zero_async(&stream)
+                .unwrap();
+        }
+        let _ = pool.alloc_page().unwrap();
+        let _ = pool.alloc_page().unwrap();
+        let dst_vram = [pool.alloc_page().unwrap(), pool.alloc_page().unwrap()];
+        assert_eq!(dst_vram, [2, 3]);
+        pool.swap_in_pages_from_host(&host_pids, &dst_vram, true, &stream)
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        for (li, layer) in pool.layers.iter().enumerate() {
+            let cs = layer.qsa_comp_k_page_stride;
+            let comp_buf = layer.qsa_comp_k_buf.as_ref().unwrap();
+            let mut ch = vec![0u8; comp_buf.len_bytes];
+            comp_buf.copy_to_host(&mut ch, &stream).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(&ch[2 * cs..4 * cs], expected_comp[li].as_slice());
         }
     }
 }

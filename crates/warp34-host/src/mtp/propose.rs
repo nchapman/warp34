@@ -771,7 +771,7 @@ impl Qwen3_5MtpRank {
             return self.collect_propose_host(target, k);
         }
         self.prepare_propose_graph_inputs_async(target, anchor, target_hidden, k)?;
-        let step0_group = self.len / 4;
+        let step0_group = self.len / target.cfg.indexer_compress_ratio.max(1);
         let meta_base = self.graph_io.meta_dev.addr();
         let out_ids_base = self.graph_io.out_ids_dev.addr();
         for step in 0..k {
@@ -1373,7 +1373,9 @@ impl Qwen3_5MtpRank {
             "warp34_kv_cache_write_strided (MTP)",
         )?;
         let reuse_step0_topk = self.qsa.as_ref().is_some_and(|helpers| {
-            helpers.skip_topk && num_tokens == 1 && self.len / 4 == helpers.step0_page_idx
+            helpers.skip_topk
+                && num_tokens == 1
+                && self.len / t.cfg.indexer_compress_ratio.max(1) == helpers.step0_page_idx
         });
         let select_k_blocks =
             (t.cfg.indexer_budget / t.cfg.indexer_compress_ratio.max(1)).clamp(1, 512) + 1;

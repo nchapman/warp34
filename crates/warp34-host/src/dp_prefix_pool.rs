@@ -35,6 +35,9 @@ pub struct SharedPrefixEntry {
     pub token_ids: Vec<i32>,
     pub num_pages: usize,
     pub kv_ranks: Vec<Vec<u8>>,
+    /// Optional per-TP-rank `KvPool::layout_fingerprint()` stamps; when non-empty, hydration
+    /// verifies an exact layout match before importing raw KV page blobs.
+    pub kv_layout_fingerprints: Vec<u64>,
     pub ckpt_ranks: Vec<SharedGdnCheckpoint>,
     /// Optional speculative proposer prefix memo (`MTP` / `DFlash2` hidden features in host RAM).
     pub proposer_features: Option<Vec<u8>>,
@@ -61,11 +64,17 @@ impl SharedPrefixEntry {
             token_ids,
             num_pages,
             kv_ranks,
+            kv_layout_fingerprints: Vec::new(),
             ckpt_ranks,
             proposer_features,
             total_bytes: kv_bytes + ckpt_bytes + feat_bytes + token_bytes,
             source_dp_rank,
         }
+    }
+
+    pub fn with_kv_layout_fingerprints(mut self, fingerprints: Vec<u64>) -> Self {
+        self.kv_layout_fingerprints = fingerprints;
+        self
     }
 }
 

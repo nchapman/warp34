@@ -440,6 +440,35 @@ impl KvPool {
             .sum()
     }
 
+    /// Order-sensitive 64-bit FNV-1a fingerprint of this pool's per-layer KV format, transform,
+    /// head/block geometry, and physical page strides (including QSA indexer caches).
+    /// Used by DP L2 hydration to reject equal-byte-length but layout-incompatible blobs
+    /// (for example `fp16` vs `bf16` or mismatched QSA modes).
+    pub fn layout_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.layers.len() as u64);
+        for l in &self.layers {
+            mix(l.layout.layer_id as u64);
+            mix(l.layout.namespace_id as u64);
+            mix(l.layout.local_kv_heads as u64);
+            mix(l.layout.head_dim as u64);
+            mix(l.layout.block_size as u64);
+            mix(l.layout.k_format as u64);
+            mix(l.layout.v_format as u64);
+            mix(l.layout.k_transform as u64);
+            mix(l.layout.v_transform as u64);
+            mix(l.layout.k_page_stride_bytes);
+            mix(l.layout.v_page_stride_bytes);
+            mix(l.qsa_raw_k_page_stride as u64);
+            mix(l.qsa_comp_k_page_stride as u64);
+        }
+        h
+    }
+
     /// Enables lazy-allocated L2 Host-RAM virtual memory swap capacity (`max_host_pages` pages).
     pub fn enable_host_swap(&mut self, max_host_pages: usize) {
         self.host_swap = (max_host_pages > 0 && !self.layers.is_empty()).then(|| {
@@ -1230,12 +1259,14 @@ impl StateBundlePool {
     }
 
     pub fn free_slot(&mut self, slot: i32) {
-        self.free_slots.push(slot);
+        if slot >= 0 && (slot as usize) < self.total_slots && !self.free_slots.contains(&slot) {
+            self.free_slots.push(slot);
+        }
     }
 
     pub fn free_slots(&mut self, slots: &[i32]) {
         for &s in slots {
-            self.free_slots.push(s);
+            self.free_slot(s);
         }
     }
 
@@ -1382,6 +1413,26 @@ mod tests {
             true,
         );
         assert_eq!(tq4_sm89_bytes, 4 * 8 * 528 + 12 * 8 * 264); // 42,240 bytes/tok (~3.10x)
+
+        // Degenerate Tq4 (num_full <= 4): every layer resolves to the 8-bit boundary format.
+        for num_full in [0usize, 1, 4] {
+            let b_sm86 =
+                KvFormatPolicy::Tq4.bytes_per_token_with_fp8(num_full, kv_heads, head_dim, false);
+            let b_sm89 =
+                KvFormatPolicy::Tq4.bytes_per_token_with_fp8(num_full, kv_heads, head_dim, true);
+            assert_eq!(b_sm86, num_full * kv_heads * 544);
+            assert_eq!(b_sm89, num_full * kv_heads * 528);
+            for ord in 0..num_full {
+                assert_eq!(
+                    KvFormatPolicy::Tq4.resolve_layer_with_fp8(ord, num_full, false),
+                    KvFormatPolicy::Q8_0.resolve_layer_with_fp8(ord, num_full, false)
+                );
+                assert_eq!(
+                    KvFormatPolicy::Tq4.resolve_layer_with_fp8(ord, num_full, true),
+                    KvFormatPolicy::Fp8.resolve_layer_with_fp8(ord, num_full, true)
+                );
+            }
+        }
     }
 
     #[test]

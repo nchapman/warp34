@@ -1743,6 +1743,8 @@ fn bench_and_profile_diff_cli_validation_and_forwarding() {
         post_load_free_vram_bytes: 467 * 1024 * 1024,
         kv_policy: KvFormatPolicy::Tq4All,
         supports_fp8_kv: false,
+        kv_head_dim: 256,
+        kv_has_tq4_layers: true,
         kv_compression_ratio: 3.88,
         kv_policy_explicit: false,
         kv_policy_auto_adjusted: true,
@@ -1831,6 +1833,8 @@ fn serve_boot_banner_formats_lora_and_tq4_tail_variants() {
         post_load_free_vram_bytes: 1024 * 1024 * 1024,
         kv_policy: KvFormatPolicy::Tq4,
         supports_fp8_kv: false,
+        kv_head_dim: 256,
+        kv_has_tq4_layers: true,
         kv_compression_ratio: 2.53,
         kv_policy_explicit: false,
         kv_policy_auto_adjusted: false,
@@ -1886,11 +1890,23 @@ fn serve_boot_banner_formats_lora_and_tq4_tail_variants() {
 
     summary.kv_policy = KvFormatPolicy::Fp16;
     summary.kv_policy_auto_adjusted = true;
+    summary.kv_head_dim = 128;
     let banner_fp16_fallback = super::commands::format_serve_boot_banner(&summary);
     assert!(
         banner_fp16_fallback
-            .contains("fp16 (1.00x, 512B/row) [auto: fp16 fallback for non-256 head_dim]")
+            .contains("fp16 (1.00x, 256B/row) [auto: fp16 fallback for non-256 head_dim]")
     );
+
+    summary.kv_policy = KvFormatPolicy::Tq4;
+    summary.kv_policy_auto_adjusted = false;
+    summary.kv_has_tq4_layers = false;
+    summary.kv_compression_ratio = 1.94;
+    let banner_tq4_all_boundary_fp8 = super::commands::format_serve_boot_banner(&summary);
+    assert!(banner_tq4_all_boundary_fp8.contains("tq4 (1.94x, all-boundary FP8) [auto]"));
+    summary.supports_fp8_kv = false;
+    summary.kv_compression_ratio = 1.88;
+    let banner_tq4_all_boundary_q8 = super::commands::format_serve_boot_banner(&summary);
+    assert!(banner_tq4_all_boundary_q8.contains("tq4 (1.88x, all-boundary Q8_0) [auto]"));
 }
 
 #[cfg(feature = "cuda")]

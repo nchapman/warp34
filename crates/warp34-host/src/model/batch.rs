@@ -685,6 +685,11 @@ impl Qwen3_5Engine {
                 ckpt_ranks.push(c);
             }
         }
+        let kv_layout_fingerprints: Vec<u64> = self
+            .ranks
+            .iter()
+            .map(|r| r.kv_pool.layout_fingerprint())
+            .collect();
         let entry = crate::dp_prefix_pool::SharedPrefixEntry::new(
             lora_id,
             prefix_tokens.to_vec(),
@@ -693,7 +698,8 @@ impl Qwen3_5Engine {
             ckpt_ranks,
             proposer_features,
             self.dp_rank,
-        );
+        )
+        .with_kv_layout_fingerprints(kv_layout_fingerprints);
         let _ = pool.insert(entry);
     }
 
@@ -733,6 +739,16 @@ impl Qwen3_5Engine {
         let entry = pool.lookup_longest_match(lora_id, raw_radix_tokens, min_tokens)?;
         if entry.kv_ranks.len() != self.ranks.len()
             || entry.ckpt_ranks.len() != if has_ckpt_ranks { self.ranks.len() } else { 0 }
+        {
+            return None;
+        }
+        if !entry.kv_layout_fingerprints.is_empty()
+            && (entry.kv_layout_fingerprints.len() != self.ranks.len()
+                || entry
+                    .kv_layout_fingerprints
+                    .iter()
+                    .zip(self.ranks.iter())
+                    .any(|(&fp, r)| fp != r.kv_pool.layout_fingerprint()))
         {
             return None;
         }

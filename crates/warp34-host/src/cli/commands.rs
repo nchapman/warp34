@@ -655,7 +655,7 @@ pub(crate) fn run_bench(
             .iter()
             .map(|l| {
                 (l.layout.k_token_stride_bytes as usize + l.layout.v_token_stride_bytes as usize)
-                    * engine.cfg.num_key_value_heads
+                    * l.layout.local_kv_heads as usize
             })
             .sum();
         decode_summary = serde_json::json!({
@@ -1161,6 +1161,8 @@ pub(crate) struct ServeBootSummary {
     pub(crate) post_load_free_vram_bytes: usize,
     pub(crate) kv_policy: KvFormatPolicy,
     pub(crate) supports_fp8_kv: bool,
+    pub(crate) kv_head_dim: usize,
+    pub(crate) kv_has_tq4_layers: bool,
     pub(crate) kv_compression_ratio: f64,
     pub(crate) kv_policy_explicit: bool,
     pub(crate) kv_policy_auto_adjusted: bool,
@@ -1291,23 +1293,29 @@ pub(crate) fn format_serve_boot_banner(s: &ServeBootSummary) -> String {
     let gib = 1024.0 * 1024.0 * 1024.0;
     let mib = 1024.0 * 1024.0;
     let kv_desc = match s.kv_policy {
-        KvFormatPolicy::Tq4 if s.supports_fp8_kv => {
+        KvFormatPolicy::Tq4 if s.kv_has_tq4_layers && s.supports_fp8_kv => {
             format!(
                 "tq4 ({:.2}x, rotated TQ4 + FP8 tail)",
                 s.kv_compression_ratio
             )
         }
-        KvFormatPolicy::Tq4 => {
+        KvFormatPolicy::Tq4 if s.kv_has_tq4_layers => {
             format!(
                 "tq4 ({:.2}x, rotated TQ4 + Q8_0 tail)",
                 s.kv_compression_ratio
             )
         }
+        KvFormatPolicy::Tq4 if s.supports_fp8_kv => {
+            format!("tq4 ({:.2}x, all-boundary FP8)", s.kv_compression_ratio)
+        }
+        KvFormatPolicy::Tq4 => {
+            format!("tq4 ({:.2}x, all-boundary Q8_0)", s.kv_compression_ratio)
+        }
         KvFormatPolicy::Tq4All => "tq4_all (3.88x, 132B/row TQ4 all attention layers)".to_string(),
         KvFormatPolicy::Fp8 => "fp8 (1.94x, 264B/row hardware E4M3)".to_string(),
         KvFormatPolicy::Q8_0 => "q8_0 (1.88x, 272B/row)".to_string(),
-        KvFormatPolicy::Fp16 => "fp16 (1.00x, 512B/row)".to_string(),
-        KvFormatPolicy::Bf16 => "bf16 (1.00x, 512B/row)".to_string(),
+        KvFormatPolicy::Fp16 => format!("fp16 (1.00x, {}B/row)", s.kv_head_dim.saturating_mul(2)),
+        KvFormatPolicy::Bf16 => format!("bf16 (1.00x, {}B/row)", s.kv_head_dim.saturating_mul(2)),
     };
     let kv_mode_tag = match (s.kv_policy, s.kv_policy_auto_adjusted, s.kv_policy_explicit) {
         (KvFormatPolicy::Fp16, true, _) => "[auto: fp16 fallback for non-256 head_dim]",
@@ -1780,6 +1788,12 @@ pub(crate) fn run_serve(
                             post_load_free_vram_bytes: post_free,
                             kv_policy: selected_kv_policy,
                             supports_fp8_kv: supports_fp8,
+                            kv_head_dim: engine.cfg.head_dim,
+                            kv_has_tq4_layers: r0.kv_pool.layers.iter().any(|l| {
+                                l.layout.k_format == warp34_kernels::ffi::WARP34_KV_FORMAT_TQ4
+                                    || l.layout.v_format
+                                        == warp34_kernels::ffi::WARP34_KV_FORMAT_TQ4
+                            }),
                             kv_compression_ratio,
                             kv_policy_explicit: explicit_kv_format,
                             kv_policy_auto_adjusted: fit.is_some_and(|f| f.kv_policy_auto_adjusted),
