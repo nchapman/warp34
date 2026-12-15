@@ -490,7 +490,7 @@ fn run_single_vision_prefill(
             None
         }
     });
-    release(engine, out);
+    release(engine, &mut sched.radix, out);
     if slice.is_final_prefill_chunk
         && engine.dp_prefix_pool.is_some()
         && let Some(seq) = sched.active.iter().find(|seq| seq.req_id == id)
@@ -773,7 +773,7 @@ pub(super) fn step_plain(
             }
         });
         let donated_node = out.as_ref().and_then(|o| o.donated_node);
-        release(engine, out);
+        release(engine, &mut sched.radix, out);
         if s.is_prefill_chunk
             && engine.dp_prefix_pool.is_some()
             && let Some(seq) = sched.active.iter().find(|seq| seq.req_id == s.req_id)
@@ -911,10 +911,11 @@ fn run_pipelined_decode_burst(
         let max_seq_next = max_seq_cur + 1;
         let max_pages = engine.ranks[0].kv_pool.num_pages;
         let max_blocks = engine.ranks[0].batched_decode_io.max_blocks_per_req;
+        let uses_qsa = engine.cfg.uses_qsa();
         let can_overlap_next = !shutdown.load(Ordering::Acquire)
             && receiver.is_empty()
             && sched.waiting.is_empty()
-            && ((max_seq_next > 1024) == (max_seq_cur > 1024))
+            && (uses_qsa || (max_seq_next > 1024) == (max_seq_cur > 1024))
             && slices_cur.iter().all(|s| {
                 let r = &requests[&s.req_id];
                 let seq = sched
@@ -1082,12 +1083,13 @@ fn run_pipelined_decode_burst(
 
         if any_stopped {
             let next_has_hidden = ticket_next.has_hidden;
+            let mut release_ctx = (&mut *engine, &mut sched.radix);
             let out_next = wait_and_release_deferred(
-                engine,
-                |engine| engine.wait_pipelined_decode_step(ticket_next),
-                Qwen3_5Engine::abort_pipelined_decode,
+                &mut release_ctx,
+                |(engine, _)| engine.wait_pipelined_decode_step(ticket_next),
+                |(engine, _)| engine.abort_pipelined_decode(),
                 deferred_releases,
-                release,
+                |(engine, radix), outcome| release(engine, radix, outcome),
             )
             .map_err(WorkerError::Cuda)?;
             for (req_id, err) in deferred_failures {
@@ -1128,7 +1130,7 @@ fn run_pipelined_decode_burst(
         }
 
         for outcome in deferred_releases {
-            release(engine, outcome);
+            release(engine, &mut sched.radix, outcome);
         }
         for (i, sn) in slices_next.iter_mut().enumerate() {
             sn.query_tokens[0] = emitted_ids[i].unwrap();
@@ -1214,7 +1216,7 @@ fn commit_pipelined_step(
         let out = sched.commit_slice_with_radix(s, Some(id), |radix| {
             engine.alloc_checkpoint_slot_from(radix)
         });
-        release(engine, out);
+        release(engine, &mut sched.radix, out);
         if sched
             .active
             .iter()

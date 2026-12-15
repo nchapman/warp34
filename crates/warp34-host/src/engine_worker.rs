@@ -1167,9 +1167,13 @@ fn publish_pools(
     });
 }
 
-fn release(engine: &mut Qwen3_5Engine, donation: Option<crate::radix::RadixDonationOutcome>) {
+fn release(
+    engine: &mut Qwen3_5Engine,
+    radix: &mut crate::radix::MambaRadixCache,
+    donation: Option<crate::radix::RadixDonationOutcome>,
+) {
     if let Some(d) = donation
-        && let Err(e) = engine.apply_radix_donation(&d)
+        && let Err(e) = engine.apply_radix_donation_with_radix(radix, &d)
     {
         eprintln!("warning: failed to pack GDN checkpoint during radix donation: {e}");
     }
@@ -1205,7 +1209,7 @@ fn finish_early_with_proposer(
         sched.finish_request_early(req_id)
     };
     let donated_node = out.as_ref().and_then(|o| o.donated_node);
-    release(engine, out);
+    release(engine, &mut sched.radix, out);
     if let (Some((lora_id, radix_tokens)), Some(node_id)) = (publish_info, donated_node)
         && let Some((num_tokens, _, _)) = sched.radix.node_kv_pages_and_mamba(node_id)
         && num_tokens <= radix_tokens.len()

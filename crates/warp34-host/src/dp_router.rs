@@ -38,7 +38,7 @@ const IDLE_CONTINUATION_MIN_MATCH_RATIO: f64 = 0.65;
 /// workers when multiple workers are idle.
 const SHALLOW_HARNESS_MAX_TOKENS: usize = 2048;
 /// Maximum concurrent sequences stacked onto a busy worker while another worker is completely
-/// idle (`4` = `MAX_MTP_BATCH_SLOTS`, avoiding pushing a speculative worker into 1-tok/step plain decode).
+/// idle (`4` = `MAX_MOE_SPEC_BATCH_SLOTS`, avoiding pushing a speculative MoE worker into 1-tok/step plain decode).
 const IDLE_SPREAD_MAX_BUSY_STACK: usize = 4;
 /// Minimum unique prefix-match advantage (tokens) required to award a non-zero prefix bonus.
 const MIN_PREFIX_BONUS_DELTA_TOKENS: usize = 256;

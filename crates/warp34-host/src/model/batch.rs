@@ -1319,7 +1319,11 @@ impl Qwen3_5Engine {
                     r.bind_graph_lora_mode(lora_mode, r.batched_decode_io.token_lora_ids_ptr());
                     let (logits_ptr, graph) = r
                         .find_batched_decode_graph(bucket_b, long_ctx, sample_mode, lora_mode)
-                        .unwrap();
+                        .ok_or_else(|| {
+                            loader_err(
+                                "batched decode graph missing after ensure_batched_decode_graph",
+                            )
+                        })?;
                     graph.launch(&r.stream)?;
                     r.mark_tiered_moe_device_lru_dirty();
                     r.speculative_logits_rows = if r.has_spec_logits_capacity(bucket_b) {
@@ -1469,7 +1473,9 @@ impl Qwen3_5Engine {
         r0.bind_graph_lora_mode(lora_mode, r0.batched_decode_io.token_lora_ids_ptr());
         let (logits_ptr, graph) = r0
             .find_batched_decode_graph(bucket_b, long_ctx, sample_mode, lora_mode)
-            .unwrap();
+            .ok_or_else(|| {
+                loader_err("batched decode graph missing after ensure_batched_decode_graph")
+            })?;
         graph.launch(&r0.stream)?;
         r0.mark_tiered_moe_device_lru_dirty();
         r0.speculative_logits_rows = if r0.has_spec_logits_capacity(bucket_b) {
@@ -1980,7 +1986,7 @@ impl Qwen3_5Engine {
                 }
                 max_seq_after = max_seq_after.max(seq_after);
             }
-            let long_ctx = max_seq_after > 1024;
+            let long_ctx = !self.cfg.uses_qsa() && max_seq_after > 1024;
             // Failed preparation/capture has not run a forward pass. Surface the error
             // without disabling unrelated graph families or replaying mutable state.
             return self.step_batched_decode_graph(

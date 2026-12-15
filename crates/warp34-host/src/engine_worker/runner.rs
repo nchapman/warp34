@@ -186,7 +186,8 @@ pub(super) fn run_loop(
     std::mem::swap(&mut engine.radix, &mut sched.radix);
     let ids: Vec<_> = requests.keys().copied().collect();
     for id in &ids {
-        release(engine, sched.cancel_request(*id));
+        let cancelled = sched.cancel_request(*id);
+        release(engine, &mut sched.radix, cancelled);
     }
     if let Some(p) = &mut engine.speculative {
         p.clear_plain_memos();
@@ -309,7 +310,8 @@ fn cancel_requests(
         if let Some(p) = engine.speculative.as_mut() {
             p.finish_plain_memo(id);
         }
-        release(engine, sched.cancel_request(id));
+        let cancelled = sched.cancel_request(id);
+        release(engine, &mut sched.radix, cancelled);
         if let Some(mut r) = requests.remove(&id)
             && let Some(tap) = r.decision_tap.take()
         {
@@ -339,6 +341,7 @@ fn is_waiting_mtp_batch_eligible<T>(
     req: &Request,
 ) -> bool {
     !w.custom_prefill
+        && w.prefix_bidir_len.is_none()
         && is_batched_mtp_eligible(req)
         && proposer.fits_free_mtp_batch_slot(active, w.prompt_tokens.len())
 }
@@ -640,7 +643,8 @@ fn admit_into_mtp_batch_slots(
                 let _ = proposer.reset_mtp_batch_slot(slot_idx);
                 let r = requests.remove(&id).unwrap();
                 notify_request_error(r, WorkerError::Cuda(e));
-                release(engine, sched.cancel_request(id));
+                let cancelled = sched.cancel_request(id);
+                release(engine, &mut sched.radix, cancelled);
             }
         }
     }
@@ -1072,7 +1076,10 @@ fn try_promote_plain_active_to_mtp_batch(
     let slot_limit =
         effective_spec_batch_limit(sched.cfg.max_num_seqs, &proposer, engine.cfg.num_experts);
     let active_count = sched.active.len();
-    if active_count == 0 || active_count > slot_limit {
+    // Re-check offered load against the post-adapt *effective* slot limit so a saturated
+    // draft pool (which could not expand) does not re-promote and starve a waiting request
+    // in a yield/re-promote oscillation loop.
+    if !promotion_fits_offered_load(active_count, sched.waiting.len(), slot_limit) {
         engine.speculative = Some(proposer);
         return;
     }
@@ -1080,6 +1087,7 @@ fn try_promote_plain_active_to_mtp_batch(
     // immediately force a yield back to `step_plain`.
     if let Some(w0) = sched.waiting.front()
         && (w0.custom_prefill
+            || w0.prefix_bidir_len.is_some()
             || !is_batched_mtp_eligible(&requests[&w0.req_id])
             || waiting_needs_plain_for_unwarmed_long_radix(engine, &proposer, &mut sched.radix, w0))
     {
@@ -1296,7 +1304,8 @@ fn admit_single_speculative_request(
             Err(e) => {
                 let r = requests.remove(&id).unwrap();
                 notify_request_error(r, WorkerError::Cuda(e));
-                release(engine, sched.cancel_request(id));
+                let cancelled = sched.cancel_request(id);
+                release(engine, &mut sched.radix, cancelled);
                 proposer.abort_scheduled();
             }
         }
@@ -1381,11 +1390,11 @@ fn admit_requests(
             && engine.speculative.as_ref().is_some_and(|p| {
                 target_batch
                     <= max_spec_batch_limit(sched.cfg.max_num_seqs, p, engine.cfg.num_experts)
-                    && sched
-                        .waiting
-                        .iter()
-                        .take(target_batch)
-                        .all(|w| !w.custom_prefill && is_batched_mtp_eligible(&requests[&w.req_id]))
+                    && sched.waiting.iter().take(target_batch).all(|w| {
+                        !w.custom_prefill
+                            && w.prefix_bidir_len.is_none()
+                            && is_batched_mtp_eligible(&requests[&w.req_id])
+                    })
             })
             && let Some(mut proposer) = engine.speculative.take()
         {
@@ -1474,6 +1483,7 @@ fn admit_requests(
         } else if sched.active.is_empty()
             && target_batch == 1
             && !sched.waiting[0].custom_prefill
+            && sched.waiting[0].prefix_bidir_len.is_none()
             && requests[&sched.waiting[0].req_id].decision_tap.is_none()
             && requests[&sched.waiting[0].req_id].sampler.params.max_tokens > 0
             && engine.speculative.is_some()
@@ -1731,7 +1741,8 @@ fn cancel_kv_exhausted_requests(
         if let Some(p) = &mut engine.speculative {
             p.discard_plain_memo(id);
         }
-        release(engine, sched.cancel_request(id));
+        let cancelled = sched.cancel_request(id);
+        release(engine, &mut sched.radix, cancelled);
         if *speculative_id == Some(id) {
             engine.speculative.as_mut().unwrap().abort_scheduled();
             *speculative_id = None;
@@ -1771,6 +1782,7 @@ fn step_single_speculation(
         .params
         .is_plain_greedy(r.sampler.constraint.is_some());
     if let Err(err) = r.sampler.materialize_pending_constraint() {
+        proposer.abort_scheduled();
         engine.speculative = Some(proposer);
         fail_request(
             engine,
@@ -1923,6 +1935,10 @@ fn step_mtp_batch_verify_round(
             .iter_mut()
             .zip(pulled.iter_mut())
             .map(|(seq, (slot_idx, _, pending_vec, req))| {
+                assert!(
+                    !req.sampler.params.logprobs,
+                    "batched MTP verify does not emit logprobs; admission must exclude logprobs"
+                );
                 (*slot_idx, &mut **seq, pending_vec, &mut req.sampler)
             })
             .collect();
@@ -2090,7 +2106,8 @@ fn abort_active_batch(
             }
             r.set_terminal(GenerationEvent::Error(error.clone()));
         }
-        release(engine, sched.cancel_request(id));
+        let cancelled = sched.cancel_request(id);
+        release(engine, &mut sched.radix, cancelled);
     }
     if let Some(p) = &mut engine.speculative {
         p.clear_plain_memos();
@@ -2175,7 +2192,8 @@ pub(super) fn fail_request(
     if let Some(p) = engine.speculative.as_mut() {
         p.discard_plain_memo(id);
     }
-    release(engine, sched.cancel_request(id));
+    let cancelled = sched.cancel_request(id);
+    release(engine, &mut sched.radix, cancelled);
 }
 
 #[cfg(test)]
@@ -2189,6 +2207,10 @@ mod tests {
         assert!(!promotion_fits_offered_load(16, 0, 8));
         assert!(!promotion_fits_offered_load(8, 8, 8));
         assert!(!promotion_fits_offered_load(6, 4, 8));
+        // Saturated draft pool: 4 active long sessions + 1 short waiter against an effective
+        // post-adapt limit of 4 must NOT re-promote (prevents yield/re-promote oscillation and
+        // head-of-line starvation of the short waiter).
+        assert!(!promotion_fits_offered_load(4, 1, 4));
         // Small offered load that fits the slots still promotes (B=4 SWE handoff).
         assert!(promotion_fits_offered_load(4, 0, 8));
         assert!(promotion_fits_offered_load(6, 2, 8));

@@ -3887,11 +3887,19 @@ impl NativeProposer {
             if let Ranks::DFlash(rs) = &mut this.ranks {
                 for r in rs.iter_mut() {
                     for (&slot, &prev_committed) in slots.iter().zip(&prev_slot_committed) {
-                        if r.select_batch_slot(slot).is_ok() {
-                            let _ = r.set_committed(prev_committed);
+                        if let Err(e) = r.select_batch_slot(slot) {
+                            eprintln!("warning: DFlash rollback failed to select slot {slot}: {e}");
+                        } else if let Err(e) = r.set_committed(prev_committed) {
+                            eprintln!(
+                                "warning: DFlash rollback failed to restore slot {slot} committed={prev_committed}: {e}"
+                            );
                         }
                     }
-                    let _ = r.select_batch_slot(prev_active_slot);
+                    if let Err(e) = r.select_batch_slot(prev_active_slot) {
+                        eprintln!(
+                            "warning: DFlash rollback failed to restore active slot {prev_active_slot}: {e}"
+                        );
+                    }
                 }
             }
             for (&slot, prev) in slots.iter().zip(&prev_memo_lens) {

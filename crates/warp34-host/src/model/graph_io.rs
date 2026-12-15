@@ -606,7 +606,7 @@ pub enum DecodeGraphSampleMode {
 ///
 /// - `BaseOnly`: all batch rows use the base model (`lora_id < 0`); zero LoRA kernels are launched.
 /// - `Uniform(lid)`: all batch rows share adapter `lid >= 0`; `set_uniform(lid)` skips inactive
-///   projections (`(adapter_mask >> lid) & 1 == 0`) and unlocks cuBLAS for `rows >= 8, rank_pad >= 64`.
+///   projections (`(adapter_mask >> lid) & 1 == 0`) and unlocks cuBLAS for `(rows >= 8 && rank_pad >= 32) || rows >= 32`.
 /// - `Mixed`: batch rows span distinct adapters and read `token_lora_ids` from device memory.
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
