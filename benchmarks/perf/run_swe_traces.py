@@ -90,11 +90,12 @@ def build_serve_cmd(args: argparse.Namespace, port: int) -> list[str]:
     if args.max_num_seqs is not None:
         cmd.extend(["--max-num-seqs", str(args.max_num_seqs)])
     if args.speculative and args.speculative != "none":
-        cmd.extend(["--speculative", args.speculative])
-        if args.speculative == "mtp":
+        spec_arg = "dflash2" if args.speculative in ("dflash", "dflash2") else args.speculative
+        cmd.extend(["--speculative", spec_arg])
+        if spec_arg == "mtp":
             cmd.extend(["--mtp-k", str(args.mtp_k)])
-        elif args.speculative == "dflash" and args.dflash_model:
-            cmd.extend(["--dflash-model", args.dflash_model])
+        elif spec_arg == "dflash2" and args.draft_model:
+            cmd.extend(["--draft-model", args.draft_model])
     if args.reasoning_effort:
         cmd.extend(["--reasoning-effort", args.reasoning_effort])
     if args.offline:
@@ -427,9 +428,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--kv-pages", type=int, default=None)
     ap.add_argument("--max-model-len", type=int, default=262144)
     ap.add_argument("--max-num-seqs", type=int, default=None)
-    ap.add_argument("--speculative", default="mtp", choices=("none", "mtp", "dflash"))
+    ap.add_argument("--speculative", default="mtp", choices=("none", "mtp", "dflash", "dflash2"))
     ap.add_argument("--mtp-k", type=int, default=3)
-    ap.add_argument("--dflash-model", default=None)
+    ap.add_argument("--draft-model", "--dflash-model", dest="draft_model", default=None)
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--offline", action="store_true", default=True)
     ap.add_argument("--no-offline", dest="offline", action="store_false")
