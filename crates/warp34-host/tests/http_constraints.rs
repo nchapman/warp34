@@ -236,7 +236,8 @@ fn exercise(kind: SpeculativeKind) {
         &state,
         json!({
             "messages":[{"role":"user","content":"Say hello in plain English."}],
-            "max_tokens":64,
+            "max_tokens":128,
+            "temperature":0.0,
             "chat_template_kwargs":{"enable_thinking":false},
             "response_format":{"type":"json_object"}
         }),

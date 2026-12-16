@@ -1473,25 +1473,34 @@ fn admit_requests(
                 engine.cfg.uses_tiered_moe(),
             )
         });
+        // On tiered-MoE, MTP batches up to `batch_slot_limit` (2) while plain decode can batch up
+        // to `plain_active_batch_limit` (4). Clamp the speculative admission target to
+        // `batch_slot_limit` so a 3–4 request burst still enters batched MTP (or single-slot MTP
+        // when `batch_slot_limit == 1`) instead of silently dropping speculation for plain decode.
+        let spec_target_batch = if engine.cfg.uses_tiered_moe() {
+            target_batch.min(batch_slot_limit)
+        } else {
+            target_batch
+        };
         // Use multi-slot speculation by default whenever the server allows concurrent slots
         // (`max_num_seqs >= 2`), even for `target_batch == 1`, so alternating sequential
         // sessions (e.g. Claude Code main turns + background classifier calls) stay warm in
         // separate proposer slots instead of evicting each other. `--max-num-seqs 1` and
         // tiered-MoE keep single-slot mode for full pooled ring depth.
         let prefer_batch_mode = engine.speculative.as_ref().is_some_and(|p| {
-            target_batch >= 1
-                && target_batch <= batch_slot_limit
-                && (target_batch >= 2
+            spec_target_batch >= 1
+                && spec_target_batch <= batch_slot_limit
+                && (spec_target_batch >= 2
                     || p.is_mtp_batch_mode()
                     || (sched.cfg.max_num_seqs >= 2 && !engine.cfg.uses_tiered_moe()))
-                && sched.waiting.iter().take(target_batch).all(|w| {
+                && sched.waiting.iter().take(spec_target_batch).all(|w| {
                     is_waiting_mtp_batch_eligible(p, mtp_batch_slots, w, &requests[&w.req_id])
                 })
-                && !(0..target_batch).any(|idx| {
+                && !(0..spec_target_batch).any(|idx| {
                     let w = &sched.waiting[idx];
                     waiting_needs_plain_for_unwarmed_long_radix(engine, p, &mut sched.radix, w)
                 })
-        }) && (0..target_batch).all(|idx| {
+        }) && (0..spec_target_batch).all(|idx| {
             let wid = sched.waiting[idx].req_id;
             requests
                 .get_mut(&wid)
@@ -1505,7 +1514,7 @@ fn admit_requests(
             let first_two_pages: usize = sched
                 .waiting
                 .iter()
-                .take(target_batch.min(2))
+                .take(spec_target_batch.min(2))
                 .enumerate()
                 .map(|(idx, w)| {
                     let need = mtp_batch_pages_needed(
@@ -1538,7 +1547,7 @@ fn admit_requests(
             }
             engine.speculative = Some(proposer);
         } else if sched.active.is_empty()
-            && target_batch == 1
+            && spec_target_batch == 1
             && !sched.waiting[0].custom_prefill
             && sched.waiting[0].prefix_bidir_len.is_none()
             && requests[&sched.waiting[0].req_id].decision_tap.is_none()
