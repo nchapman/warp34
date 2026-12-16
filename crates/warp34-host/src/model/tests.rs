@@ -2467,4 +2467,45 @@ mod serving_capacity_tests {
             });
         assert_eq!((pages, slots, offload), (16_384, 17, true));
     }
+
+    #[test]
+    fn compact_tiered_moe_fallback_preserves_dflash_reserve() {
+        use super::rank_capacity::{
+            TIERED_MOE_TP1_MIN_HOT_EXPERTS, plan_tiered_moe_hot_per_layer_with_options,
+        };
+        let cfg = sample_qwen4_exp_config();
+        let exp_bytes = cfg.moe_expert_pack_layout().unwrap().stride;
+        let base_kv = 1024 * 1024 * 1024usize;
+        let min_state = 256 * 1024 * 1024usize;
+        let tight_avail = base_kv + min_state + 512 * 1024 * 1024;
+
+        let dflash_res = 700 * 1024 * 1024usize;
+        let (hot_df, reserve_df) = plan_tiered_moe_hot_per_layer_with_options(
+            &cfg,
+            1,
+            tight_avail,
+            base_kv,
+            min_state,
+            false,
+            dflash_res,
+        );
+        assert_eq!(hot_df, TIERED_MOE_TP1_MIN_HOT_EXPERTS);
+        assert!(
+            reserve_df >= hot_df * cfg.num_hidden_layers * exp_bytes + dflash_res,
+            "compact fallback must preserve mandatory DFlash reserve (got {reserve_df})"
+        );
+    }
+
+    #[test]
+    fn plan_mtp_tiered_moe_hot_experts_never_overcommits_tight_vram() {
+        use super::rank_capacity::plan_mtp_tiered_moe_hot_experts;
+        let stride = 5 * 1024 * 1024usize; // 5 MiB/expert -> 64 experts = 320 MiB
+        // With 160 MiB free, returning 64 would overcommit by 2x; must step down within budget.
+        let free = 160 * 1024 * 1024usize;
+        let k_hot = plan_mtp_tiered_moe_hot_experts(1, 512, stride, free);
+        assert!(
+            k_hot >= 1 && k_hot * stride <= free,
+            "k_hot={k_hot} overcommitted {free}B"
+        );
+    }
 }

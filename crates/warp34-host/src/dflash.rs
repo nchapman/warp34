@@ -1152,7 +1152,14 @@ impl DFlashReserveBudget {
         } else {
             rows * self.cfg.model.head_dim * 4
         };
-        let weights = sum(&[self.weights_no_pages, rope_bytes, logical_pages * 4])?;
+        // Conservative 2 MiB cushion covers per-table alignment rounding in `weight_arena_bytes`
+        // so the fit-time estimate never under-reserves relative to `serving_reserve`.
+        let weights = sum(&[
+            self.weights_no_pages,
+            rope_bytes,
+            logical_pages * 4,
+            2 * 1024 * 1024,
+        ])?;
         mandatory_bytes(&self.cfg, &self.target, self.tp, capacity, weights)
     }
 }

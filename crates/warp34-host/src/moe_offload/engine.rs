@@ -134,6 +134,7 @@ impl TieredMoeEngine {
             && top_k <= TIERED_MOE_CPU_BRIDGE_MAX_TOP_K
             && (cache.ep_size <= 1
                 || num_tokens >= 2
+                || store.mapped_dev_ptr() == 0
                 || cache.slots.capacity.saturating_sub(cache.k_static_pinned) < num_tokens * top_k)
         {
             if cache.k_static < k_hot && store.mapped_dev_ptr() != 0 {

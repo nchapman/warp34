@@ -358,6 +358,10 @@ pub fn plan_mtp_tiered_moe_hot_experts(
     let slots_medium_need = MTP_MEDIUM_HOT_EXPERTS
         .saturating_mul(expert_stride_bytes)
         .saturating_add(MTP_PARTIAL_CACHE_HEADROOM_BYTES);
+    const MTP_COMPACT_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
+    let slots_compact_need = MTP_COMPACT_HOT_EXPERTS
+        .saturating_mul(expert_stride_bytes)
+        .saturating_add(MTP_COMPACT_HEADROOM_BYTES);
     if free_vram_bytes >= slots_all_need {
         local_experts
     } else if tp_size == 1
@@ -374,10 +378,17 @@ pub fn plan_mtp_tiered_moe_hot_experts(
         && free_vram_bytes >= slots_medium_need.max(MTP_MEDIUM_MIN_FREE_VRAM_BYTES)
     {
         MTP_MEDIUM_HOT_EXPERTS
-    } else if local_experts >= MTP_COMPACT_HOT_EXPERTS {
+    } else if local_experts >= MTP_COMPACT_HOT_EXPERTS && free_vram_bytes >= slots_compact_need {
         MTP_COMPACT_HOT_EXPERTS
     } else {
-        MTP_FALLBACK_HOT_EXPERTS.min(local_experts).max(1)
+        let fallback_cap = MTP_FALLBACK_HOT_EXPERTS.min(local_experts).max(1);
+        let budget = free_vram_bytes
+            .saturating_sub(MTP_COMPACT_HEADROOM_BYTES)
+            .max(free_vram_bytes / 2);
+        match budget.checked_div(expert_stride_bytes) {
+            Some(affordable) => affordable.clamp(1, fallback_cap),
+            None => fallback_cap,
+        }
     }
 }
 
@@ -645,10 +656,16 @@ pub fn plan_tiered_moe_hot_per_layer_with_options(
         && available_vram_after_weights_and_scratch > min_base_and_state
         && per_hot_step > 0
     {
-        let compact_extra_reserve =
-            TIERED_MOE_COMPACT_STAGE_RESERVE_SLOTS.saturating_mul(exp_bytes);
+        // Compact 8–12 GiB regime intentionally drops to 16 hot experts/layer even on TP=2
+        // (and lets MTP degrade via `plan_mtp_tiered_moe_hot_experts`), but must still retain
+        // mandatory DFlash2 draft-model weight reservations when DFlash2 is requested.
+        let compact_extra_reserve = TIERED_MOE_COMPACT_STAGE_RESERVE_SLOTS
+            .saturating_mul(exp_bytes)
+            .saturating_add(dflash_reserve_bytes);
         let hot = TIERED_MOE_TP1_MIN_HOT_EXPERTS.min(local_experts);
-        let reserve = hot.saturating_mul(actual_per_hot_step) + compact_extra_reserve;
+        let reserve = hot
+            .saturating_mul(actual_per_hot_step)
+            .saturating_add(compact_extra_reserve);
         return (hot, reserve);
     }
     let hot =

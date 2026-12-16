@@ -413,7 +413,7 @@ impl HotExpertRankings {
                     }
                 }
             }
-            if !by_layer.is_empty() {
+            if !by_layer.is_empty() || !mtp_by_layer.is_empty() {
                 return Some(Self {
                     by_layer,
                     mtp_by_layer,
@@ -440,7 +440,7 @@ impl HotExpertRankings {
                 by_layer.insert(layer_id, ids);
             }
         }
-        (!by_layer.is_empty()).then_some(Self {
+        (!by_layer.is_empty() || !mtp_by_layer.is_empty()).then_some(Self {
             by_layer,
             mtp_by_layer,
             hit_curves: std::collections::HashMap::new(),

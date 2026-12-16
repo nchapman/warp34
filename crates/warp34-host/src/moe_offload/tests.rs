@@ -112,6 +112,20 @@ fn plan_layer_capacities_preserves_dynamic_lru_floor_at_mean_64() {
 }
 
 #[test]
+fn hot_expert_rankings_accepts_mtp_only_profile() {
+    let rankings = super::HotExpertRankings::from_json(&serde_json::json!({
+        "layers": {
+            "mtp.0": { "ranked_expert_ids": [9, 3, 1] }
+        }
+    }))
+    .expect("mtp-only profile should parse");
+    assert_eq!(
+        rankings.select_for_mtp_layer(0, 0..16, 3),
+        Some(vec![9, 3, 1])
+    );
+}
+
+#[test]
 fn plan_pinned_host_budget_bytes_respects_cgroup_and_avoids_double_counting() {
     let gib = 1024usize * 1024 * 1024;
     assert_eq!(

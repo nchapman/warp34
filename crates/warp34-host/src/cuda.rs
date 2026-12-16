@@ -437,6 +437,16 @@ pub(crate) fn apply_vram_cap(free: usize, total: usize, cap: Option<usize>) -> (
     let Some(cap) = cap.filter(|&c| c > 0) else {
         return (free, total);
     };
+    if cap > total {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "warning: --max-vram ({:.2} GiB) exceeds physical GPU VRAM ({:.2} GiB); using physical VRAM",
+                cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+    }
     let used = total.saturating_sub(free);
     let capped_total = total.min(cap);
     let capped_free = capped_total.saturating_sub(used).min(free);

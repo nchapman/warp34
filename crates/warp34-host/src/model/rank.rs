@@ -2582,7 +2582,7 @@ impl PrePoolModelRank {
                 "warning: serving GDN state pool clamped from {} to {} slots (~{} concurrent active sequences) due to VRAM budget",
                 effective_requested_state_slots,
                 total_state_slots,
-                (total_state_slots / 3).max(1),
+                (total_state_slots / super::rank_capacity::SERVING_STATE_SLOTS_PER_SEQ).max(1),
             );
         }
         let conv_dim = 2 * gdn_k_local + gdn_v_local;
@@ -2790,7 +2790,7 @@ impl PrePoolModelRank {
                 crate::cache::detect_available_host_ram_bytes(),
             ),
         };
-        if vram_slots + host_slots == 0 {
+        if vram_slots.saturating_add(host_slots) == 0 {
             return Ok(None);
         }
         match crate::cache::GdnCheckpointPool::new(state_pool, vram_slots, host_slots, stream) {
