@@ -448,7 +448,12 @@ class BenchRegressionsTests(unittest.TestCase):
             required = tuple(cases[cid].get("profiles") or ("rtx_3090_ti", "rtx_3090", "rtx_4090"))
             for profile in required:
                 self.assertIn(profile, hw, f"{cid} missing {profile} baseline")
-                self.assertGreater(hw[profile]["decode_tok_per_s"], 0.0)
+                primary_metric = (
+                    "scheduler_aggregate_decode_tok_per_s"
+                    if cases[cid].get("stage") == "scheduler"
+                    else "decode_tok_per_s"
+                )
+                self.assertGreater(hw[profile][primary_metric], 0.0)
                 self.assertIn("gpu_label", hw[profile])
             if "rtx_3090" in required and "rtx_3090_ti" in required:
                 # rtx_3090 must track the exact same metric set as rtx_3090_ti

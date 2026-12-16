@@ -59,6 +59,7 @@ class MatrixCase:
     checks: tuple[str, ...] = ("prefix_reuse",)
     requires_gpus: int = 1
     min_burst_agg_tps: float | None = None
+    burst_concurrency: int = 8
 
 
 @dataclasses.dataclass
@@ -223,8 +224,25 @@ def build_default_cases(
                     kv_format="tq4",
                     max_vram="12g",
                     max_model_len=32768,
-                    checks=("prefix_reuse", "json_schema", "tool_call", "disconnect"),
+                    checks=("concurrent_prefix_reuse", "dp2_burst_perf", "json_schema", "tool_call", "disconnect"),
                     requires_gpus=1,
+                    min_burst_agg_tps=90.0,
+                    burst_concurrency=4,
+                ),
+                MatrixCase(
+                    case_id="qwen4_35b_tp1_offload_12g_mtp",
+                    model=qwen4_model,
+                    tp=1,
+                    dp=1,
+                    kv_format="tq4",
+                    speculative="mtp",
+                    mtp_k=3,
+                    max_vram="12g",
+                    max_model_len=32768,
+                    checks=("concurrent_prefix_reuse", "dp2_burst_perf", "disconnect"),
+                    requires_gpus=1,
+                    min_burst_agg_tps=90.0,
+                    burst_concurrency=2,
                 ),
                 MatrixCase(
                     case_id="qwen4_35b_tp1_offload_8g_dflash2",
@@ -712,7 +730,10 @@ def run_case(
                 _check_concurrent_prefix_reuse(base_url, case.model)
             elif check == "dp2_burst_perf":
                 burst_agg_tps = _check_dp2_burst_perf(
-                    base_url, case.model, min_agg_tps=case.min_burst_agg_tps
+                    base_url,
+                    case.model,
+                    min_agg_tps=case.min_burst_agg_tps,
+                    concurrency=case.burst_concurrency,
                 )
             elif check == "host_kv_swap":
                 _check_host_kv_swap(base_url, case.model)

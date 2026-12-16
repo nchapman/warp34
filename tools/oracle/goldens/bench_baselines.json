@@ -1023,6 +1023,36 @@
         "max_regression_pct": 20.0
       }
     },
+    "qwen4_35b_tp1_offload_16g_plain_sched": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload, B=4 batched)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "scheduler",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 64,
+      "batch_size": 4,
+      "min_peak_active": 2,
+      "speculative": null,
+      "extra_args": [
+        "--max-vram",
+        "16g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 16g, B=4)",
+          "scheduler_aggregate_decode_tok_per_s": 146.9
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "tolerance": {
+        "max_regression_pct": 20.0
+      }
+    },
     "qwen4_35b_tp1_offload_16g_mtp": {
       "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload, MTP-3)",
       "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
@@ -1046,6 +1076,39 @@
           "decode_tok_per_s": 290.2,
           "prefill_tok_per_s": 1219.9,
           "mean_accepted_drafts": 2.97
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ],
+      "adaptive_draft": true,
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 0.5
+      }
+    },
+    "qwen4_35b_tp1_offload_16g_mtp_sched": {
+      "label": "Qwen4-35B-A3B MoE (W4A16-HGPTQ, TP=1, 16G tiered offload, MTP-3 B=2 batched)",
+      "model": "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "scheduler",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 64,
+      "batch_size": 2,
+      "min_peak_active": 2,
+      "speculative": "mtp",
+      "mtp_k": 3,
+      "extra_args": [
+        "--max-vram",
+        "16g"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W, --max-vram 16g, MTP-3 B=2)",
+          "scheduler_aggregate_decode_tok_per_s": 201.7
         }
       },
       "profiles": [

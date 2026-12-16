@@ -39,13 +39,18 @@ class ServingMatrixTests(unittest.TestCase):
         self.assertEqual(qwen4_dp2["qwen4_35b_dp2_mtp"].speculative, "mtp")
         self.assertEqual(qwen4_dp2["qwen4_35b_dp2_dflash2"].speculative, "dflash2")
 
-        # Tiered MoE offload cases under --max-vram (12g plain + 8g dflash2).
+        # Tiered MoE offload cases under --max-vram (12g plain + 12g mtp + 8g dflash2).
         offload = {c.case_id: c for c in cases if c.max_vram is not None}
         self.assertEqual(
             set(offload.keys()),
-            {"qwen4_35b_tp1_offload_12g_plain", "qwen4_35b_tp1_offload_8g_dflash2"},
+            {
+                "qwen4_35b_tp1_offload_12g_plain",
+                "qwen4_35b_tp1_offload_12g_mtp",
+                "qwen4_35b_tp1_offload_8g_dflash2",
+            },
         )
         self.assertEqual(offload["qwen4_35b_tp1_offload_12g_plain"].max_vram, "12g")
+        self.assertEqual(offload["qwen4_35b_tp1_offload_12g_mtp"].max_vram, "12g")
         self.assertEqual(offload["qwen4_35b_tp1_offload_8g_dflash2"].max_vram, "8g")
 
     def test_build_serve_command_wires_flags_correctly(self) -> None:

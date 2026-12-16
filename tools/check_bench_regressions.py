@@ -67,7 +67,9 @@ FULL_SUITE_CASES: tuple[str, ...] = (
     "qwen4_35b_tp2_mtp_synth",
     "qwen4_35b_tp2_dflash2_synth",
     "qwen4_35b_tp1_offload_16g_plain",
+    "qwen4_35b_tp1_offload_16g_plain_sched",
     "qwen4_35b_tp1_offload_16g_mtp",
+    "qwen4_35b_tp1_offload_16g_mtp_sched",
     "qwen4_35b_tp1_offload_16g_dflash2",
     "qwen4_35b_tp1_offload_8g_plain",
     "qwen4_35b_tp1_offload_8g_mtp",
@@ -377,7 +379,11 @@ def evaluate_case(
 
     decode = extract_decode_section(payload)
     radix = payload.get("radix") if isinstance(payload.get("radix"), dict) else None
-    scheduler = payload.get("scheduler") if isinstance(payload.get("scheduler"), dict) else None
+    scheduler = (
+        payload
+        if case_spec.get("stage") == "scheduler"
+        else (payload.get("scheduler") if isinstance(payload.get("scheduler"), dict) else None)
+    )
     vision = payload.get("vision") if isinstance(payload.get("vision"), dict) else None
 
     invariant_failures: list[str] = []
@@ -387,9 +393,17 @@ def evaluate_case(
             f"{case_id}: no hardware baseline entry defined for profile {norm_profile}"
         )
 
+    is_scheduler_only = case_spec.get("stage") == "scheduler"
     expected_spec = case_spec.get("speculative")
     actual_spec = decode.get("speculative", payload.get("speculative"))
-    if actual_spec != expected_spec:
+    if is_scheduler_only:
+        if expected_spec is not None:
+            sched_rounds = (scheduler or {}).get("verify_rounds")
+            if type(sched_rounds) is not int or sched_rounds <= 0:
+                invariant_failures.append(
+                    f"{case_id}: expected positive scheduler.verify_rounds, got {sched_rounds!r}"
+                )
+    elif actual_spec != expected_spec:
         invariant_failures.append(
             f"{case_id}: expected speculative={expected_spec!r}, got {actual_spec!r}"
         )
@@ -406,7 +420,7 @@ def evaluate_case(
     if actual_tp != expected_tp:
         invariant_failures.append(f"{case_id}: expected tp={expected_tp}, got {actual_tp}")
 
-    if decode.get("cuda_graph") is not True:
+    if not is_scheduler_only and decode.get("cuda_graph") is not True:
         invariant_failures.append(
             f"{case_id}: expected decode.cuda_graph=True, got {decode.get('cuda_graph')!r}"
         )
@@ -429,7 +443,7 @@ def evaluate_case(
     decode_tps = _as_opt_float(decode.get("decode_tok_per_s"))
     prefill_tps = _as_opt_float(decode.get("prefill_tok_per_s"))
     mean_acc = _as_opt_float(decode.get("mean_accepted_drafts"))
-    if expected_spec is not None:
+    if expected_spec is not None and case_spec.get("stage") != "scheduler":
         rounds = decode.get("verify_rounds")
         positive_acceptance = mean_acc is not None and math.isfinite(mean_acc) and mean_acc > 0
         if type(rounds) is not int or rounds <= 0 or not positive_acceptance:
@@ -465,6 +479,18 @@ def evaluate_case(
                     invariant_failures.append(f"{case_id}: unexpected MTP probe at scheduler width {width}")
             if type(rounds) is not int or rounds < min_rounds:
                 invariant_failures.append(f"{case_id}: expected scheduler.verify_rounds >= {min_rounds}, got {rounds!r}")
+
+    min_peak_active = case_spec.get("min_peak_active")
+    if isinstance(min_peak_active, int) and min_peak_active > 0:
+        peaks = (scheduler or {}).get("turn_peak_active")
+        if (
+            not isinstance(peaks, list)
+            or not peaks
+            or not all(type(p) is int and p >= min_peak_active for p in peaks)
+        ):
+            invariant_failures.append(
+                f"{case_id}: expected scheduler.turn_peak_active >= {min_peak_active}, got {peaks!r}"
+            )
 
     radix_speedup = _as_opt_float(radix.get("ttft_speedup_x")) if radix else None
     sched_decode_tps = (
