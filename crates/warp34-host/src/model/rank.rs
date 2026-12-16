@@ -1295,6 +1295,7 @@ impl Qwen3_5ModelRank {
             selected_fit = Some(expand_serving_kv_pool_pages(
                 base_pages,
                 base_slots,
+                requested_state_slots,
                 base_host_embed,
                 |pages| eval_candidate(selected_policy, pages, true),
             ));

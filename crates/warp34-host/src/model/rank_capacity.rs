@@ -1551,6 +1551,8 @@ pub(super) fn plan_resident_moe_fits_with_mtp_weights(
 /// concurrent long-context sessions instead of thrashing a 1-sequence pool.
 ///
 /// Guarantees:
+/// - Never expands when `base_slots < requested_state_slots` (so tight 24 GiB hybrid models
+///   never trade live GDN concurrency slots for a marginal KV increase above `max_model_len`).
 /// - Never shrinks `estimated_state_slots` below `base_slots`.
 /// - Never flips `host_embed_offload` from `false` to `true` (`host_embed == base_host_embed`).
 /// - Only probes `eval_candidate` in strict `auto_mode = true` so full vision, CUDA-graph,
@@ -1559,12 +1561,16 @@ pub(super) fn plan_resident_moe_fits_with_mtp_weights(
 pub(super) fn expand_serving_kv_pool_pages<F>(
     base_pages: usize,
     base_slots: usize,
+    requested_state_slots: usize,
     base_host_embed: bool,
     mut eval_candidate: F,
 ) -> (usize, usize, bool)
 where
     F: FnMut(usize) -> Option<(usize, bool, usize)>,
 {
+    if base_slots < requested_state_slots {
+        return (base_pages, base_slots, base_host_embed);
+    }
     let max_pages = base_pages
         .saturating_mul(4)
         .min(MAX_SERVING_EXPANDED_KV_PAGES)

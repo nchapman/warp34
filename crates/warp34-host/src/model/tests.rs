@@ -2440,14 +2440,14 @@ mod serving_capacity_tests {
     {
         // 1. Abundant surplus VRAM expands 16,384 -> 65,536 pages (4x cap, 1M tokens).
         let (pages, slots, offload) =
-            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 128, false, |p| {
+            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 128, 128, false, |p| {
                 (p <= 65_536).then_some((128, false, 0))
             });
         assert_eq!((pages, slots, offload), (65_536, 128, false));
 
         // 2. Stops at the highest 64-page step that preserves state slots and GPU-resident embed.
         let (pages, slots, offload) =
-            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 128, false, |p| {
+            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 128, 128, false, |p| {
                 if p <= 40_960 {
                     Some((128, false, 0))
                 } else if p <= 49_152 {
@@ -2462,10 +2462,19 @@ mod serving_capacity_tests {
 
         // 3. Tight VRAM returns the base fit unchanged.
         let (pages, slots, offload) =
-            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 17, true, |p| {
+            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 17, 17, true, |p| {
                 (p <= 16_384).then_some((17, true, 0))
             });
         assert_eq!((pages, slots, offload), (16_384, 17, true));
+
+        // 4. When state slots are still below `requested_state_slots` (e.g. 24 GiB Qwen4-35B DP=2
+        // where static fit sees 11 < 32 slots), never eat leftover VRAM for marginal KV expansion
+        // that would starve live GDN state-slot allocation.
+        let (pages, slots, offload) =
+            super::rank_capacity::expand_serving_kv_pool_pages(16_384, 11, 32, true, |p| {
+                (p <= 16_704).then_some((11, true, 0))
+            });
+        assert_eq!((pages, slots, offload), (16_384, 11, true));
     }
 
     #[test]
