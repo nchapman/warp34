@@ -2478,6 +2478,208 @@ mod serving_capacity_tests {
     }
 
     #[test]
+    fn standard_qwen4_35b_vram_matrix_preserves_gdn_slots_and_kv_targets() {
+        use super::rank_capacity::{
+            evaluate_serving_kv_candidate_budget_with_mtp_weights, expand_serving_kv_pool_pages,
+            select_tiered_moe_auto_fit_pages, serving_state_slots,
+        };
+        let gib = 1024 * 1024 * 1024usize;
+        let mib = 1024 * 1024usize;
+        let requested_slots = serving_state_slots(8).unwrap(); // 32 slots for max_num_seqs=8
+        assert_eq!(requested_slots, 32);
+
+        // Resident Qwen4-35B-A3B W4A16-HGPTQ profile (num_kv_heads=2, no PLE, ~18.5 GiB TP=1,
+        // ~10.3 GiB/rank TP=2).
+        let mut qwen4_resident = synthetic_qwen4_moe_cfg(256, 512, 40);
+        qwen4_resident.num_key_value_heads = 2;
+        qwen4_resident.ple_layer_ids.clear();
+        qwen4_resident.tiered_moe_override = Some(false);
+        let mtp_weight_bytes = 560 * mib;
+
+        // 1. 24 GiB RTX 3090 / 3090 Ti / 4090 (TP=1 / DP=2) + MTP-3:
+        //    Must fit 262,144 tokens (16,384 pages) AND must NOT expand KV past 16,384 when
+        //    static base_slots < requested_slots (32), so live GDN slots stay at 14-16+ instead
+        //    of being starved down to 11 for a marginal ~5K-token KV bump.
+        let eval_24g_dp2_mtp = |pages: usize| {
+            evaluate_serving_kv_candidate_budget_with_mtp_weights(
+                &qwen4_resident,
+                1,
+                KvFormatPolicy::Tq4,
+                false,
+                pages,
+                18_000 * mib,
+                256 * mib,
+                8 * mib,
+                23_800 * mib,
+                requested_slots,
+                true,
+                true,
+                Some(mtp_weight_bytes),
+                false,
+                0,
+                0,
+                LoraCapacityReserve::default(),
+                true,
+            )
+        };
+        let (base_slots_24g, base_offload_24g, _) =
+            eval_24g_dp2_mtp(16_384).expect("24 GiB Qwen4-35B DP=2 MTP-3 must fit 262K TQ4");
+        assert!(
+            base_slots_24g < requested_slots,
+            "24 GiB Qwen4-35B DP=2 should be GDN-slot-bound in static fit (got {base_slots_24g} vs {requested_slots})"
+        );
+        let (exp_pages_24g, exp_slots_24g, _) = expand_serving_kv_pool_pages(
+            16_384,
+            base_slots_24g,
+            requested_slots,
+            base_offload_24g,
+            eval_24g_dp2_mtp,
+        );
+        assert_eq!(
+            exp_pages_24g, 16_384,
+            "24 GiB Qwen4-35B DP=2 MTP-3 must not steal GDN-slot VRAM for marginal KV expansion"
+        );
+        assert_eq!(exp_slots_24g, base_slots_24g);
+
+        // 2. 24 GiB RTX 3090 / 4090 (TP=1 / DP=2) + DFlash2:
+        //    Must fit 262K TQ4 with >= 14 GDN slots and must NOT expand KV past 16,384 while
+        //    below requested_slots (32).
+        let eval_24g_dp2_dflash = |pages: usize| {
+            evaluate_serving_kv_candidate_budget_with_mtp_weights(
+                &qwen4_resident,
+                1,
+                KvFormatPolicy::Tq4,
+                false,
+                pages,
+                19_100 * mib,
+                256 * mib,
+                8 * mib,
+                23_800 * mib,
+                requested_slots,
+                false,
+                false,
+                None,
+                false,
+                1_350 * mib,
+                14,
+                LoraCapacityReserve::default(),
+                true,
+            )
+        };
+        let (base_slots_df, base_offload_df, _) =
+            eval_24g_dp2_dflash(16_384).expect("24 GiB Qwen4-35B DP=2 DFlash2 must fit 262K TQ4");
+        assert!(
+            base_slots_df >= 14 && base_slots_df < requested_slots,
+            "expected 14 <= base_slots < 32 for 24 GiB DFlash2, got {base_slots_df}"
+        );
+        let (exp_pages_df, exp_slots_df, _) = expand_serving_kv_pool_pages(
+            16_384,
+            base_slots_df,
+            requested_slots,
+            base_offload_df,
+            eval_24g_dp2_dflash,
+        );
+        assert_eq!(
+            exp_pages_df, 16_384,
+            "24 GiB Qwen4-35B DP=2 DFlash2 must not steal GDN-slot VRAM for marginal KV expansion"
+        );
+        assert_eq!(exp_slots_df, base_slots_df);
+
+        // 3. 2x 24 GiB (TP=2) + MTP-3:
+        //    Abundant surplus VRAM satisfies all 32 requested GDN slots AND expands KV pool
+        //    well beyond 262K (>= 512K) without offloading embeddings or shrinking slots.
+        let eval_tp2_24g = |pages: usize| {
+            evaluate_serving_kv_candidate_budget_with_mtp_weights(
+                &qwen4_resident,
+                2,
+                KvFormatPolicy::Tq4,
+                false,
+                pages,
+                10_300 * mib,
+                256 * mib,
+                8 * mib,
+                23_600 * mib,
+                requested_slots,
+                true,
+                true,
+                Some(mtp_weight_bytes),
+                false,
+                0,
+                0,
+                LoraCapacityReserve::default(),
+                true,
+            )
+        };
+        let (base_slots_tp2, base_offload_tp2, _) =
+            eval_tp2_24g(16_384).expect("2x 24 GiB Qwen4-35B TP=2 MTP-3 must fit 262K TQ4");
+        assert_eq!(base_slots_tp2, requested_slots);
+        assert!(!base_offload_tp2);
+        let (exp_pages_tp2, exp_slots_tp2, exp_offload_tp2) = expand_serving_kv_pool_pages(
+            16_384,
+            base_slots_tp2,
+            requested_slots,
+            base_offload_tp2,
+            eval_tp2_24g,
+        );
+        assert!(
+            exp_pages_tp2 >= 32_768,
+            "2x 24 GiB TP=2 should expand KV pool to >= 512K tokens, got {exp_pages_tp2} pages"
+        );
+        assert_eq!(exp_slots_tp2, requested_slots);
+        assert!(!exp_offload_tp2);
+
+        // 4-6. Tight-VRAM tiered-MoE auto-fit (16 GiB, 12 GiB, 8 GiB):
+        let mut qwen4_tiered = synthetic_qwen4_moe_cfg(256, 512, 40);
+        qwen4_tiered.num_key_value_heads = 2;
+        qwen4_tiered.ple_layer_ids.clear();
+        qwen4_tiered.tiered_moe_override = Some(true);
+        let non_expert_bytes = 2_600 * mib;
+
+        for (label, free_vram, native_mtp, min_pages, min_slots, min_hot) in [
+            ("16g-mtp", 15_500 * mib, true, 8_192usize, 8usize, 64usize),
+            ("12g-mtp", 11_500 * mib, true, 8_192usize, 4usize, 48usize),
+            ("8g-plain", 7_500 * mib, false, 4_096usize, 4usize, 24usize),
+        ] {
+            let (pages, slots, _offload, hot_per_layer) =
+                select_tiered_moe_auto_fit_pages(&qwen4_tiered, 1, 16_384, |pages| {
+                    evaluate_serving_kv_candidate_budget_with_mtp_weights(
+                        &qwen4_tiered,
+                        1,
+                        KvFormatPolicy::Tq4,
+                        false,
+                        pages,
+                        non_expert_bytes,
+                        256 * mib,
+                        8 * mib,
+                        free_vram,
+                        requested_slots,
+                        native_mtp,
+                        native_mtp,
+                        native_mtp.then_some(mtp_weight_bytes),
+                        false,
+                        0,
+                        0,
+                        LoraCapacityReserve::default(),
+                        true,
+                    )
+                })
+                .unwrap_or_else(|| panic!("tiered-MoE {label} ({} GiB) must fit", free_vram / gib));
+            assert!(
+                pages >= min_pages,
+                "tiered-MoE {label}: expected >= {min_pages} pages, got {pages}"
+            );
+            assert!(
+                slots >= min_slots,
+                "tiered-MoE {label}: expected >= {min_slots} GDN slots, got {slots}"
+            );
+            assert!(
+                hot_per_layer >= min_hot,
+                "tiered-MoE {label}: expected >= {min_hot} hot experts/layer, got {hot_per_layer}"
+            );
+        }
+    }
+
+    #[test]
     fn compact_tiered_moe_fallback_preserves_dflash_reserve() {
         use super::rank_capacity::{
             TIERED_MOE_TP1_MIN_HOT_EXPERTS, plan_tiered_moe_hot_per_layer_with_options,
