@@ -46,8 +46,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Default re-assessment interval: `0` (disabled by default; opt in via `--router-reassess N`).
-pub const DEFAULT_REASSESS_INTERVAL: usize = 0;
+/// Default re-assessment interval: re-read difficulty every N held-local tool-loop turns (`0` disables).
+pub const DEFAULT_REASSESS_INTERVAL: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {
@@ -754,9 +754,7 @@ impl CascadeRouter {
         let thinking_obs =
             self.observe_local_thinking(&canonical, resolved_session_key.as_deref(), cloud_held);
 
-        let (intake_tier, intake_confidence) = if trivial_local
-            || (matches!(event, TurnEvent::TaskStart) && self.escalate_block.is_empty())
-        {
+        let (intake_tier, intake_confidence) = if trivial_local {
             (Some(Lane::Local), None)
         } else if matches!(event, TurnEvent::TaskStart | TurnEvent::UserMessage)
             && !cloud_candidates.is_empty()
@@ -1200,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_turn_uses_full_context_assessor_and_task_start_without_rules_stays_local() {
+    async fn user_turn_and_task_start_use_full_context_assessor() {
         use registry::{ModelCapabilities, ProviderEndpoint, WireDialect};
         use std::sync::atomic::AtomicUsize;
 
@@ -1241,11 +1239,11 @@ mod tests {
             }) as crate::cascade_router::cascade::IntakeFuture
         }));
 
-        // TaskStart with no escalation rules: nothing to observe yet -> LOCAL with 0 assessor calls.
+        // TaskStart (e.g. a planning request) rides the full-context assessor even with no explicit rules.
         let start = SerializedCascadeInput {
             blocks: vec![input::CascadeRoleBlock {
                 role: "user".to_string(),
-                content: "build a new multi-room speaker grouping feature".to_string(),
+                content: "write an implementation plan for multi-room speaker grouping".to_string(),
             }],
             last_role: "user".to_string(),
             has_tools: true,
@@ -1257,15 +1255,15 @@ mod tests {
             .route_serialized(
                 ApiProtocol::OpenAiChat,
                 start,
-                &serde_json::json!({"messages": [{"role": "user", "content": "build it"}]}),
+                &serde_json::json!({"messages": [{"role": "user", "content": "plan it"}]}),
                 true,
                 Some("sess"),
                 std::time::Instant::now(),
             )
             .await
             .unwrap();
-        assert!(matches!(d.target, RouteTarget::Local));
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(d.target, RouteTarget::Cloud(_)));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // Mid-chat UserMessage (e.g. frustrated user): rides the full-context assessor -> CLOUD.
         let mid_chat = SerializedCascadeInput {
@@ -1302,7 +1300,7 @@ mod tests {
             .unwrap();
         assert!(matches!(d.target, RouteTarget::Cloud(_)));
         assert_eq!(d.basis, RoutingBasis::CascadeIntakeCloud);
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(seen_prompt.lock().unwrap().contains("frustrated"));
     }
 

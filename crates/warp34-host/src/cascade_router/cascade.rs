@@ -157,6 +157,8 @@ earlier guidance or kept misunderstanding the setup\n\
 traces (hesitating before acting or hitting the thinking limit)\n\
 - the session is already stuck in a loop: repeating failed edits/commands/tests, the same error \
 recurring, or undoing and redoing work with no forward progress\n\
+- the user is asking for planning, an implementation plan, architectural/design planning, or \
+plan mode before coding\n\
 - an explicit user escalation rule below matches\n\
 Choose LOCAL by default when the user is giving normal direction, a new request, follow-up \
 instructions, or neutral feedback and the session is moving forward — even if the request is \
@@ -901,6 +903,7 @@ mod tests {
         // User-turn observation prompt is also strictly observational.
         assert!(USER_TURN_OBSERVE_PROMPT.contains("frustrated"));
         assert!(USER_TURN_OBSERVE_PROMPT.contains("stalled thinking"));
+        assert!(USER_TURN_OBSERVE_PROMPT.contains("planning"));
         assert!(USER_TURN_OBSERVE_PROMPT.contains("Do not escalate to predict"));
         assert!(USER_TURN_OBSERVE_PROMPT.contains("LOCAL or CLOUD"));
 
