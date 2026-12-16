@@ -46,8 +46,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Default re-assessment interval: re-read difficulty every N held-local tool-loop turns.
-pub const DEFAULT_REASSESS_INTERVAL: usize = 5;
+/// Default re-assessment interval: `0` (disabled by default; opt in via `--router-reassess N`).
+pub const DEFAULT_REASSESS_INTERVAL: usize = 0;
 
 #[derive(Debug, Clone)]
 pub struct CascadeRouterConfig {

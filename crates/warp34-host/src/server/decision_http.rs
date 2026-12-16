@@ -62,10 +62,12 @@ async fn await_candidate_query(
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "decision worker dropped"))?
         .map_err(worker_api_err)?;
     let mut cached_done = 0usize;
+    let mut finished = false;
     while let Some(ev) = stream.events.recv().await {
         match ev {
             GenerationEvent::Finished { cached_tokens, .. } => {
                 cached_done = cached_tokens;
+                finished = true;
                 break;
             }
             GenerationEvent::Error(err) => {
@@ -73,6 +75,12 @@ async fn await_candidate_query(
             }
             GenerationEvent::Token { .. } => {}
         }
+    }
+    if !finished {
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "decision engine stream ended without completion",
+        ));
     }
     match tap {
         crate::engine_worker::DecisionTapOutput::CandidateLogits {
@@ -86,15 +94,17 @@ async fn await_candidate_query(
     }
 }
 
-async fn run_one_candidate_query(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_candidate_logits_query(
     worker: &crate::engine_worker::EngineWorker,
     prompt: Vec<i32>,
     images: Vec<crate::vision::PreprocessedImage>,
     cands: Vec<i32>,
     branch_hint: Option<usize>,
     lora_id: i32,
+    inflight_guard: Option<crate::dp_router::InflightGuard>,
 ) -> Result<(Vec<f64>, usize), ApiError> {
-    let sub = worker
+    let (mut stream, rx) = worker
         .submit_decision_candidate_logits_with_images_and_lora(
             prompt,
             images,
@@ -103,7 +113,19 @@ async fn run_one_candidate_query(
             lora_id,
         )
         .map_err(worker_api_err)?;
-    await_candidate_query(sub).await
+    stream.attach_inflight_guard(inflight_guard);
+    await_candidate_query((stream, rx)).await
+}
+
+async fn run_one_candidate_query(
+    worker: &crate::engine_worker::EngineWorker,
+    prompt: Vec<i32>,
+    images: Vec<crate::vision::PreprocessedImage>,
+    cands: Vec<i32>,
+    branch_hint: Option<usize>,
+    lora_id: i32,
+) -> Result<(Vec<f64>, usize), ApiError> {
+    run_candidate_logits_query(worker, prompt, images, cands, branch_hint, lora_id, None).await
 }
 
 async fn await_hidden_query(

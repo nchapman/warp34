@@ -2175,22 +2175,103 @@ async fn generate(
 /// forces the answer to LOCAL/CLOUD via a choice grammar, so only the new turn + prompt + answer
 /// prefill/decode — the prior conversation is already cached (and any new user message is warmed
 /// in the radix cache for the local reply that follows). Returns the generated label.
+/// Calibrated `P(CLOUD)` threshold for the 1-step logit context assessment readout.
+/// Requires clear evidence (`>= 0.65`) before escalating to cloud, avoiding false-positive
+/// flip-flops on borderline ~50/50 turns.
+const CONTEXT_ASSESS_CLOUD_THRESHOLD: f64 = 0.65;
+
+/// Close an open `<think>` tag at the tail of a rendered assistant generation prompt
+/// (e.g. `<|im_start|>assistant\n<think>\n`) by appending `\n</think>\n\n` so the very next
+/// token is the `LOCAL`/`CLOUD` answer — preserving 100% of the warm conversation radix KV
+/// prefix without mutating the leading `reasoning_effort` system turn.
+fn append_think_close_suffix(prompt: &mut Vec<i32>, tokenizer: &tokenizers::Tokenizer) {
+    let Some(think_start) = tokenizer.token_to_id("<think>").map(|id| id as i32) else {
+        return;
+    };
+    let Some(think_end) = tokenizer.token_to_id("</think>").map(|id| id as i32) else {
+        return;
+    };
+    let tail_start = prompt.len().saturating_sub(16);
+    let tail = &prompt[tail_start..];
+    let last_open = tail.iter().rposition(|&t| t == think_start);
+    let last_close = tail.iter().rposition(|&t| t == think_end);
+    let has_open_think = match (last_open, last_close) {
+        (Some(o), Some(c)) => o > c,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if !has_open_think {
+        return;
+    }
+    if let Ok(enc) = tokenizer.encode("\n", false) {
+        prompt.extend(enc.get_ids().iter().map(|&id| id as i32));
+    }
+    prompt.push(think_end);
+    if let Ok(enc) = tokenizer.encode("\n\n", false) {
+        prompt.extend(enc.get_ids().iter().map(|&id| id as i32));
+    }
+}
+
+/// Resolve distinct first-token candidate IDs for `LOCAL` vs `CLOUD`.
+/// Returns `(all_candidate_ids, local_count)` where `all_candidate_ids[..local_count]` are
+/// `LOCAL` prefixes and `all_candidate_ids[local_count..]` are `CLOUD` prefixes.
+fn resolve_local_cloud_candidate_tokens(
+    tokenizer: &tokenizers::Tokenizer,
+) -> Result<(Vec<i32>, usize), String> {
+    let first_tok = |s: &str| -> Result<i32, String> {
+        let enc = tokenizer
+            .encode(s, false)
+            .map_err(|e| format!("reassess: tokenize {s:?}: {e}"))?;
+        enc.get_ids()
+            .first()
+            .map(|&id| id as i32)
+            .ok_or_else(|| format!("reassess: empty tokenization for {s:?}"))
+    };
+    let mut local_ids = Vec::with_capacity(2);
+    for s in ["LOCAL", "L"] {
+        let id = first_tok(s)?;
+        if !local_ids.contains(&id) {
+            local_ids.push(id);
+        }
+    }
+    let mut cloud_ids = Vec::with_capacity(2);
+    for s in ["CLOUD", "C"] {
+        let id = first_tok(s)?;
+        if !cloud_ids.contains(&id) {
+            cloud_ids.push(id);
+        }
+    }
+    if local_ids.iter().any(|id| cloud_ids.contains(id)) {
+        return Err("reassess: LOCAL and CLOUD share a first token id".to_string());
+    }
+    let local_count = local_ids.len();
+    local_ids.extend(cloud_ids);
+    Ok((local_ids, local_count))
+}
+
+/// Compute calibrated `P(CLOUD)` over `[local_candidates..., cloud_candidates...]` using the
+/// canonical `decision::scoring::softmax_temperature` readout scorer.
+fn score_local_vs_cloud_prob(logits: &[f64], local_count: usize) -> Option<f64> {
+    if local_count == 0 || logits.len() <= local_count {
+        return None;
+    }
+    let probs = crate::decision::softmax_temperature(logits, 1.0).ok()?;
+    let p_cloud: f64 = probs[local_count..].iter().sum();
+    p_cloud.is_finite().then_some(p_cloud)
+}
+
 async fn run_context_assessment(
     s: &Arc<OpenAiServerState>,
     body: &Value,
     prompt: &str,
     session_key: Option<&str>,
 ) -> Result<String, String> {
-    // Ride the warm conversation KV cache: the audit reuses the client's exact messages and every
-    // field that renders into the prompt so the prefix matches the served conversation. The Qwen4
-    // template emits the reasoning effort in a leading system turn ("Reasoning effort is set to
-    // <effort>.") and renders the tool definitions into a `# Tools` system section, so overriding
-    // reasoning_effort / chat_template_kwargs or dropping tools would diverge the prefix and force
-    // a full re-prefill — preserve them (thinking and tools stay as served). `tool_choice:"none"`
-    // keeps the rendered tools section but lets the LOCAL/CLOUD choice grammar win (tools + output
-    // grammars otherwise cannot combine) and empties the tool parser. Only output-shaping params
-    // that conflict with the constrained answer or could inflate the decode budget are stripped,
-    // and max_tokens is capped so a client cannot force an unbounded generation on the serving GPU.
+    // Ride the warm conversation KV cache via a 0-decode-step candidate-logit readout: the audit
+    // reuses the client's exact messages and every field that renders into the prompt (leading
+    // `reasoning_effort` system turn + `# Tools` system section) so the radix prefix matches the
+    // served conversation. After rendering, any open `<think>` tag at the very tail is closed with
+    // `\n</think>\n\n` (leaving the warm prefix intact) and the engine scores `LOCAL` vs `CLOUD`
+    // first-token logits in a single prefill pass with zero decode steps.
     let mut req = body.clone();
     let obj = req
         .as_object_mut()
@@ -2205,6 +2286,7 @@ async fn run_context_assessment(
     }));
     for k in [
         "response_format",
+        "structured_outputs",
         "parallel_tool_calls",
         "max_completion_tokens",
         "min_tokens",
@@ -2243,25 +2325,10 @@ async fn run_context_assessment(
     }
     obj.insert("model".to_string(), json!(s.model_name.clone()));
     obj.insert("stream".to_string(), json!(false));
-    obj.insert("max_tokens".to_string(), json!(1024));
-    // Keep the internal routing probe repeatable even when user-facing sampling is unseeded.
-    if obj.get("seed").is_none_or(Value::is_null) {
-        obj.insert(
-            "seed".to_string(),
-            json!(s.worker.default_sampling_params.seed),
-        );
-    }
-    // Bound probe thinking (sampling-only constraint, does not alter the rendered prompt prefix)
-    // so an unbounded-thinking server cannot exhaust max_tokens=1024 inside `<think>` and fail
-    // open with an empty verdict.
-    obj.insert("thinking_token_budget".to_string(), json!(512));
+    obj.insert("max_tokens".to_string(), json!(1));
     obj.insert("tool_choice".to_string(), json!("none"));
-    obj.insert(
-        "structured_outputs".to_string(),
-        json!({"choice": ["LOCAL", "CLOUD"]}),
-    );
 
-    let admission = s
+    let _admission = s
         .admission
         .clone()
         .try_acquire_owned()
@@ -2270,16 +2337,25 @@ async fn run_context_assessment(
     // preprocessing semaphore (same as the request path) so a due re-assessment never blocks a
     // Tokio worker for a full-context prepare.
     let prep_state = s.clone();
-    let mut prepared = cpu_with(
+    let (mut prepared, candidate_ids, local_count) = cpu_with(
         s,
-        move || prepare(&prep_state, req, true, PrepareMode::Generate),
+        move || {
+            let mut prepared = prepare(&prep_state, req, true, PrepareMode::Generate)?;
+            let tokenizer = prep_state
+                .worker
+                .tokenizer
+                .as_ref()
+                .ok_or_else(|| PrepareError::BadRequest("tokenizer unavailable".to_string()))?;
+            append_think_close_suffix(&mut prepared.prompt, tokenizer);
+            let (candidate_ids, local_count) = resolve_local_cloud_candidate_tokens(tokenizer)
+                .map_err(PrepareError::BadRequest)?;
+            Ok((prepared, candidate_ids, local_count))
+        },
         prepare_openai_err,
     )
     .await
     .map_err(|e| format!("reassess prepare: {}", e.1.0["error"]["message"]))?;
     let prompt_len = prepared.prompt.len();
-    let id = "reassess".to_string();
-    let mut log = prepared.turn_log(id.clone(), "chat", s.max_healthy_model_len());
     let (_dp_rank, target_worker, inflight_guard) = s
         .select_worker_with_affinity(
             prepared.lora_id,
@@ -2289,66 +2365,30 @@ async fn run_context_assessment(
             None,
         )
         .map_err(|e| format!("reassess worker select: {e:?}"))?;
-    prepared.params.max_tokens = clamp_max_tokens_for_worker(
-        prepared.params.max_tokens,
-        prompt_len,
-        target_worker.max_model_len(),
-        "messages",
-    )
-    .map_err(|e| {
-        format!(
-            "reassess max_tokens: {}",
-            prepare_openai_err(e).1.0["error"]["message"]
-        )
-    })?;
-    let mut generation = target_worker
-        .submit_with_images_lora_and_budget_mode(
-            prepared.prompt,
-            prepared.images,
-            prepared.params.clone(),
-            prepared.constraint,
-            prepared.lora_id,
-            prepared.soft_output_budget,
-        )
-        .map_err(|e| format!("reassess submit: {e:?}"))?;
-    generation.attach_inflight_guard(inflight_guard);
-    log.track_cache(
-        generation.cached_tokens.clone(),
-        generation.cache_lookup.clone(),
-    );
-    let mut output = std::pin::pin!(output_stream(
-        s.clone(),
-        generation,
-        prepared.params,
-        prepared.parser,
-        prepared.served_model,
-        true,
-        prompt_len,
-        id,
-        log,
-        admission,
-        None,
-    ));
-    while let Some(item) = output.next().await {
-        match item {
-            Output::Complete(value) => {
-                let content = value["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                if content.is_empty() {
-                    return Err(
-                        "reassess: empty verdict (truncated or unparseable audit)".to_string()
-                    );
-                }
-                return Ok(content);
-            }
-            Output::Error(e) => return Err(format!("reassess generation: {e:?}")),
-            Output::Delta(_) => {}
-        }
+    if prompt_len >= target_worker.max_model_len() {
+        return Err(format!(
+            "reassess prompt length {prompt_len} reaches model limit {}",
+            target_worker.max_model_len()
+        ));
     }
-    Err("reassess: engine stream ended without completion".to_string())
+    let (logits, _cached_tokens) = super::decision_http::run_candidate_logits_query(
+        target_worker,
+        std::mem::take(&mut prepared.prompt),
+        std::mem::take(&mut prepared.images),
+        candidate_ids,
+        None,
+        prepared.lora_id,
+        inflight_guard,
+    )
+    .await
+    .map_err(|(status, json)| format!("reassess logit readout {status}: {}", json.0))?;
+    let p_cloud = score_local_vs_cloud_prob(&logits, local_count)
+        .ok_or_else(|| "reassess: invalid or non-finite candidate logits".to_string())?;
+    Ok(if p_cloud >= CONTEXT_ASSESS_CLOUD_THRESHOLD {
+        "CLOUD".to_string()
+    } else {
+        "LOCAL".to_string()
+    })
 }
 
 enum Output {
@@ -4684,5 +4724,66 @@ mod tests {
         );
         assert_eq!(anth_adapt_bonsai["thinking"]["type"], "adaptive");
         assert_eq!(anth_adapt_bonsai["output_config"]["effort"], "low");
+    }
+
+    #[test]
+    fn context_assess_logit_readout_scoring_and_threshold() {
+        // Strong LOCAL signal -> well below threshold.
+        let p_local = super::score_local_vs_cloud_prob(&[8.0, 2.0, 1.0], 2).unwrap();
+        assert!(p_local < super::CONTEXT_ASSESS_CLOUD_THRESHOLD);
+
+        // Borderline 55/45 leaning CLOUD stays LOCAL under 0.65 threshold.
+        let p_border = super::score_local_vs_cloud_prob(&[0.0, 0.2], 1).unwrap();
+        assert!(p_border > 0.5 && p_border < super::CONTEXT_ASSESS_CLOUD_THRESHOLD);
+
+        // Clear CLOUD signal crosses 0.65 threshold.
+        let p_cloud = super::score_local_vs_cloud_prob(&[1.0, 0.5, 4.0], 2).unwrap();
+        assert!(p_cloud >= super::CONTEXT_ASSESS_CLOUD_THRESHOLD);
+
+        // Non-finite or invalid slice bounds fail cleanly.
+        assert!(super::score_local_vs_cloud_prob(&[f64::NAN, 1.0], 1).is_none());
+        assert!(super::score_local_vs_cloud_prob(&[1.0, f64::INFINITY], 1).is_none());
+        assert!(super::score_local_vs_cloud_prob(&[1.0], 1).is_none());
+    }
+
+    #[test]
+    fn context_assess_append_think_close_suffix_preserves_prefix() {
+        use std::collections::HashMap;
+        use tokenizers::Tokenizer;
+        use tokenizers::models::wordlevel::WordLevel;
+
+        let mut vocab = HashMap::new();
+        vocab.insert("<think>".to_string(), 10u32);
+        vocab.insert("</think>".to_string(), 11u32);
+        vocab.insert("\n".to_string(), 12u32);
+        vocab.insert("\n\n".to_string(), 13u32);
+        vocab.insert("LOCAL".to_string(), 14u32);
+        vocab.insert("L".to_string(), 15u32);
+        vocab.insert("CLOUD".to_string(), 16u32);
+        vocab.insert("C".to_string(), 17u32);
+        vocab.insert("<unk>".to_string(), 0u32);
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("<unk>".to_string())
+            .build()
+            .unwrap();
+        let tok = Tokenizer::new(model);
+
+        // Open `<think>` at tail gets closed without touching earlier prefix tokens.
+        let mut prompt = vec![1, 2, 3, 10, 12];
+        super::append_think_close_suffix(&mut prompt, &tok);
+        assert_eq!(&prompt[..5], &[1, 2, 3, 10, 12]);
+        assert!(prompt[5..].contains(&11));
+
+        // Already closed `<think>...</think>` is a no-op.
+        let mut closed = vec![1, 2, 10, 12, 11, 13];
+        let orig = closed.clone();
+        super::append_think_close_suffix(&mut closed, &tok);
+        assert_eq!(closed, orig);
+
+        // Candidate token resolution produces disjoint LOCAL and CLOUD groups.
+        let (ids, local_count) = super::resolve_local_cloud_candidate_tokens(&tok).unwrap();
+        assert_eq!(local_count, 2);
+        assert_eq!(ids, vec![14, 15, 16, 17]);
     }
 }
