@@ -222,6 +222,21 @@ class SweTracesTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_build_serve_cmd_forwards_max_vram(self):
+        args = runner.parse_args([
+            "--spawn-server",
+            "--model", "nchapman/Qwen4-35B-A3B-W4A16-HGPTQ",
+            "--tp", "1",
+            "--dp", "1",
+            "--speculative", "mtp",
+            "--mtp-k", "3",
+            "--max-vram", "12g",
+            "--output", "/tmp/out",
+        ])
+        cmd = runner.build_serve_cmd(args, 18080)
+        idx = cmd.index("--max-vram")
+        self.assertEqual(cmd[idx + 1], "12g")
+
 
 if __name__ == "__main__":
     unittest.main()

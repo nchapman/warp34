@@ -162,9 +162,15 @@ class RunSuiteTests(unittest.TestCase):
         self.assertIn("soak", qualify_names)
         self.assertIn("serving-matrix", qualify_names)
         self.assertIn("swe-traces-128k", qualify_names)
+        self.assertIn("swe-traces-offload-12g", qualify_names)
         self.assertNotIn("swebench-slice", qualify_names)
-        needle_stage = next(s for s in suite.build_tier_stages("qualify", tmp) if s.name == "needle-gates")
+        qualify_stages = suite.build_tier_stages("qualify", tmp)
+        needle_stage = next(s for s in qualify_stages if s.name == "needle-gates")
         self.assertEqual(needle_stage.gpu_mode, "single")
+        offload_swe = next(s for s in qualify_stages if s.name == "swe-traces-offload-12g")
+        self.assertEqual(offload_swe.gpu_mode, "single")
+        self.assertIn("--max-vram", offload_swe.cmd)
+        self.assertIn("12g", offload_swe.cmd)
 
     def test_stage_env_pins_single_gpu_and_preserves_multi_gpu(self) -> None:
         single = suite.Stage("needle-gates", ("echo",), "single")

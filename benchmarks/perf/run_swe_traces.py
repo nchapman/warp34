@@ -89,6 +89,8 @@ def build_serve_cmd(args: argparse.Namespace, port: int) -> list[str]:
         cmd.extend(["--kv-pages", str(args.kv_pages)])
     if args.max_num_seqs is not None:
         cmd.extend(["--max-num-seqs", str(args.max_num_seqs)])
+    if args.max_vram:
+        cmd.extend(["--max-vram", str(args.max_vram)])
     if args.speculative and args.speculative != "none":
         spec_arg = "dflash2" if args.speculative in ("dflash", "dflash2") else args.speculative
         cmd.extend(["--speculative", spec_arg])
@@ -428,6 +430,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--kv-pages", type=int, default=None)
     ap.add_argument("--max-model-len", type=int, default=262144)
     ap.add_argument("--max-num-seqs", type=int, default=None)
+    ap.add_argument("--max-vram", default=None, help="VRAM budget for tiered expert offload (e.g. 12g, 8g)")
     ap.add_argument("--speculative", default="mtp", choices=("none", "mtp", "dflash", "dflash2"))
     ap.add_argument("--mtp-k", type=int, default=3)
     ap.add_argument("--draft-model", "--dflash-model", dest="draft_model", default=None)
