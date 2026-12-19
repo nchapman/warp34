@@ -481,7 +481,7 @@ impl DFlash2Config {
             || selector_invalid
             || cfg.mask_token < 0
             || cfg.mask_token as usize >= m.vocab_size
-            || !matches!(m.hidden_size, 2048 | 2560 | 4096 | 5120)
+            || !matches!(m.hidden_size, 2048 | 2560 | 4096 | 5120 | 6656)
             || !matches!(m.head_dim, 128 | 256)
             || m.num_attention_heads == 0
             || m.num_key_value_heads == 0
@@ -990,7 +990,7 @@ fn weight_arena_bytes(
 }
 
 fn dflash_ring_params(cfg: &DFlash2Config, tp: usize, target_tiered_moe: bool) -> (usize, usize) {
-    if cfg.model.hidden_size == 5120 && tp > 1 {
+    if cfg.model.hidden_size >= 5120 && tp > 1 {
         (
             MAX_DFLASH_BATCH_SLOTS,
             ((cfg.window + cfg.block_size).div_ceil(DFLASH2_KV_PAGE_BLOCK_TOKENS) + 16).max(144),
@@ -5708,6 +5708,67 @@ mod memory_tests {
         )
         .unwrap();
         assert!(DFlash2Config::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn dflash2_muse_glimmer_1_5_6656_config_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mg_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {
+                "rope_theta": 500000.0,
+                "rope_type": "default"
+            },
+            "vocab_size": 202048,
+            "max_position_embeddings": 1048576,
+            "hidden_act": "silu",
+            "attention_bias": false,
+            "tie_word_embeddings": false,
+            "is_causal": false,
+            "num_target_layers": 52,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 201818,
+                "target_layer_ids": [1, 13, 25, 37, 49],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16
+            },
+            "sliding_window": 2048,
+            "use_sliding_window": true,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention"
+            ]
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&mg_cfg).unwrap(),
+        )
+        .unwrap();
+        let cfg = DFlash2Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.model.hidden_size, 6656);
+        assert_eq!(cfg.model.head_dim, 128);
+        assert_eq!(cfg.block_size, 16);
+        assert_eq!(cfg.target_layers, vec![1, 13, 25, 37, 49]);
+        assert_eq!(cfg.taps, 2);
+        assert_eq!(cfg.group, 16);
+        assert_eq!(cfg.selector_rank, 256);
+        assert_eq!(cfg.top_k, 16);
+        assert_eq!(cfg.window, 2048);
+        assert_eq!(cfg.mask_token, 201818);
     }
 
     #[test]
