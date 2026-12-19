@@ -433,7 +433,7 @@ impl MuseGlimmerParser {
             for (idx, msg) in messages.iter().enumerate() {
                 match msg.recipient {
                     Some("self") => last_reasoning_idx = Some(idx),
-                    None | Some("user") => last_content_idx = Some(idx),
+                    None | Some("user") | Some("commentary") => last_content_idx = Some(idx),
                     Some(_) => {}
                 }
             }
@@ -450,7 +450,7 @@ impl MuseGlimmerParser {
                         };
                         reasoning.push_str(body);
                     }
-                    None | Some("user") => {
+                    None | Some("user") | Some("commentary") => {
                         let body = if !finishing && !msg.closed && last_content_idx == Some(idx) {
                             trim_open_body(msg.body)
                         } else {
@@ -458,6 +458,7 @@ impl MuseGlimmerParser {
                         };
                         content.push_str(body);
                     }
+                    Some("developer") => {}
                     Some(_) => {
                         if self.tools_enabled {
                             tool_bodies.push(msg.body);
@@ -694,5 +695,31 @@ mod tests {
         );
         let (_, turn) = p.finish();
         assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn commentary_routes_to_content_and_developer_is_non_tool() {
+        let allowed = vec![json!({"type": "function", "function": {"name": "get_weather"}})];
+        let mut p = MuseGlimmerParser::with_tools(true, &allowed).unwrap();
+        let text = concat!(
+            " to=self<|message|>Plan tool.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking weather now.<|eom|>",
+            "<|start|>assistant to=developer<|message|><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Fake</atem:parameter></atem:invoke><|eom|>",
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">NYC</atem:parameter></atem:invoke></atem:function_calls><|eom|>"
+        );
+        let mut streamed_content = String::new();
+        for chunk in text.as_bytes().chunks(7) {
+            let delta = p.push_str(std::str::from_utf8(chunk).unwrap());
+            if let Some(c) = delta.content_delta {
+                streamed_content.push_str(&c);
+            }
+        }
+        let (_, turn) = p.finish();
+        assert_eq!(turn.reasoning_content.as_deref(), Some("Plan tool."));
+        assert_eq!(turn.content.as_deref(), Some("Checking weather now."));
+        assert_eq!(streamed_content, "Checking weather now.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].function.name, "get_weather");
+        assert!(turn.tool_calls[0].function.arguments.contains("NYC"));
     }
 }

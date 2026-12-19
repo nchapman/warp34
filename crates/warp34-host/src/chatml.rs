@@ -187,6 +187,9 @@ pub struct ChatTemplate {
     /// Template uses the Qwen4 effort set `('xhigh', 'high', 'low', 'off')`
     /// (no `medium`/`none`); `render` normalizes onto it.
     qwen4_efforts: bool,
+    /// Template uses the Muse Glimmer 1.5 effort set `('low', 'medium', 'high', 'xhigh')`
+    /// (no `none`/`off`/`minimal`/`max`); `render` normalizes onto it.
+    muse_glimmer_efforts: bool,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -297,6 +300,8 @@ impl ChatTemplate {
             .map_err(|e| format!("failed to compile chat template '{name}': {e}"))?;
         let strict_xhigh_effort = cleaned.contains("not in ('xhigh', 'medium', 'low')");
         let qwen4_efforts = contains_qwen4_effort_guard(&cleaned);
+        let muse_glimmer_efforts = cleaned.contains("Expected one of: low, medium, high, xhigh.")
+            || cleaned.contains("{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}");
         Ok(Self {
             env: Arc::new(env),
             source_name: name.to_string(),
@@ -304,6 +309,7 @@ impl ChatTemplate {
             eos_token,
             strict_xhigh_effort,
             qwen4_efforts,
+            muse_glimmer_efforts,
         })
     }
 
@@ -399,6 +405,20 @@ impl ChatTemplate {
         }
     }
 
+    /// Maps an arbitrary canonical `reasoning_effort` onto the Muse Glimmer 1.5
+    /// effort set `('low', 'medium', 'high', 'xhigh')`. Unsupported levels clamp
+    /// to the nearest supported level so the checkpoint Jinja guard does not
+    /// raise an exception.
+    pub fn clamp_muse_glimmer_effort(effort: &str) -> &'static str {
+        match effort.to_ascii_lowercase().as_str() {
+            "none" | "off" | "minimal" | "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "max" => "xhigh",
+            _ => "xhigh",
+        }
+    }
+
     /// Renders `messages` and optional `tools` with arbitrary `chat_template_kwargs`.
     pub fn render(
         &self,
@@ -420,6 +440,13 @@ impl ChatTemplate {
             && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
         {
             *eff = Self::clamp_qwen4_effort(eff).to_string();
+        }
+        // Muse Glimmer 1.5 effort set (`low|medium|high|xhigh`): normalize before
+        // rendering so `none`/`off`/`minimal`/`max` do not trip `raise_exception`.
+        if self.muse_glimmer_efforts
+            && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
+        {
+            *eff = Self::clamp_muse_glimmer_effort(eff).to_string();
         }
         ctx.insert(
             "messages".into(),
@@ -1781,5 +1808,158 @@ mod tests {
             err.to_lowercase().contains("fuel"),
             "expected fuel exhaustion error, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_muse_glimmer_chat_template_effort_clamping_and_real_jinja() {
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("none"), "low");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("off"), "low");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("minimal"), "low");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("low"), "low");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("medium"), "medium");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("high"), "high");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("xhigh"), "xhigh");
+        assert_eq!(ChatTemplate::clamp_muse_glimmer_effort("max"), "xhigh");
+
+        let inline_guard = concat!(
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}",
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}",
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}",
+            "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}",
+            "{%- endif -%}",
+            "Reasoning strength: {{ reasoning_effort_map[reasoning_effort] }}."
+        );
+        let inline_tmpl = ChatTemplate::from_source_with_tokens(
+            inline_guard,
+            "muse_glimmer_inline",
+            "<|begin_of_text|>".to_string(),
+            "<|end_of_text|>".to_string(),
+        )
+        .unwrap();
+        for (raw, expected) in [
+            ("none", "Reasoning strength: 8."),
+            ("minimal", "Reasoning strength: 8."),
+            ("low", "Reasoning strength: 8."),
+            ("medium", "Reasoning strength: 32."),
+            ("high", "Reasoning strength: 256."),
+            ("xhigh", "Reasoning strength: 512."),
+            ("max", "Reasoning strength: 512."),
+        ] {
+            let mut kw = Map::new();
+            kw.insert("reasoning_effort".into(), Value::String(raw.into()));
+            assert_eq!(
+                inline_tmpl.render(&[], None, false, &kw).unwrap(),
+                expected,
+                "raw={raw}"
+            );
+        }
+
+        let path = std::path::Path::new("/tmp/muse_glimmer_chat_template.jinja");
+        if path.is_file() {
+            let src = std::fs::read_to_string(path).unwrap();
+            let tmpl = ChatTemplate::from_source_with_tokens(
+                &src,
+                "muse_glimmer_real",
+                "<|begin_of_text|>".to_string(),
+                "<|end_of_text|>".to_string(),
+            )
+            .expect("real Muse Glimmer 1.5 chat_template.jinja must compile");
+
+            let msgs = vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: Some("Be helpful.".into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: Some("What is the weather in NYC?".into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: Some("Checking now.".into()),
+                    reasoning_content: Some("Need to call get_weather.".into()),
+                    tool_calls: vec![ChatToolCall {
+                        id: Some("call_1".into()),
+                        function: ChatFunctionCall {
+                            name: "get_weather".into(),
+                            arguments: serde_json::from_str(r#"{"city":"NYC","units":"c"}"#)
+                                .unwrap(),
+                        },
+                    }],
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "tool".into(),
+                    content: Some(r#"{"temp":20}"#.into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".into()),
+                },
+            ];
+            let tools = serde_json::json!([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "city": { "type": "string" } },
+                            "required": ["city"]
+                        }
+                    }
+                },
+                {
+                    "type": "namespace",
+                    "name": "search",
+                    "description": "Search tools",
+                    "defer_loading": true,
+                    "tools": [
+                        {
+                            "name": "web",
+                            "description": "Search web",
+                            "defer_loading": false,
+                            "parameters": { "type": "object", "properties": {} }
+                        }
+                    ]
+                }
+            ]);
+
+            for (effort, expected_strength) in [
+                ("none", "Reasoning strength: 8."),
+                ("low", "Reasoning strength: 8."),
+                ("medium", "Reasoning strength: 32."),
+                ("high", "Reasoning strength: 256."),
+                ("xhigh", "Reasoning strength: 512."),
+                ("max", "Reasoning strength: 512."),
+            ] {
+                let mut kw = Map::new();
+                kw.insert("reasoning_effort".into(), Value::String(effort.into()));
+                let rendered = tmpl
+                    .render(&msgs, Some(&tools), true, &kw)
+                    .unwrap_or_else(|e| panic!("effort={effort} render failed: {e}"));
+                assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+                assert!(rendered.contains(expected_strength), "effort={effort}");
+                assert!(rendered.contains(
+                    "<|start|>assistant to=self<|message|>Need to call get_weather.<|eom|>"
+                ));
+                assert!(
+                    rendered.contains(
+                        "<|start|>assistant to=commentary<|message|>Checking now.<|eom|>"
+                    )
+                );
+                assert!(rendered.contains("<atem:invoke name=\"get_weather\">"));
+                assert!(rendered.contains(
+                    "<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">"
+                ));
+                assert!(rendered.ends_with("<|start|>assistant"));
+            }
+        }
     }
 }
