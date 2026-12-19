@@ -1262,7 +1262,9 @@ pub(super) fn evaluate_serving_kv_candidate_budget_with_mtp_weights(
     lora_reserve: LoraCapacityReserve,
     auto_fit_mode: bool,
 ) -> Option<(usize, bool, usize)> {
-    if cfg.head_dim != 256 && !matches!(kv_policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16) {
+    if !matches!(cfg.head_dim, 128 | 256)
+        && !matches!(kv_policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
+    {
         return None;
     }
     if matches!(kv_policy, KvFormatPolicy::Fp8) && !supports_fp8_kv {

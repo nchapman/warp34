@@ -1281,7 +1281,7 @@ impl Qwen3_5ModelRank {
 
         let mut selected_policy = requested_policy;
         let mut policy_adjusted = false;
-        if cfg.head_dim != 256
+        if !matches!(cfg.head_dim, 128 | 256)
             && allow_kv_format_stepdown
             && !matches!(selected_policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
         {
@@ -1298,7 +1298,7 @@ impl Qwen3_5ModelRank {
         });
         let can_stepdown_tq4_all = allow_kv_format_stepdown
             && selected_policy == KvFormatPolicy::Tq4
-            && cfg.head_dim == 256;
+            && matches!(cfg.head_dim, 128 | 256);
 
         // Try `auto_mode = true` (preserving full vision + multi-slot headroom) across
         // `[selected_policy, Tq4All]` before falling back to `auto_mode = false` so explicit
@@ -1602,10 +1602,11 @@ impl Qwen3_5ModelRank {
     ) -> Result<PrePoolModelRank> {
         let requested_kv_pages = capacity.kv_pages;
         Self::validate_tp_geometry(cfg, tp_size)?;
-        if cfg.head_dim != 256 && !matches!(kv_policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
+        if !matches!(cfg.head_dim, 128 | 256)
+            && !matches!(kv_policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
         {
             return Err(loader_err_msg(format!(
-                "unsupported KV format {kv_policy:?} for head_dim={} (TQ4 and Q8_0 require head_dim=256; use --kv-format fp16)",
+                "unsupported KV format {kv_policy:?} for head_dim={} (TQ4, Q8_0, and FP8 require head_dim=128 or 256; use --kv-format fp16)",
                 cfg.head_dim
             )));
         }

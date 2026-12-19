@@ -33,6 +33,17 @@ struct block_q8_0_64 {
 static_assert(sizeof(block_q8_0_64) == 68, "block_q8_0_64 must be 68 bytes");
 static_assert(alignof(block_q8_0_64) == 4, "block_q8_0_64 must be 4-byte aligned");
 
+// block_fp8_e4m3_128: 132 bytes per 128-dim head (`sm_89+` hardware FP8 E4M3).
+// Contiguous 128-byte `qs` payload at offset 0 followed by one FP32 scale `d0` at offset 128
+// so every row is 4-byte aligned (`132 = 33 * 4`), enabling single-instruction `uint32_t`
+// (`LDG.E.32` / `STG.E.32`) warp I/O (32 lanes x 4 bytes = 128 bytes).
+struct block_fp8_e4m3_128 {
+    uint8_t qs[128];
+    float   d0;
+};
+static_assert(sizeof(block_fp8_e4m3_128) == 132, "block_fp8_e4m3_128 must be 132 bytes");
+static_assert(alignof(block_fp8_e4m3_128) == 4, "block_fp8_e4m3_128 must be 4-byte aligned");
+
 // block_fp8_e4m3_256: 264 bytes per 256-dim head (`sm_89+` hardware FP8 E4M3).
 // Contiguous 256-byte `qs` payload at offset 0 followed by two FP32 per-128 scales
 // (`d0` for [0..128), `d1` for [128..256)) at offset 256 so every row is 8-byte aligned
@@ -103,6 +114,53 @@ __device__ __forceinline__ void wht256_warp(float (&v)[8], int lane) {
         float a = v[i], b = v[i + 4];
         v[i] = (a + b) * 0.0625f;
         v[i + 4] = (a - b) * 0.0625f;
+    }
+}
+
+// 128-point Walsh-Hadamard transform on a single warp holding v[0..3] at
+// col = lane + 32 * j (j = 0..3). Stages h = 1..16 use intra-warp shuffles;
+// stages h = 32, 64 operate directly on each thread's register pair with zero
+// shared memory and zero __syncthreads(). Self-inverse (1/sqrt(128) scaling).
+__device__ __forceinline__ void wht128_warp(float (&v)[4], int lane) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float val = v[j];
+#pragma unroll
+        for (int h = 1; h < 32; h <<= 1) {
+            float o = __shfl_xor_sync(0xffffffffu, val, h);
+            val = (lane & h) ? (o - val) : (val + o);
+        }
+        v[j] = val;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
+        float a = v[j], b = v[j + 1];
+        v[j] = a + b;
+        v[j + 1] = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float a = v[i], b = v[i + 2];
+        v[i] = (a + b) * 0.08838834764831844f;
+        v[i + 2] = (a - b) * 0.08838834764831844f;
+    }
+}
+
+template <int HEAD_DIM>
+__device__ __forceinline__ float tq4_centroid(int idx) {
+    if constexpr (HEAD_DIM == 128) {
+        return kTq4D128Centroids[idx];
+    } else {
+        return kTq4D256Centroids[idx];
+    }
+}
+
+template <int HEAD_DIM>
+__device__ __forceinline__ float tq4_boundary(int idx) {
+    if constexpr (HEAD_DIM == 128) {
+        return kTq4D128Boundaries[idx];
+    } else {
+        return kTq4D256Boundaries[idx];
     }
 }
 

@@ -2042,3 +2042,310 @@ fn test_muse_glimmer_qk_irope_and_d128_swa_fa2_parity() {
         }
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn paged_attention_hd128_compressed_kv_and_split_kv_parity() {
+    let dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let scratch = DeviceBuffer::alloc(0, 8 * 1024 * 1024).unwrap();
+    let mut arena = DeviceArena::new(0, 32 * 1024 * 1024).unwrap();
+    let ex = stream.exec(scratch.addr(), scratch.len_bytes);
+
+    let hd = 128usize;
+    let nq = 32usize;
+    let nkv = 4usize; // GQA=8 (Muse Glimmer TP=2 geometry)
+    let gqa = nq / nkv;
+    let num_pages = 16usize;
+    let seq_len = num_pages * 16; // 256 tokens (triggers short_split Split-KV)
+    let sm_scale = 1.0f32 / (hd as f32).sqrt();
+
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    let mut next_f16 = || -> u16 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let val = ((rng & 0xFFFF) as f32 / 65535.0 - 0.5) * 1.5;
+        f32_to_f16(val)
+    };
+
+    let q_host: Vec<u16> = (0..64 * nq * hd).map(|_| next_f16()).collect();
+    let k_host: Vec<u16> = (0..seq_len * nkv * hd).map(|_| next_f16()).collect();
+    let v_host: Vec<u16> = (0..seq_len * nkv * hd).map(|_| next_f16()).collect();
+
+    let d_q = arena.upload_slice(&q_host, &stream).unwrap();
+    let d_k = arena.upload_slice(&k_host, &stream).unwrap();
+    let d_v = arena.upload_slice(&v_host, &stream).unwrap();
+    let d_out_fast = DeviceBuffer::alloc(0, 64 * nq * hd * 2).unwrap();
+    let d_out_16q = DeviceBuffer::alloc(0, 64 * nq * hd * 2).unwrap();
+
+    let bt: Vec<i32> = (0..num_pages as i32)
+        .map(|i| (i * 5 + 3) % (num_pages as i32))
+        .collect();
+    let slots: Vec<i32> = (0..seq_len)
+        .map(|t| bt[t / 16] * 16 + (t % 16) as i32)
+        .collect();
+    let d_bt = arena.upload_slice(&bt, &stream).unwrap();
+    let d_slots = arena.upload_slice(&slots, &stream).unwrap();
+    let d_seq = arena.upload_slice(&[seq_len as i32], &stream).unwrap();
+    let d_qstart_w = arena
+        .upload_slice(&[0i32, seq_len as i32], &stream)
+        .unwrap();
+    let d_ctx_w = arena.upload_slice(&[0i32], &stream).unwrap();
+
+    let cpu_ref = |q_len: usize, swa: i32| -> Vec<f32> {
+        let mut out = vec![0.0f32; q_len * nq * hd];
+        let ctx_before = seq_len - q_len;
+        for t in 0..q_len {
+            let q_pos = ctx_before + t;
+            let k_min = if swa > 0 {
+                (q_pos as i32 - swa + 1).max(0) as usize
+            } else {
+                0
+            };
+            for qh in 0..nq {
+                let kvh = qh / gqa;
+                let q_off = (t * nq + qh) * hd;
+                let mut scores = Vec::with_capacity(q_pos - k_min + 1);
+                let mut m = f32::NEG_INFINITY;
+                for kp in k_min..=q_pos {
+                    let k_off = (kp * nkv + kvh) * hd;
+                    let mut dot = 0.0f32;
+                    for c in 0..hd {
+                        dot += f16_to_f32(q_host[q_off + c]) * f16_to_f32(k_host[k_off + c]);
+                    }
+                    let sc = dot * sm_scale;
+                    if sc > m {
+                        m = sc;
+                    }
+                    scores.push(sc);
+                }
+                let mut l = 0.0f32;
+                let mut acc = vec![0.0f32; hd];
+                for (idx, &sc) in scores.iter().enumerate() {
+                    let p = (sc - m).exp();
+                    l += p;
+                    let v_off = ((k_min + idx) * nkv + kvh) * hd;
+                    for c in 0..hd {
+                        acc[c] += p * f16_to_f32(v_host[v_off + c]);
+                    }
+                }
+                let out_off = (t * nq + qh) * hd;
+                for c in 0..hd {
+                    out[out_off + c] = acc[c] / l;
+                }
+            }
+        }
+        out
+    };
+
+    let supports_fp8 = dev.props().unwrap().supports_fp8_kv();
+    let mut formats = vec![
+        (
+            "fp16",
+            ffi::WARP34_KV_FORMAT_FP16,
+            ffi::WARP34_KV_TRANSFORM_IDENTITY,
+            256usize,
+            4e-3f32,
+        ),
+        (
+            "q8_0",
+            ffi::WARP34_KV_FORMAT_Q8_0,
+            ffi::WARP34_KV_TRANSFORM_IDENTITY,
+            136usize,
+            1.5e-2f32,
+        ),
+        (
+            "q8_0_rot",
+            ffi::WARP34_KV_FORMAT_Q8_0,
+            ffi::WARP34_KV_TRANSFORM_RADEMACHER_WHT256,
+            136usize,
+            1.5e-2f32,
+        ),
+        (
+            "tq4_wht128",
+            ffi::WARP34_KV_FORMAT_TQ4,
+            ffi::WARP34_KV_TRANSFORM_RADEMACHER_WHT256,
+            66usize,
+            6e-2f32,
+        ),
+    ];
+    if supports_fp8 {
+        formats.push((
+            "fp8",
+            ffi::WARP34_KV_FORMAT_FP8_E4M3,
+            ffi::WARP34_KV_TRANSFORM_IDENTITY,
+            132usize,
+            3.5e-2f32,
+        ));
+        formats.push((
+            "fp8_rot",
+            ffi::WARP34_KV_FORMAT_FP8_E4M3,
+            ffi::WARP34_KV_TRANSFORM_RADEMACHER_WHT256,
+            132usize,
+            3.5e-2f32,
+        ));
+    }
+
+    for (name, fmt, xform, row_bytes, tol_vs_fp32) in formats {
+        let head_stride = (16 * row_bytes) as u64;
+        let page_stride = (nkv * 16 * row_bytes) as u64;
+        let k_pool = DeviceBuffer::alloc(0, num_pages * page_stride as usize).unwrap();
+        let v_pool = DeviceBuffer::alloc(0, num_pages * page_stride as usize).unwrap();
+        let layout = ffi::Warp34KvLayerLayout {
+            k_base: k_pool.addr(),
+            v_base: v_pool.addr(),
+            k_page_stride_bytes: page_stride,
+            k_head_stride_bytes: head_stride,
+            k_token_stride_bytes: row_bytes as u64,
+            v_page_stride_bytes: page_stride,
+            v_head_stride_bytes: head_stride,
+            v_token_stride_bytes: row_bytes as u64,
+            local_kv_heads: nkv as i32,
+            head_dim: hd as i32,
+            block_size: 16,
+            k_format: fmt,
+            v_format: fmt,
+            k_transform: xform,
+            v_transform: xform,
+            namespace_id: ffi::WARP34_KV_NAMESPACE_TARGET_FULL_ATTN,
+            layer_id: 0,
+            reserved: 0,
+        };
+        let write_batch = ffi::Warp34AttentionBatch {
+            num_reqs: 1,
+            total_tokens: seq_len as i32,
+            max_q_len: seq_len as i32,
+            max_seq_len: seq_len as i32,
+            max_blocks_per_req: num_pages as i32,
+            mask_mode: ffi::WARP34_ATTN_MASK_CAUSAL,
+            sliding_window: 0,
+            sm_scale,
+            query_start_loc: d_qstart_w as *const i32,
+            context_lens_before: d_ctx_w as *const i32,
+            seq_lens_after: d_seq as *const i32,
+            block_tables: d_bt as *const i32,
+            write_slot_mapping: d_slots as *const i32,
+            valid_token_mask: core::ptr::null(),
+            valid_req_mask: core::ptr::null(),
+            reserved: 0,
+        };
+        // SAFETY: All device pointers belong to live allocations sized for `seq_len` tokens.
+        let rc_w = unsafe {
+            ffi::warp34_kv_cache_write(
+                &ex,
+                &layout,
+                &write_batch,
+                d_k as *const core::ffi::c_void,
+                d_v as *const core::ffi::c_void,
+            )
+        };
+        assert_eq!(rc_w, 0, "kv_cache_write hd128 failed for {name}");
+
+        for (q_len, swa, force_prefill) in [
+            (1usize, 0i32, None),
+            (1usize, 64i32, None),
+            (16usize, 0i32, None),
+            (16usize, 64i32, None),
+            (64usize, 0i32, Some(1i32)),
+            (64usize, 64i32, Some(1i32)),
+            (64usize, 0i32, Some(2i32)),
+        ] {
+            let d_qstart = arena.upload_slice(&[0i32, q_len as i32], &stream).unwrap();
+            let d_ctx = arena
+                .upload_slice(&[(seq_len - q_len) as i32], &stream)
+                .unwrap();
+            let batch = ffi::Warp34AttentionBatch {
+                num_reqs: 1,
+                total_tokens: q_len as i32,
+                max_q_len: q_len as i32,
+                max_seq_len: seq_len as i32,
+                max_blocks_per_req: num_pages as i32,
+                mask_mode: ffi::WARP34_ATTN_MASK_CAUSAL,
+                sliding_window: swa,
+                sm_scale,
+                query_start_loc: d_qstart as *const i32,
+                context_lens_before: d_ctx as *const i32,
+                seq_lens_after: d_seq as *const i32,
+                block_tables: d_bt as *const i32,
+                write_slot_mapping: core::ptr::null(),
+                valid_token_mask: core::ptr::null(),
+                valid_req_mask: core::ptr::null(),
+                reserved: 0,
+            };
+            // SAFETY: Device buffers are sized for up to 64 query tokens and `seq_len` KV tokens.
+            let rc_fast = unsafe {
+                if let Some(mode) = force_prefill {
+                    ffi::warp34_paged_attention_f16_force_kernel_for_test(
+                        &ex,
+                        &layout,
+                        &batch,
+                        d_q as *const core::ffi::c_void,
+                        d_out_fast.addr() as *mut core::ffi::c_void,
+                        nq as i32,
+                        mode,
+                    )
+                } else {
+                    ffi::warp34_paged_attention_f16(
+                        &ex,
+                        &layout,
+                        &batch,
+                        d_q as *const core::ffi::c_void,
+                        d_out_fast.addr() as *mut core::ffi::c_void,
+                        nq as i32,
+                    )
+                }
+            };
+            assert_eq!(
+                rc_fast, 0,
+                "fast hd128 attn failed for {name} q={q_len} swa={swa} mode={force_prefill:?}"
+            );
+            // SAFETY: Device buffers are sized for up to 64 query tokens and `seq_len` KV tokens.
+            let rc_16q = unsafe {
+                ffi::warp34_paged_attention_f16_force_kernel_for_test(
+                    &ex,
+                    &layout,
+                    &batch,
+                    d_q as *const core::ffi::c_void,
+                    d_out_16q.addr() as *mut core::ffi::c_void,
+                    nq as i32,
+                    0,
+                )
+            };
+            assert_eq!(rc_16q, 0, "16q hd128 ref failed for {name} q={q_len}");
+            let elems = q_len * nq * hd;
+            let mut got_fast = vec![0u16; elems];
+            let mut got_16q = vec![0u16; elems];
+            d_out_fast.copy_to_host(&mut got_fast, &stream).unwrap();
+            d_out_16q.copy_to_host(&mut got_16q, &stream).unwrap();
+            stream.synchronize().unwrap();
+
+            let mut max_kernel_diff = 0.0f32;
+            for i in 0..elems {
+                let d = (f16_to_f32(got_fast[i]) - f16_to_f32(got_16q[i])).abs();
+                if d > max_kernel_diff {
+                    max_kernel_diff = d;
+                }
+            }
+            assert!(
+                max_kernel_diff < 2e-3,
+                "hd128 kernel mismatch vs 16q for {name} q={q_len} swa={swa} mode={force_prefill:?}: max_diff={max_kernel_diff}"
+            );
+
+            if q_len <= 16 {
+                let ref_f32 = cpu_ref(q_len, swa);
+                let mut max_fp32_err = 0.0f32;
+                for i in 0..elems {
+                    let e = (f16_to_f32(got_fast[i]) - ref_f32[i]).abs();
+                    if e > max_fp32_err {
+                        max_fp32_err = e;
+                    }
+                }
+                assert!(
+                    max_fp32_err < tol_vs_fp32,
+                    "hd128 accuracy mismatch vs FP32 for {name} q={q_len} swa={swa}: max_err={max_fp32_err} >= {tol_vs_fp32}"
+                );
+            }
+        }
+    }
+}

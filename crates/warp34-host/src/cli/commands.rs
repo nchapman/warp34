@@ -1319,9 +1319,15 @@ pub(crate) fn format_serve_boot_banner(s: &ServeBootSummary) -> String {
         KvFormatPolicy::Tq4 => {
             format!("tq4 ({:.2}x, all-boundary Q8_0)", s.kv_compression_ratio)
         }
-        KvFormatPolicy::Tq4All => "tq4_all (3.88x, 132B/row TQ4 all attention layers)".to_string(),
-        KvFormatPolicy::Fp8 => "fp8 (1.94x, 264B/row hardware E4M3)".to_string(),
-        KvFormatPolicy::Q8_0 => "q8_0 (1.88x, 272B/row)".to_string(),
+        KvFormatPolicy::Tq4All => format!(
+            "tq4_all (3.88x, {}B/row TQ4 all attention layers)",
+            66 * (s.kv_head_dim / 128).max(1)
+        ),
+        KvFormatPolicy::Fp8 => format!(
+            "fp8 (1.94x, {}B/row hardware E4M3)",
+            s.kv_head_dim + 4 * (s.kv_head_dim / 128).max(1)
+        ),
+        KvFormatPolicy::Q8_0 => format!("q8_0 (1.88x, {}B/row)", 68 * (s.kv_head_dim / 64).max(1)),
         KvFormatPolicy::Fp16 => format!("fp16 (1.00x, {}B/row)", s.kv_head_dim.saturating_mul(2)),
         KvFormatPolicy::Bf16 => format!("bf16 (1.00x, {}B/row)", s.kv_head_dim.saturating_mul(2)),
     };

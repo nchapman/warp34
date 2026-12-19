@@ -29,6 +29,40 @@ __device__ void write_kv_row(
         }
         return;
     }
+    if (head_dim == 128 && format == WARP34_KV_FORMAT_Q8_0) {
+        if ((int)(threadIdx.x >> 5) == target_warp) {
+            const int lane = threadIdx.x & 31;
+            block_q8_0_64* blks = (block_q8_0_64*)dst_row;
+            float v[4];
+            if (transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int col = 32 * j + lane;
+                    v[j] = __half2float(src_row[col]) * kTq4Signs256[col];
+                }
+                wht128_warp(v, lane);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] = __half2float(src_row[32 * j + lane]);
+                }
+            }
+#pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                const float x0 = v[2 * sb];
+                const float x1 = v[2 * sb + 1];
+                const float amax = warp_reduce_max(fmaxf(fabsf(x0), fabsf(x1)));
+                const float d = amax / 127.0f;
+                const float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+                if (lane == 0) blks[sb].d = d;
+                float q0 = fminf(127.0f, fmaxf(-127.0f, roundf(x0 * inv_d)));
+                float q1 = fminf(127.0f, fmaxf(-127.0f, roundf(x1 * inv_d)));
+                blks[sb].qs[lane] = (int8_t)q0;
+                blks[sb].qs[lane + 32] = (int8_t)q1;
+            }
+        }
+        return;
+    }
     if (head_dim == 256 && format == WARP34_KV_FORMAT_Q8_0) {
         if ((int)(threadIdx.x >> 5) == target_warp) {
             const int lane = threadIdx.x & 31;
@@ -61,6 +95,63 @@ __device__ void write_kv_row(
                 blks[sb].qs[lane + 32] = (int8_t)q1;
             }
         }
+        return;
+    }
+    if (head_dim == 128 && format == WARP34_KV_FORMAT_FP8_E4M3) {
+#if __CUDA_ARCH__ >= 890
+        if ((int)(threadIdx.x >> 5) == target_warp) {
+            const int lane = threadIdx.x & 31;
+            block_fp8_e4m3_128* blk = reinterpret_cast<block_fp8_e4m3_128*>(dst_row);
+            if (transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+                float w[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int col = 32 * j + lane;
+                    w[j] = __half2float(src_row[col]) * kTq4Signs256[col];
+                }
+                wht128_warp(w, lane);
+                float amax = fmaxf(fmaxf(fabsf(w[0]), fabsf(w[1])), fmaxf(fabsf(w[2]), fabsf(w[3])));
+                amax = warp_reduce_max(amax);
+                const float d0 = amax * (1.0f / 448.0f);
+                const float inv_d0 = (d0 > 1e-30f) ? (1.0f / d0) : 0.0f;
+                if (lane == 0) blk->d0 = d0;
+                const uint16_t p01 = __nv_cvt_float2_to_fp8x2(make_float2(w[0] * inv_d0, w[1] * inv_d0), __NV_SATFINITE, __NV_E4M3);
+                const uint16_t p23 = __nv_cvt_float2_to_fp8x2(make_float2(w[2] * inv_d0, w[3] * inv_d0), __NV_SATFINITE, __NV_E4M3);
+                blk->qs[lane]      = static_cast<uint8_t>(p01 & 0xFFu);
+                blk->qs[lane + 32] = static_cast<uint8_t>(p01 >> 8);
+                blk->qs[lane + 64] = static_cast<uint8_t>(p23 & 0xFFu);
+                blk->qs[lane + 96] = static_cast<uint8_t>(p23 >> 8);
+            } else {
+                float v[4];
+                const __half* src4 = src_row + (lane << 2);
+                if ((((uintptr_t)src4) & 7u) == 0u) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(src4);
+                    const __half2 h0 = *reinterpret_cast<const __half2*>(&raw.x);
+                    const __half2 h1 = *reinterpret_cast<const __half2*>(&raw.y);
+                    v[0] = __half2float(h0.x); v[1] = __half2float(h0.y);
+                    v[2] = __half2float(h1.x); v[3] = __half2float(h1.y);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] = __half2float(src4[j]);
+                }
+                float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                amax = warp_reduce_max(amax);
+                const float d = amax * (1.0f / 448.0f);
+                const float inv_d = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+                if (lane == 0) blk->d0 = d;
+                const uint16_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(v[0] * inv_d, v[1] * inv_d), __NV_SATFINITE, __NV_E4M3);
+                const uint16_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(v[2] * inv_d, v[3] * inv_d), __NV_SATFINITE, __NV_E4M3);
+                uint8_t* dst4 = blk->qs + (lane << 2);
+                if ((((uintptr_t)dst4) & 3u) == 0u) {
+                    *reinterpret_cast<uint32_t*>(dst4) =
+                        static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+                } else {
+                    dst4[0] = static_cast<uint8_t>(p0 & 0xFFu); dst4[1] = static_cast<uint8_t>(p0 >> 8);
+                    dst4[2] = static_cast<uint8_t>(p1 & 0xFFu); dst4[3] = static_cast<uint8_t>(p1 >> 8);
+                }
+            }
+        }
+#endif
         return;
     }
     if (head_dim == 256 && format == WARP34_KV_FORMAT_FP8_E4M3) {
@@ -149,6 +240,56 @@ __device__ void write_kv_row(
 #endif
         return;
     }
+    if (head_dim == 128 && transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256 &&
+        format == WARP34_KV_FORMAT_TQ4) {
+        // TurboQuant Algorithm 1 (arXiv:2504.19874) at b=4, d=128 with Seed-42 Rademacher +
+        // WHT-128 rotation, unit-sphere normalization (matching Beta(128) codebook), and
+        // least-squares optimal scaling d_0 = <v, c> / ||c||^2.
+        if ((int)(threadIdx.x >> 5) == target_warp) {
+            const int lane = threadIdx.x & 31;
+            block_tq4_0* blk = (block_tq4_0*)dst_row;
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = 32 * j + lane;
+                v[j] = __half2float(src_row[col]) * kTq4Signs256[col];
+            }
+            wht128_warp(v, lane);
+
+            float s_sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_sq += warp_reduce_sum(v[j] * v[j]);
+            }
+            const float inv_norm = (s_sq > 1e-20f) ? rsqrtf(s_sq) : 0.0f;
+
+            float vc_dot = 0.0f, c_sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float raw_v = v[j];
+                const float rv = raw_v * inv_norm;
+                int q = 0;
+#pragma unroll
+                for (int i = 0; i < 15; ++i) {
+                    q += (rv > kTq4D128Boundaries[i]) ? 1 : 0;
+                }
+                const uint8_t nib = (uint8_t)q;
+                const uint8_t partner =
+                    (uint8_t)__shfl_sync(0xffffffffu, (unsigned)nib, lane ^ 1);
+                if ((lane & 1) == 0) {
+                    blk->qs[(j * 32 + lane) >> 1] = (uint8_t)(nib | (partner << 4));
+                }
+                const float c = kTq4D128Centroids[q];
+                vc_dot += warp_reduce_sum(raw_v * c);
+                c_sq += warp_reduce_sum(c * c);
+            }
+            if (lane == 0) {
+                const float d0 = (c_sq > 1e-10f) ? (vc_dot / c_sq) : 0.0f;
+                blk->d = __float2half(d0);
+            }
+        }
+        return;
+    }
     if (head_dim == 256 && transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256 &&
         format == WARP34_KV_FORMAT_TQ4) {
         // TurboQuant Algorithm 1 (arXiv:2504.19874) at b=4 with Seed-42 Rademacher +
@@ -229,19 +370,22 @@ __device__ void write_kv_row(
                 sq = x * x;
             }
             float norm_x = sqrtf(block_reduce_sum_128(sq, s_warp));
-            float inv_norm = (norm_x > 1e-12f) ? (0.7071067811865475f / norm_x) : 0.0f;
+            const float norm_scale = (head_dim == 128) ? 1.0f : 0.7071067811865475f;
+            float inv_norm = (norm_x > 1e-12f) ? (norm_scale / norm_x) : 0.0f;
 
-            // Find nearest Beta(256) centroid for RMS-normalized 128-element sub-block
+            // Find nearest Beta(d) centroid for RMS-normalized 128-element sub-block
             uint8_t q_idx = 8;
             float c_val = 0.0f;
             if (threadIdx.x < 128) {
                 float u = x * inv_norm;
                 q_idx = 0;
+                const float* bounds = (head_dim == 128) ? kTq4D128Boundaries : kTq4D256Boundaries;
+                const float* cents = (head_dim == 128) ? kTq4D128Centroids : kTq4D256Centroids;
 #pragma unroll
                 for (int b = 0; b < 15; b++) {
-                    if (u > kTq4D256Boundaries[b]) q_idx = (uint8_t)(b + 1);
+                    if (u > bounds[b]) q_idx = (uint8_t)(b + 1);
                 }
-                c_val = kTq4D256Centroids[q_idx];
+                c_val = cents[q_idx];
             }
             float xc_dot = block_reduce_sum_128(x * c_val, s_warp);
             float c_sq = block_reduce_sum_128(c_val * c_val, s_warp);
@@ -288,7 +432,8 @@ __device__ void write_kv_row(
 __device__ __forceinline__ float read_kv_elem(
     const uint8_t* row_ptr,
     int format,
-    int col) {
+    int col,
+    int head_dim) {
     if (format == WARP34_KV_FORMAT_FP16) {
         return __half2float(((const __half*)row_ptr)[col]);
     }
@@ -302,7 +447,8 @@ __device__ __forceinline__ float read_kv_elem(
         const float d = __half2float(blk->d);
         const uint8_t packed = blk->qs[idx >> 1];
         const uint8_t nib = (idx & 1) ? (packed >> 4) : (packed & 0x0Fu);
-        return d * kTq4D256Centroids[nib];
+        const float c = (head_dim == 128) ? kTq4D128Centroids[nib] : kTq4D256Centroids[nib];
+        return d * c;
     }
     if (format == WARP34_KV_FORMAT_Q8_0) {
         const int sb = col >> 6;        // col / 64
@@ -312,6 +458,11 @@ __device__ __forceinline__ float read_kv_elem(
     }
 #if __CUDA_ARCH__ >= 890
     if (format == WARP34_KV_FORMAT_FP8_E4M3) {
+        if (head_dim == 128) {
+            const block_fp8_e4m3_128* blk = reinterpret_cast<const block_fp8_e4m3_128*>(row_ptr);
+            const __half_raw hr = __nv_cvt_fp8_to_halfraw(blk->qs[col], __NV_E4M3);
+            return blk->d0 * __half2float(*reinterpret_cast<const __half*>(&hr));
+        }
         const block_fp8_e4m3_256* blk = reinterpret_cast<const block_fp8_e4m3_256*>(row_ptr);
         const float d = (col < 128) ? blk->d0 : blk->d1;
         const __half_raw hr = __nv_cvt_fp8_to_halfraw(blk->qs[col], __NV_E4M3);
@@ -440,7 +591,18 @@ __global__ void paged_attention_kernel(
         q_reg[j] = (col < head_dim) ? (float)q_row[col] : 0.0f;
         acc[j] = 0.0f;
     }
-    if (head_dim == 256 && layout.k_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+    if (head_dim == 128 && layout.k_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+        float q128[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q128[j] = q_reg[j] * kTq4Signs256[lane + 32 * j];
+        }
+        wht128_warp(q128, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q_reg[j] = q128[j];
+        }
+    } else if (head_dim == 256 && layout.k_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
         // Pre-rotate Q into the WHT-256 domain once per query row:
         // Q' = WHT256 * diag(s) * Q so <Q', K_rot> == <Q, K>.
 #pragma unroll
@@ -668,7 +830,7 @@ __global__ void paged_attention_kernel(
             for (int j = 0; j < 8; j++) {
                 const int col = lane + 32 * j;
                 if (col < head_dim) {
-                    dot += q_reg[j] * read_kv_elem(k_ptr, layout.k_format, col);
+                    dot += q_reg[j] * read_kv_elem(k_ptr, layout.k_format, col, head_dim);
                 }
             }
         }
@@ -717,7 +879,7 @@ __global__ void paged_attention_kernel(
             for (int j = 0; j < 8; j++) {
                 const int col = lane + 32 * j;
                 if (col < head_dim) {
-                    acc[j] = acc[j] * alpha + p * read_kv_elem(v_ptr, layout.v_format, col);
+                    acc[j] = acc[j] * alpha + p * read_kv_elem(v_ptr, layout.v_format, col, head_dim);
                 }
             }
         }
@@ -760,6 +922,27 @@ __global__ void paged_attention_kernel(
         }
     }
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    if (head_dim == 128 && layout.v_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
+        if (wid == 0) {
+            float out_v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = lane + 32 * j;
+                float sum_v = s_acc[0][col] * w_scale[0]
+                            + s_acc[1][col] * w_scale[1]
+                            + s_acc[2][col] * w_scale[2]
+                            + s_acc[3][col] * w_scale[3];
+                out_v[j] = sum_v * inv_l;
+            }
+            wht128_warp(out_v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = lane + 32 * j;
+                out_row[col] = Scalar(out_v[j] * kTq4Signs256[col]);
+            }
+        }
+        return;
+    }
     if (head_dim == 256 && layout.v_transform == WARP34_KV_TRANSFORM_RADEMACHER_WHT256) {
         if (wid == 0) {
             float out_v[8];
@@ -837,7 +1020,7 @@ extern "C" int warp34_kv_cache_write_strided(
         return (int)cudaErrorInvalidValue;
     }
     if (layout->k_format == WARP34_KV_FORMAT_FP8_E4M3 || layout->v_format == WARP34_KV_FORMAT_FP8_E4M3) {
-        if (layout->head_dim != 256) return (int)cudaErrorInvalidValue;
+        if (layout->head_dim != 256 && layout->head_dim != 128) return (int)cudaErrorInvalidValue;
         if (!warp34_attn::current_device_supports_fp8_kv()) return (int)cudaErrorNotSupported;
     }
     if (batch->total_tokens <= 0 || layout->local_kv_heads <= 0) return 0;
@@ -1824,7 +2007,7 @@ extern "C" int warp34_paged_attention_scalar_f16(
         return (int)cudaErrorInvalidValue;
     }
     if (layout->k_format == WARP34_KV_FORMAT_FP8_E4M3 || layout->v_format == WARP34_KV_FORMAT_FP8_E4M3) {
-        if (layout->head_dim != 256) return (int)cudaErrorInvalidValue;
+        if (layout->head_dim != 256 && layout->head_dim != 128) return (int)cudaErrorInvalidValue;
         if (!warp34_attn::current_device_supports_fp8_kv()) return (int)cudaErrorNotSupported;
     }
     if (batch->total_tokens == 0) return 0;

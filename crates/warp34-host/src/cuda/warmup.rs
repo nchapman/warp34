@@ -353,6 +353,148 @@ fn warmup_mhc_kernels(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn warm_paged_attention_hd128(
+    dev: &CudaDevice,
+    ex: &Warp34Exec,
+    ex_split: &Warp34Exec,
+    base_layout: Warp34KvLayerLayout,
+    tq4_buf: u64,
+    attn_batch: &Warp34AttentionBatch,
+    attn_batch_split: &Warp34AttentionBatch,
+    buf_c: u64,
+    buf_d: u64,
+) -> Result<()> {
+    let layout_128 = Warp34KvLayerLayout {
+        head_dim: 128,
+        k_token_stride_bytes: 256,
+        v_token_stride_bytes: 256,
+        k_head_stride_bytes: 16 * 256,
+        v_head_stride_bytes: 16 * 256,
+        k_page_stride_bytes: 16 * 256,
+        v_page_stride_bytes: 16 * 256,
+        ..base_layout
+    };
+    let layout_128_tq4 = Warp34KvLayerLayout {
+        k_base: tq4_buf,
+        v_base: tq4_buf,
+        k_token_stride_bytes: 66,
+        v_token_stride_bytes: 66,
+        k_head_stride_bytes: 16 * 66,
+        v_head_stride_bytes: 16 * 66,
+        k_page_stride_bytes: 16 * 66,
+        v_page_stride_bytes: 16 * 66,
+        k_format: ffi::WARP34_KV_FORMAT_TQ4,
+        v_format: ffi::WARP34_KV_FORMAT_TQ4,
+        k_transform: ffi::WARP34_KV_TRANSFORM_RADEMACHER_WHT256,
+        v_transform: ffi::WARP34_KV_TRANSFORM_RADEMACHER_WHT256,
+        ..layout_128
+    };
+    check_rc(
+        // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+        unsafe {
+            ffi::warp34_kv_cache_write(
+                ex,
+                &layout_128_tq4,
+                attn_batch,
+                buf_c as *const c_void,
+                buf_c as *const c_void,
+            )
+        },
+        "warmup warp34_kv_cache_write hd128 tq4",
+    )?;
+    for l128 in [&layout_128, &layout_128_tq4] {
+        check_rc(
+            // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+            unsafe {
+                ffi::warp34_paged_attention_f16(
+                    ex,
+                    l128,
+                    attn_batch,
+                    buf_c as *const c_void,
+                    buf_d as *mut c_void,
+                    8,
+                )
+            },
+            "warmup warp34_paged_attention_f16 hd128 gqa_mma",
+        )?;
+        check_rc(
+            // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+            unsafe {
+                ffi::warp34_paged_attention_f16(
+                    ex_split,
+                    l128,
+                    attn_batch_split,
+                    buf_c as *const c_void,
+                    buf_d as *mut c_void,
+                    8,
+                )
+            },
+            "warmup warp34_paged_attention_f16 hd128 split_kv",
+        )?;
+    }
+    for use_64q in [1i32, 2] {
+        check_rc(
+            // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+            unsafe {
+                ffi::warp34_paged_attention_f16_force_kernel_for_test(
+                    ex,
+                    &layout_128_tq4,
+                    attn_batch,
+                    buf_c as *const c_void,
+                    buf_d as *mut c_void,
+                    8,
+                    use_64q,
+                )
+            },
+            "warmup warp34_paged_attention_prefill_mma_f16 hd128",
+        )?;
+    }
+    if dev.props()?.supports_fp8_kv() {
+        let layout_128_fp8 = Warp34KvLayerLayout {
+            k_token_stride_bytes: 132,
+            v_token_stride_bytes: 132,
+            k_head_stride_bytes: 16 * 132,
+            v_head_stride_bytes: 16 * 132,
+            k_page_stride_bytes: 16 * 132,
+            v_page_stride_bytes: 16 * 132,
+            k_format: ffi::WARP34_KV_FORMAT_FP8_E4M3,
+            v_format: ffi::WARP34_KV_FORMAT_FP8_E4M3,
+            k_transform: ffi::WARP34_KV_TRANSFORM_IDENTITY,
+            v_transform: ffi::WARP34_KV_TRANSFORM_IDENTITY,
+            ..layout_128
+        };
+        check_rc(
+            // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+            unsafe {
+                ffi::warp34_kv_cache_write(
+                    ex,
+                    &layout_128_fp8,
+                    attn_batch,
+                    buf_c as *const c_void,
+                    buf_c as *const c_void,
+                )
+            },
+            "warmup warp34_kv_cache_write hd128 fp8_e4m3",
+        )?;
+        check_rc(
+            // SAFETY: Warmup arena and fixture buffers are sized for this launch and remain live until `dev.synchronize()`.
+            unsafe {
+                ffi::warp34_paged_attention_f16(
+                    ex,
+                    &layout_128_fp8,
+                    attn_batch,
+                    buf_c as *const c_void,
+                    buf_d as *mut c_void,
+                    8,
+                )
+            },
+            "warmup warp34_paged_attention_f16 hd128 fp8_e4m3",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
     let dev = CudaDevice::set_current(device_id)?;
     let dev_props = dev.props()?;
@@ -1154,6 +1296,18 @@ pub fn prepare_execution_plan(device_id: i32) -> Result<()> {
             "warmup warp34_paged_attention_f16 fp8_e4m3"
         )?;
     }
+
+    warm_paged_attention_hd128(
+        &dev,
+        &ex,
+        &ex_split,
+        layout,
+        tq4_buf,
+        &attn_batch,
+        &attn_batch_split,
+        buf_c,
+        buf_d,
+    )?;
 
     let bf16_layout_128 = Warp34KvLayerLayout {
         namespace_id: ffi::WARP34_KV_NAMESPACE_DFLASH_DRAFT_CTX,

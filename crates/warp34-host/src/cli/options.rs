@@ -1732,7 +1732,7 @@ pub(crate) fn prepare_cuda_cli_with_env(
     if !options.explicit_kv_format
         && !matches!(policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
         && crate::loader::ModelConfig::from_dir(std::path::Path::new(&options.resolved_model))
-            .is_ok_and(|cfg| cfg.head_dim != 256)
+            .is_ok_and(|cfg| !matches!(cfg.head_dim, 128 | 256))
     {
         policy = KvFormatPolicy::Fp16;
         options.kv_format = "fp16".to_string();
