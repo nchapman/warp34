@@ -3,7 +3,7 @@ use super::request_log::TurnLog;
 use crate::{
     engine_worker::{EngineWorker, GenerationEvent, GenerationStream, WorkerError},
     model::Qwen3_5Engine,
-    parser::{Qwen3Parser, SamplingOverrides, SamplingParams, StepLogprobs, StreamParseDelta},
+    parser::{OutputParser, SamplingOverrides, SamplingParams, StepLogprobs, StreamParseDelta},
     scheduler::SchedulerConfig,
 };
 use axum::{
@@ -1149,7 +1149,7 @@ fn prepare_anthropic_err(err: PrepareError) -> ApiError {
 
 struct Prepared {
     explicit_max_tokens: Option<usize>,
-    parser: Qwen3Parser,
+    parser: OutputParser,
     prompt: Vec<i32>,
     images: Vec<crate::vision::PreprocessedImage>,
     params: SamplingParams,
@@ -1519,7 +1519,8 @@ fn prepare(
     }
     Ok(Prepared {
         explicit_max_tokens,
-        parser: Qwen3Parser::with_tools(
+        parser: OutputParser::with_tools(
+            s.worker.model_family,
             thinking,
             &crate::request_constraints::parser_tools(&request)?,
         )?,
@@ -2514,7 +2515,7 @@ fn output_stream(
     s: Arc<OpenAiServerState>,
     mut generation: GenerationStream,
     params: SamplingParams,
-    parser: Qwen3Parser,
+    parser: OutputParser,
     served_model: String,
     chat: bool,
     prompt_len: usize,
@@ -3887,8 +3888,9 @@ pub fn run_blocking_server(addr: &str, state: Arc<OpenAiServerState>) -> std::io
 
 #[cfg(test)]
 mod tests {
-    use super::{Qwen3Parser, StopBuffer, admission_error, json, to_anthropic_err, worker_api_err};
+    use super::{StopBuffer, admission_error, json, to_anthropic_err, worker_api_err};
     use crate::engine_worker::WorkerError;
+    use crate::parser::Qwen3Parser;
     use axum::http::StatusCode;
 
     #[test]

@@ -442,6 +442,7 @@ fn worker_panic_containment_drains_in_flight_and_queued_and_poisons_future_submi
         panic_reason,
         stats,
         tokenizer: None,
+        model_family: crate::loader::ModelFamily::Qwen3_5,
         eos_token_ids: vec![2],
         vocab_size: 1024,
         default_preserve_thinking: false,

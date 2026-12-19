@@ -1614,3 +1614,356 @@ fn verify_tp2_asymmetric_alignment(comm: &Tp2Collectives, s0: &CudaStream, s1: &
         assert_eq!(&h_f0[1..], &h_f1[..]);
     }
 }
+
+#[cfg(feature = "cuda")]
+fn upload_slice<T: Copy>(data: &[T], stream: &CudaStream) -> DeviceBuffer {
+    let buf = DeviceBuffer::alloc(0, core::mem::size_of_val(data)).unwrap();
+    buf.copy_from_host(data, stream).unwrap();
+    buf
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_muse_glimmer_norms_irope_softcap_parity() {
+    const F16_BYTES: usize = 2;
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let scratch = DeviceBuffer::alloc(0, 4 * 1024 * 1024).unwrap();
+    let ex = stream.exec(scratch.addr(), scratch.len_bytes);
+    crate::cuda::prepare_execution_plan(0).unwrap();
+
+    // 1. Weightless RMSNorm + Fused Add GemmaRMSNorm at Muse Glimmer hidden_size = 6656.
+    let hidden = 6656usize;
+    let num_tok = 3usize;
+    let eps = 1e-5f32;
+    let post_eps = 1e-8f32;
+    let h_x: Vec<u16> = (0..num_tok * hidden)
+        .map(|i| f32_to_f16(((i % 97) as f32 - 48.0) * 0.03125))
+        .collect();
+    let h_res: Vec<u16> = (0..num_tok * hidden)
+        .map(|i| f32_to_f16(((i % 53) as f32 - 26.0) * 0.02))
+        .collect();
+    let h_w: Vec<u16> = (0..hidden)
+        .map(|i| f32_to_f16(((i % 29) as f32 - 14.0) * 0.01))
+        .collect();
+
+    let d_x = upload_slice(&h_x, &stream);
+    let d_out = DeviceBuffer::alloc(0, num_tok * hidden * F16_BYTES).unwrap();
+    // SAFETY: `d_x` and `d_out` are valid device allocations of `num_tok * hidden` FP16 elements.
+    let rc = unsafe {
+        ffi::warp34_rms_norm_weightless_f16(
+            &ex,
+            d_x.addr() as *const core::ffi::c_void,
+            d_out.addr() as *mut core::ffi::c_void,
+            core::ptr::null(),
+            num_tok as i32,
+            hidden as i32,
+            eps,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut h_out = vec![0u16; num_tok * hidden];
+    d_out.copy_to_host(&mut h_out, &stream).unwrap();
+    stream.synchronize().unwrap();
+    for t in 0..num_tok {
+        let row = &h_x[t * hidden..(t + 1) * hidden];
+        let sum_sq: f64 = row
+            .iter()
+            .map(|&h| {
+                let v = f16_to_f32(h) as f64;
+                v * v
+            })
+            .sum();
+        let inv_rms = 1.0 / (sum_sq / (hidden as f64) + eps as f64).sqrt();
+        for (j, &raw) in row.iter().enumerate() {
+            let expected = (f16_to_f32(raw) as f64 * inv_rms) as f32;
+            let got = f16_to_f32(h_out[t * hidden + j]);
+            assert!((got - expected).abs() < 2e-3);
+        }
+    }
+
+    // Fused add + GemmaRMSNorm at hidden_size = 6656 (verifies >6144 cap).
+    let d_res = upload_slice(&h_res, &stream);
+    let d_w = upload_slice(&h_w, &stream);
+    // SAFETY: `d_x`, `d_res`, `d_w`, `d_out` are valid device allocations matching `num_tok * hidden`.
+    let rc = unsafe {
+        ffi::warp34_fused_add_gemma_rms_norm_f16(
+            &ex,
+            d_x.addr() as *const core::ffi::c_void,
+            d_res.addr() as *mut core::ffi::c_void,
+            d_w.addr() as *const core::ffi::c_void,
+            d_out.addr() as *mut core::ffi::c_void,
+            core::ptr::null(),
+            num_tok as i32,
+            hidden as i32,
+            post_eps,
+        )
+    };
+    assert_eq!(rc, 0);
+    d_out.copy_to_host(&mut h_out, &stream).unwrap();
+    stream.synchronize().unwrap();
+    for t in 0..num_tok {
+        let mut sum_sq = 0.0f64;
+        let mut vals = Vec::with_capacity(hidden);
+        for j in 0..hidden {
+            let s = f16_to_f32(f32_to_f16(
+                f16_to_f32(h_x[t * hidden + j]) + f16_to_f32(h_res[t * hidden + j]),
+            )) as f64;
+            sum_sq += s * s;
+            vals.push(s);
+        }
+        let inv_rms = 1.0 / (sum_sq / (hidden as f64) + post_eps as f64).sqrt();
+        for j in 0..hidden {
+            let w = 1.0 + f16_to_f32(h_w[j]) as f64;
+            let expected = (vals[j] * inv_rms * w) as f32;
+            let got = f16_to_f32(h_out[t * hidden + j]);
+            assert!((got - expected).abs() < 3e-3);
+        }
+    }
+
+    // 2. Logit scale + tanh softcap at vocab_size = 202048.
+    let vocab = 202_048usize;
+    let mult = 0.196_116_14f32;
+    let softcap = 20.0f32;
+    let h_logits: Vec<f32> = (0..vocab)
+        .map(|i| ((i % 401) as f32 - 200.0) * 0.75)
+        .collect();
+    let d_logits = upload_slice(&h_logits, &stream);
+    // SAFETY: `d_logits` is a valid device allocation of `vocab` FP32 elements.
+    let rc = unsafe {
+        ffi::warp34_scale_softcap_logits_f32(
+            &ex,
+            d_logits.addr() as *mut f32,
+            core::ptr::null(),
+            1,
+            vocab as i32,
+            mult,
+            softcap,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut got_logits = vec![0.0f32; vocab];
+    d_logits.copy_to_host(&mut got_logits, &stream).unwrap();
+    stream.synchronize().unwrap();
+    for i in 0..vocab {
+        let exp = softcap * ((h_logits[i] * mult) / softcap).tanh();
+        assert!((got_logits[i] - exp).abs() < 1e-5);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_muse_glimmer_qk_irope_and_d128_swa_fa2_parity() {
+    const F16_BYTES: usize = 2;
+    let _dev = CudaDevice::set_current(0).unwrap();
+    let stream = CudaStream::new(0).unwrap();
+    let scratch = DeviceBuffer::alloc(0, 4 * 1024 * 1024).unwrap();
+    let ex = stream.exec(scratch.addr(), scratch.len_bytes);
+    crate::cuda::prepare_execution_plan(0).unwrap();
+
+    // 1. Weightless QK-norm + qk_scale_factor + iRoPE (RoPE + NoPE) at head_dim = 128.
+    let num_tok = 3usize;
+    let nq = 32usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let eps = 1e-5f32;
+    let qk_scale = 3.87f32;
+    let h_q: Vec<u16> = (0..num_tok * nq * hd)
+        .map(|i| f32_to_f16(((i % 71) as f32 - 35.0) * 0.05))
+        .collect();
+    let h_k: Vec<u16> = (0..num_tok * nkv * hd)
+        .map(|i| f32_to_f16(((i % 61) as f32 - 30.0) * 0.05))
+        .collect();
+    let h_pos = vec![0i32, 17, 2049];
+    let d_q = upload_slice(&h_q, &stream);
+    let d_k = upload_slice(&h_k, &stream);
+    let d_pos = upload_slice(&h_pos, &stream);
+    let d_qo = DeviceBuffer::alloc(0, h_q.len() * F16_BYTES).unwrap();
+    let d_ko = DeviceBuffer::alloc(0, h_k.len() * F16_BYTES).unwrap();
+
+    for rope_theta in [500_000.0f32, 0.0f32] {
+        // SAFETY: all Q/K/pos device pointers are valid allocations matching the launch dimensions.
+        let rc = unsafe {
+            ffi::warp34_fused_qk_weightless_rmsnorm_irope_f16(
+                &ex,
+                d_q.addr() as *const core::ffi::c_void,
+                d_k.addr() as *const core::ffi::c_void,
+                d_pos.addr() as *const i32,
+                core::ptr::null(),
+                d_qo.addr() as *mut core::ffi::c_void,
+                d_ko.addr() as *mut core::ffi::c_void,
+                num_tok as i32,
+                nq as i32,
+                nkv as i32,
+                hd as i32,
+                hd as i32,
+                rope_theta,
+                eps,
+                qk_scale,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut got_q = vec![0u16; h_q.len()];
+        let mut got_k = vec![0u16; h_k.len()];
+        d_qo.copy_to_host(&mut got_q, &stream).unwrap();
+        d_ko.copy_to_host(&mut got_k, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        for (is_q, src, dst, nh) in [(true, &h_q, &got_q, nq), (false, &h_k, &got_k, nkv)] {
+            let scale = if is_q { qk_scale as f64 } else { 1.0 };
+            for (t, &pos_i32) in h_pos.iter().enumerate().take(num_tok) {
+                for h_idx in 0..nh {
+                    let base = (t * nh + h_idx) * hd;
+                    let sum_sq: f64 = src[base..base + hd]
+                        .iter()
+                        .map(|&v| {
+                            let f = f16_to_f32(v) as f64;
+                            f * f
+                        })
+                        .sum();
+                    let inv_rms = 1.0 / (sum_sq / (hd as f64) + eps as f64).sqrt();
+                    let normed: Vec<f64> = (0..hd)
+                        .map(|d| f16_to_f32(src[base + d]) as f64 * inv_rms * scale)
+                        .collect();
+                    if rope_theta <= 0.0 {
+                        for d in 0..hd {
+                            assert!((f16_to_f32(dst[base + d]) as f64 - normed[d]).abs() < 2e-2);
+                        }
+                    } else {
+                        let half = hd / 2;
+                        let pos = pos_i32 as f64;
+                        for d in 0..half {
+                            let inv_freq =
+                                1.0 / (rope_theta as f64).powf((2 * d) as f64 / hd as f64);
+                            let (s, c) = (pos * inv_freq).sin_cos();
+                            let e1 = normed[d] * c - normed[d + half] * s;
+                            let e2 = normed[d + half] * c + normed[d] * s;
+                            assert!((f16_to_f32(dst[base + d]) as f64 - e1).abs() < 2e-2);
+                            assert!((f16_to_f32(dst[base + d + half]) as f64 - e2).abs() < 2e-2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Paged FA2 d=128 prefill (Global + SWA) vs CPU exact reference.
+    let seq_len = 64usize;
+    let block_size = 16usize;
+    let num_pages = seq_len / block_size;
+    let h_q_fa: Vec<u16> = (0..seq_len * nq * hd)
+        .map(|i| f32_to_f16(((i % 37) as f32 - 18.0) * 0.04))
+        .collect();
+    let page_elems = nkv * block_size * hd;
+    let h_k_pool: Vec<u16> = (0..num_pages * page_elems)
+        .map(|i| f32_to_f16(((i % 41) as f32 - 20.0) * 0.04))
+        .collect();
+    let h_v_pool: Vec<u16> = (0..num_pages * page_elems)
+        .map(|i| f32_to_f16(((i % 43) as f32 - 21.0) * 0.04))
+        .collect();
+    let d_q_fa = upload_slice(&h_q_fa, &stream);
+    let d_k_pool = upload_slice(&h_k_pool, &stream);
+    let d_v_pool = upload_slice(&h_v_pool, &stream);
+    let d_o_fa = DeviceBuffer::alloc(0, h_q_fa.len() * F16_BYTES).unwrap();
+    let d_qstart = upload_slice(&[0i32, seq_len as i32], &stream);
+    let d_ctx = upload_slice(&[0i32], &stream);
+    let d_seq = upload_slice(&[seq_len as i32], &stream);
+    let block_table = [2i32, 0, 3, 1];
+    let d_bt = upload_slice(&block_table, &stream);
+
+    let layout = ffi::Warp34KvLayerLayout {
+        layer_id: 0,
+        namespace_id: ffi::WARP34_KV_NAMESPACE_TARGET_FULL_ATTN,
+        k_format: ffi::WARP34_KV_FORMAT_FP16,
+        v_format: ffi::WARP34_KV_FORMAT_FP16,
+        k_transform: ffi::WARP34_KV_TRANSFORM_IDENTITY,
+        v_transform: ffi::WARP34_KV_TRANSFORM_IDENTITY,
+        local_kv_heads: nkv as i32,
+        head_dim: hd as i32,
+        block_size: block_size as i32,
+        k_base: d_k_pool.addr(),
+        v_base: d_v_pool.addr(),
+        k_page_stride_bytes: (page_elems * F16_BYTES) as u64,
+        k_head_stride_bytes: (block_size * hd * F16_BYTES) as u64,
+        k_token_stride_bytes: (hd * F16_BYTES) as u64,
+        v_page_stride_bytes: (page_elems * F16_BYTES) as u64,
+        v_head_stride_bytes: (block_size * hd * F16_BYTES) as u64,
+        v_token_stride_bytes: (hd * F16_BYTES) as u64,
+        reserved: 0,
+    };
+    let sm_scale = 1.0f32 / (hd as f32).sqrt();
+    for swa in [0i32, 24i32] {
+        let batch = ffi::Warp34AttentionBatch {
+            num_reqs: 1,
+            total_tokens: seq_len as i32,
+            max_q_len: seq_len as i32,
+            max_seq_len: seq_len as i32,
+            max_blocks_per_req: num_pages as i32,
+            mask_mode: ffi::WARP34_ATTN_MASK_CAUSAL,
+            sliding_window: swa,
+            sm_scale,
+            query_start_loc: d_qstart.addr() as *const i32,
+            context_lens_before: d_ctx.addr() as *const i32,
+            seq_lens_after: d_seq.addr() as *const i32,
+            block_tables: d_bt.addr() as *const i32,
+            write_slot_mapping: core::ptr::null(),
+            valid_token_mask: core::ptr::null(),
+            valid_req_mask: core::ptr::null(),
+            reserved: 0,
+        };
+        // SAFETY: `layout` and `batch` point to valid device allocations covering `seq_len` tokens.
+        let rc = unsafe {
+            ffi::warp34_paged_attention_f16(
+                &ex,
+                &layout,
+                &batch,
+                d_q_fa.addr() as *const core::ffi::c_void,
+                d_o_fa.addr() as *mut core::ffi::c_void,
+                nq as i32,
+            )
+        };
+        assert_eq!(rc, 0, "paged_attention_f16 failed for swa={swa}");
+        let mut got_o = vec![0u16; h_q_fa.len()];
+        d_o_fa.copy_to_host(&mut got_o, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        for &qt in &[0usize, 15, 31, 47, 63] {
+            let win_start = if swa > 0 {
+                qt.saturating_sub((swa as usize) - 1)
+            } else {
+                0
+            };
+            for qh in 0..nq {
+                let kvh = qh / (nq / nkv);
+                let q_base = (qt * nq + qh) * hd;
+                let mut scores = Vec::with_capacity(qt - win_start + 1);
+                let mut max_s = f64::NEG_INFINITY;
+                for kt in win_start..=qt {
+                    let p = block_table[kt / block_size] as usize;
+                    let off = kt % block_size;
+                    let k_base = p * page_elems + (kvh * block_size + off) * hd;
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += f16_to_f32(h_q_fa[q_base + d]) as f64
+                            * f16_to_f32(h_k_pool[k_base + d]) as f64;
+                    }
+                    let s = dot * sm_scale as f64;
+                    max_s = max_s.max(s);
+                    scores.push((kt, s));
+                }
+                let denom: f64 = scores.iter().map(|&(_, s)| (s - max_s).exp()).sum();
+                for d in 0..hd {
+                    let mut acc = 0.0f64;
+                    for &(kt, s) in &scores {
+                        let p = block_table[kt / block_size] as usize;
+                        let off = kt % block_size;
+                        let v_base = p * page_elems + (kvh * block_size + off) * hd;
+                        acc +=
+                            ((s - max_s).exp() / denom) * f16_to_f32(h_v_pool[v_base + d]) as f64;
+                    }
+                    assert!((f16_to_f32(got_o[q_base + d]) as f64 - acc).abs() < 3e-3);
+                }
+            }
+        }
+    }
+}

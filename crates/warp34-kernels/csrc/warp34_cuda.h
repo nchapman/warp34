@@ -1185,6 +1185,9 @@ int warp34_sampler_shard_fast_greedy_f16(
 int warp34_rms_norm_f16(const warp34_exec* ex, const void* x, const void* weight,
                      void* out, const uint8_t* valid_token_mask,
                      int num_tokens, int hidden_size, float eps);
+int warp34_rms_norm_weightless_f16(const warp34_exec* ex, const void* x,
+                                   void* out, const uint8_t* valid_token_mask,
+                                   int num_tokens, int hidden_size, float eps);
 int warp34_fused_add_rms_norm_f16(const warp34_exec* ex, const void* x, void* residual,
                                const void* weight, void* out,
                                const uint8_t* valid_token_mask,
@@ -1196,6 +1199,16 @@ int warp34_fused_qk_rmsnorm_rope_f16(
     int num_tokens, int pos_plane_stride, int num_q_heads, int num_kv_heads,
     int head_dim, int rotary_dim, int mrope_s0, int mrope_s1, int mrope_s2,
     float rope_theta, float rms_eps, float weight_bias);
+int warp34_fused_qk_weightless_rmsnorm_irope_f16(
+    const warp34_exec* ex, const void* q_in, const void* k_in,
+    const int32_t* positions, const uint8_t* valid_token_mask,
+    void* q_out, void* k_out,
+    int num_tokens, int num_q_heads, int num_kv_heads,
+    int head_dim, int rotary_dim,
+    float rope_theta, float rms_eps, float qk_scale_factor);
+int warp34_scale_softcap_logits_f32(
+    const warp34_exec* ex, float* logits, const uint8_t* valid_token_mask,
+    int num_tokens, int vocab_size, float output_multiplier, float softcap);
 int warp34_embedding_add_f16(
     const warp34_exec* ex, void* dst_embeds, const void* src_visual_embeds,
     const int32_t* token_indices, int num_visual_tokens, int dst_rows, int hidden_size);

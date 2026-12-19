@@ -2053,7 +2053,11 @@ pub(crate) fn run_chat(
     let raw_text = engine
         .decode(&metrics.generated_token_ids)
         .map_err(|e| e.to_string())?;
-    let parsed = crate::parser::Qwen3Parser::parse_complete(&raw_text, enable_thinking);
+    let parsed = crate::parser::OutputParser::parse_complete(
+        engine.cfg.family(),
+        &raw_text,
+        enable_thinking,
+    );
     let img_tag = if mm_images.is_empty() {
         String::new()
     } else {
@@ -2262,7 +2266,11 @@ fn run_chat_repl(
         let raw_text = engine
             .decode(&metrics.generated_token_ids)
             .map_err(|e| e.to_string())?;
-        let parsed = crate::parser::Qwen3Parser::parse_complete(&raw_text, enable_thinking);
+        let parsed = crate::parser::OutputParser::parse_complete(
+            engine.cfg.family(),
+            &raw_text,
+            enable_thinking,
+        );
         if let Some(ref r) = parsed.reasoning_content
             && !r.trim().is_empty()
         {

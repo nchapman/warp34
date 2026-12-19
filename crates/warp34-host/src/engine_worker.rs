@@ -286,6 +286,7 @@ pub struct EngineWorker {
     panic_reason: Arc<Mutex<Option<String>>>,
     pub stats: Arc<WorkerStats>,
     pub tokenizer: Option<tokenizers::Tokenizer>,
+    pub model_family: crate::loader::ModelFamily,
     pub eos_token_ids: Vec<i32>,
     pub vocab_size: usize,
     pub default_preserve_thinking: bool,
@@ -321,6 +322,7 @@ impl EngineWorker {
             panic_reason: Arc::new(Mutex::new(None)),
             stats: Arc::new(WorkerStats::default()),
             tokenizer: Some(tokenizer),
+            model_family: crate::loader::ModelFamily::Qwen3_5,
             eos_token_ids: vec![0],
             vocab_size,
             default_preserve_thinking: true,
@@ -448,6 +450,7 @@ impl EngineWorker {
                         || engine.cfg.midloop.iter().any(|&(_, _, passes)| passes > 1);
                     let info = (
                         engine.tokenizer.clone(),
+                        engine.cfg.family(),
                         engine.cfg.eos_token_ids.clone(),
                         engine.cfg.vocab_size,
                         default_preserve_thinking,
@@ -482,6 +485,7 @@ impl EngineWorker {
             .map_err(|e| e.to_string())?;
         let (
             tokenizer,
+            model_family,
             eos_token_ids,
             vocab_size,
             default_preserve_thinking,
@@ -515,6 +519,7 @@ impl EngineWorker {
             panic_reason,
             stats,
             tokenizer,
+            model_family,
             eos_token_ids,
             vocab_size,
             default_preserve_thinking,

@@ -1253,6 +1253,16 @@ unsafe extern "C" {
         eps: f32,
     ) -> i32;
 
+    pub fn warp34_rms_norm_weightless_f16(
+        ex: *const Warp34Exec,
+        x: *const c_void,
+        out: *mut c_void,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        hidden_size: i32,
+        eps: f32,
+    ) -> i32;
+
     pub fn warp34_fused_add_rms_norm_f16(
         ex: *const Warp34Exec,
         x: *const c_void,
@@ -1287,6 +1297,34 @@ unsafe extern "C" {
         rope_theta: f32,
         rms_eps: f32,
         weight_bias: f32,
+    ) -> i32;
+
+    pub fn warp34_fused_qk_weightless_rmsnorm_irope_f16(
+        ex: *const Warp34Exec,
+        q_in: *const c_void,
+        k_in: *const c_void,
+        positions: *const i32,
+        valid_token_mask: *const u8,
+        q_out: *mut c_void,
+        k_out: *mut c_void,
+        num_tokens: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        rotary_dim: i32,
+        rope_theta: f32,
+        rms_eps: f32,
+        qk_scale_factor: f32,
+    ) -> i32;
+
+    pub fn warp34_scale_softcap_logits_f32(
+        ex: *const Warp34Exec,
+        logits: *mut f32,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        vocab_size: i32,
+        output_multiplier: f32,
+        softcap: f32,
     ) -> i32;
 
     pub fn warp34_embedding_add_f16(

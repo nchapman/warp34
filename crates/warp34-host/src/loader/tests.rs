@@ -243,6 +243,109 @@ fn test_read_row_f32_dtypes_and_bounds() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+fn muse_glimmer_1_5_fixture_json() -> Json {
+    let mut layer_types = Vec::with_capacity(52);
+    let mut layer_rope_theta = Vec::with_capacity(52);
+    for i in 0..52 {
+        if (i + 1) % 4 == 0 {
+            layer_types.push(serde_json::json!("full_attention"));
+            layer_rope_theta.push(serde_json::json!(0));
+        } else {
+            layer_types.push(serde_json::json!("sliding_attention"));
+            layer_rope_theta.push(serde_json::json!(500000.0));
+        }
+    }
+    serde_json::json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "image_token_id": 200092,
+        "text_config": {
+            "attention_bias": false,
+            "bos_token_id": 200000,
+            "eos_token_id": 200001,
+            "final_logit_softcapping": 20.0,
+            "head_dim": 128,
+            "hidden_activation": "silu",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "layer_rope_theta": layer_rope_theta,
+            "layer_types": layer_types,
+            "max_position_embeddings": 1048576,
+            "model_type": "muse_glimmer_text",
+            "num_attention_heads": 32,
+            "num_hidden_layers": 52,
+            "num_key_value_heads": 2,
+            "output_multiplier": 0.19611613513818404,
+            "pad_token_id": 200018,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+            "sliding_window": 2048,
+            "tie_word_embeddings": false,
+            "vocab_size": 202048
+        },
+        "vision_config": {
+            "hidden_act": "gelu",
+            "hidden_size": 1536,
+            "intermediate_size": 8960,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 50,
+            "patch_size": 14,
+            "use_ij_pos_encoding": true
+        }
+    })
+}
+
+#[test]
+fn parses_muse_glimmer_1_5_config_and_rejects_invalid_swa_irope() {
+    let mg_json = muse_glimmer_1_5_fixture_json();
+    let cfg = ModelConfig::from_json(&mg_json).unwrap();
+    assert_eq!(cfg.family(), ModelFamily::MuseGlimmer);
+    assert!(cfg.is_muse_glimmer() && !cfg.is_qwen3_vl() && !cfg.is_qwen4_exp());
+    assert!(cfg.has_sandwich_norms() && cfg.has_embed_norm() && !cfg.final_norm_is_unit_offset());
+    assert_eq!(
+        (
+            cfg.num_hidden_layers,
+            cfg.num_linear_attention_layers(),
+            cfg.exec_full_attn_layer_count(),
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.rotary_dim,
+        ),
+        (52, 0, 52, 6656, 19968, 32, 2, 128, 128)
+    );
+    assert!((cfg.rms_norm_eps - 1e-5).abs() < 1e-9);
+    assert!((cfg.post_norm_eps - 1e-8).abs() < 1e-11);
+    assert!((cfg.qk_scale_factor - 3.87).abs() < 1e-5);
+    assert!((cfg.output_multiplier - 0.19611614).abs() < 1e-6);
+    assert_eq!(cfg.final_logit_softcapping, Some(20.0));
+    assert_eq!(cfg.eos_token_ids, vec![200001]);
+    assert!(cfg.vision_config.is_none());
+    for i in 0..52 {
+        let is_global = (i + 1) % 4 == 0;
+        assert_eq!(
+            cfg.layer_sliding_window(i),
+            if is_global { 0 } else { 2048 }
+        );
+        assert_eq!(
+            cfg.layer_rope_theta(i),
+            if is_global { 0.0 } else { 500_000.0 }
+        );
+    }
+
+    let mut bad_theta = mg_json.clone();
+    bad_theta["text_config"]["layer_rope_theta"] = serde_json::json!([500000.0, 0.0]);
+    assert!(ModelConfig::from_json(&bad_theta).is_err());
+
+    let mut bad_swa = mg_json;
+    bad_swa["text_config"]["sliding_window"] = serde_json::json!(0);
+    assert!(ModelConfig::from_json(&bad_swa).is_err());
+}
+
 fn cfg_with_quant(qcfg: serde_json::Value) -> io::Result<QuantScheme> {
     let root = serde_json::json!({
         "model_type": "qwen3_5_text",

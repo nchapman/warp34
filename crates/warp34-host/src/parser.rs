@@ -5,6 +5,9 @@
 
 use std::collections::BTreeMap;
 
+mod muse_glimmer;
+pub use muse_glimmer::MuseGlimmerParser;
+
 mod native_schema;
 type ParameterGrammars = BTreeMap<String, native_schema::ValueGrammar>;
 type ToolGrammars = BTreeMap<String, ParameterGrammars>;
@@ -2554,6 +2557,83 @@ impl Qwen3Parser {
         let mut p = Self::new(enable_thinking);
         let _ = p.push_str(text);
         p.finish().1
+    }
+}
+
+/// Family-dispatched streaming & non-streaming reasoning/tool-call parser.
+#[derive(Clone, Debug)]
+pub enum OutputParser {
+    Qwen3(Qwen3Parser),
+    MuseGlimmer(MuseGlimmerParser),
+}
+
+impl OutputParser {
+    pub fn new(family: crate::loader::ModelFamily, enable_thinking: bool) -> Self {
+        match family {
+            crate::loader::ModelFamily::MuseGlimmer => {
+                Self::MuseGlimmer(MuseGlimmerParser::new(enable_thinking))
+            }
+            _ => Self::Qwen3(Qwen3Parser::new(enable_thinking)),
+        }
+    }
+
+    pub fn with_tools(
+        family: crate::loader::ModelFamily,
+        enable_thinking: bool,
+        tools: &[serde_json::Value],
+    ) -> Result<Self, String> {
+        match family {
+            crate::loader::ModelFamily::MuseGlimmer => Ok(Self::MuseGlimmer(
+                MuseGlimmerParser::with_tools(enable_thinking, tools)?,
+            )),
+            _ => Ok(Self::Qwen3(Qwen3Parser::with_tools(
+                enable_thinking,
+                tools,
+            )?)),
+        }
+    }
+
+    #[inline]
+    pub fn in_reasoning(&self) -> bool {
+        match self {
+            Self::Qwen3(p) => p.in_reasoning(),
+            Self::MuseGlimmer(p) => p.in_reasoning(),
+        }
+    }
+
+    #[inline]
+    pub fn emitted_tool_calls_count(&self) -> usize {
+        match self {
+            Self::Qwen3(p) => p.emitted_tool_calls_count(),
+            Self::MuseGlimmer(p) => p.emitted_tool_calls_count(),
+        }
+    }
+
+    pub fn push_str(&mut self, chunk: &str) -> StreamParseDelta {
+        match self {
+            Self::Qwen3(p) => p.push_str(chunk),
+            Self::MuseGlimmer(p) => p.push_str(chunk),
+        }
+    }
+
+    pub fn finish(&mut self) -> (StreamParseDelta, ParsedAssistantTurn) {
+        match self {
+            Self::Qwen3(p) => p.finish(),
+            Self::MuseGlimmer(p) => p.finish(),
+        }
+    }
+
+    pub fn parse_complete(
+        family: crate::loader::ModelFamily,
+        text: &str,
+        enable_thinking: bool,
+    ) -> ParsedAssistantTurn {
+        match family {
+            crate::loader::ModelFamily::MuseGlimmer => {
+                MuseGlimmerParser::parse_complete(text, enable_thinking)
+            }
+            _ => Qwen3Parser::parse_complete(text, enable_thinking),
+        }
     }
 }
 

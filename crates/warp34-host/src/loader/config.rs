@@ -158,6 +158,58 @@ impl QuantScheme {
     }
 }
 
+/// High-level transformer model family used to dispatch family-specific norms,
+/// attention geometry (SWA/iRoPE), weight naming, and output/tool parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFamily {
+    Qwen3_5,
+    Qwen3Vl,
+    Qwen4Exp,
+    MuseGlimmer,
+}
+
+impl ModelFamily {
+    pub fn from_config(model_type: &str, architectures: &[String]) -> Self {
+        if matches!(model_type, "muse_glimmer" | "muse_glimmer_text")
+            || architectures.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM"
+                )
+            })
+        {
+            return Self::MuseGlimmer;
+        }
+        if matches!(model_type, "qwen4_exp" | "qwen4_exp_text")
+            || architectures.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "Qwen4ExpForConditionalGeneration"
+                        | "Qwen4ExpForCausalLM"
+                        | "Qwen4MoeForConditionalGeneration"
+                        | "Qwen4MoeForCausalLM"
+                        | "Qwen4ForConditionalGeneration"
+                        | "Qwen4ForCausalLM"
+                )
+            })
+        {
+            return Self::Qwen4Exp;
+        }
+        if matches!(model_type, "qwen3_vl" | "qwen3_vl_text")
+            || architectures
+                .iter()
+                .any(|a| a == "Qwen3VLForConditionalGeneration")
+        {
+            return Self::Qwen3Vl;
+        }
+        Self::Qwen3_5
+    }
+
+    pub const fn is_qwen(self) -> bool {
+        matches!(self, Self::Qwen3_5 | Self::Qwen3Vl | Self::Qwen4Exp)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
     LinearAttention,
@@ -337,7 +389,20 @@ pub struct ModelConfig {
     pub vocab_size: usize,
     pub max_position_embeddings: Option<usize>,
     pub rms_norm_eps: f32,
+    /// Post-sublayer RMSNorm epsilon for sandwich-norm models (`MuseGlimmer`: `1e-8`).
+    /// Equal to `rms_norm_eps` for models without distinct post-norm eps.
+    pub post_norm_eps: f32,
+    /// Post-QK-norm query pre-scale (`1.0` for Qwen; `3.87` for `MuseGlimmer`).
+    pub qk_scale_factor: f32,
+    /// Final logit pre-multiplier (`1.0` for Qwen; `0.196116...` for `MuseGlimmer`).
+    pub output_multiplier: f32,
+    /// Optional final logit tanh softcap (`cap * tanh(logits / cap)`).
+    pub final_logit_softcapping: Option<f32>,
     pub rope_theta: f32,
+    /// Optional per-layer RoPE base theta (`0.0` = NoPE, empty = uniform `rope_theta`).
+    pub layer_rope_thetas: Vec<f32>,
+    /// Per-layer sliding window size (`0` = global attention, empty = all global).
+    pub layer_windows: Vec<usize>,
     pub rotary_dim: usize,
     pub mrope_section: [usize; 3],
     /// YaRN RoPE scaling (`1.0` = disabled / standard RoPE).
@@ -730,10 +795,14 @@ impl ModelConfig {
                 .and_then(|v| v.as_str())
                 .unwrap_or("qwen3_5_text"),
         );
+        let family = ModelFamily::from_config(&model_type, &architectures);
+        let is_muse_glimmer = family == ModelFamily::MuseGlimmer;
 
         if let Some(act) = tc
             .get("hidden_act")
+            .or_else(|| tc.get("hidden_activation"))
             .or_else(|| root.get("hidden_act"))
+            .or_else(|| root.get("hidden_activation"))
             .and_then(|v| v.as_str())
             && !act.eq_ignore_ascii_case("silu")
             && !act.eq_ignore_ascii_case("swiglu")
@@ -747,18 +816,19 @@ impl ModelConfig {
             ));
         }
 
+        let sliding_window = tc
+            .get("sliding_window")
+            .or_else(|| root.get("sliding_window"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         if backbone_sliding_window_fatal
+            && !is_muse_glimmer
             && (tc
                 .get("use_sliding_window")
                 .or_else(|| root.get("use_sliding_window"))
                 .and_then(|v| v.as_bool())
                 == Some(true)
-                || tc
-                    .get("sliding_window")
-                    .or_else(|| root.get("sliding_window"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                    > 0)
+                || sliding_window > 0)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -791,7 +861,45 @@ impl ModelConfig {
         let rms_norm_eps = tc
             .get("rms_norm_eps")
             .and_then(|v| v.as_f64())
-            .unwrap_or(1e-6) as f32;
+            .unwrap_or(if is_muse_glimmer { 1e-5 } else { 1e-6 }) as f32;
+        let post_norm_eps = tc
+            .get("post_norm_eps")
+            .and_then(|v| v.as_f64())
+            .map_or(if is_muse_glimmer { 1e-8 } else { rms_norm_eps }, |v| {
+                v as f32
+            });
+        let qk_scale_factor = tc
+            .get("qk_scale_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let output_multiplier = tc
+            .get("output_multiplier")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        if !post_norm_eps.is_finite() || post_norm_eps <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid post_norm_eps={post_norm_eps} (expected finite > 0)"),
+            ));
+        }
+        if !qk_scale_factor.is_finite() || qk_scale_factor <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid qk_scale_factor={qk_scale_factor} (expected finite > 0)"),
+            ));
+        }
+        if !output_multiplier.is_finite() || output_multiplier <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid output_multiplier={output_multiplier} (expected finite > 0)"),
+            ));
+        }
+        let final_logit_softcapping = tc
+            .get("final_logit_softcapping")
+            .or_else(|| root.get("final_logit_softcapping"))
+            .and_then(|v| v.as_f64())
+            .filter(|&v| v > 0.0)
+            .map(|v| v as f32);
 
         let rope_params = tc
             .get("rope_parameters")
@@ -838,19 +946,50 @@ impl ModelConfig {
                 ),
             ));
         }
-        let is_qwen3_vl = matches!(model_type.as_str(), "qwen3_vl" | "qwen3_vl_text")
-            || architectures
-                .iter()
-                .any(|a| a == "Qwen3VLForConditionalGeneration");
+        let is_qwen3_vl = family == ModelFamily::Qwen3Vl;
         let rope_theta = rope_params
             .and_then(|rp| rp.get("rope_theta"))
             .or_else(|| tc.get("rope_theta"))
             .and_then(|v| v.as_f64())
-            .unwrap_or(if is_qwen3_vl {
+            .unwrap_or(if is_muse_glimmer {
+                500_000.0
+            } else if is_qwen3_vl {
                 5_000_000.0
             } else {
                 10_000_000.0
             }) as f32;
+        let layer_rope_thetas =
+            if let Some(arr) = tc.get("layer_rope_theta").and_then(|v| v.as_array()) {
+                if arr.len() != num_hidden_layers {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer_rope_theta length {} does not match num_hidden_layers {}",
+                            arr.len(),
+                            num_hidden_layers
+                        ),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    let theta = v.as_f64().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid layer_rope_theta[{i}]"),
+                        )
+                    })?;
+                    if !theta.is_finite() || theta < 0.0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid negative/non-finite layer_rope_theta[{i}]={theta}"),
+                        ));
+                    }
+                    out.push(theta as f32);
+                }
+                out
+            } else {
+                Vec::new()
+            };
         let mut mrope_section = if is_qwen3_vl {
             [24usize, 20, 20]
         } else {
@@ -869,7 +1008,11 @@ impl ModelConfig {
                 arr[2].as_u64().unwrap_or(mrope_section[2] as u64) as usize,
             ];
         }
-        let default_partial_rotary = if is_qwen3_vl { 1.0 } else { 0.25 };
+        let default_partial_rotary = if is_qwen3_vl || is_muse_glimmer {
+            1.0
+        } else {
+            0.25
+        };
         let partial_rotary_factor = rope_params
             .and_then(|rp| rp.get("partial_rotary_factor"))
             .or_else(|| tc.get("partial_rotary_factor"))
@@ -995,21 +1138,47 @@ impl ModelConfig {
             .and_then(|v| v.as_u64())
             .unwrap_or(4) as usize;
 
-        let layer_types = if let Some(arr) = tc.get("layer_types").and_then(|v| v.as_array()) {
-            arr.iter()
-                .map(|s| match s.as_str().unwrap_or("full_attention") {
-                    "linear_attention" => LayerKind::LinearAttention,
-                    _ => LayerKind::FullAttention,
-                })
-                .collect()
-        } else if is_qwen3_vl {
-            vec![LayerKind::FullAttention; num_hidden_layers]
+        let (layer_types, layer_windows) = if let Some(arr) =
+            tc.get("layer_types").and_then(|v| v.as_array())
+        {
+            let mut kinds = Vec::with_capacity(arr.len());
+            let mut windows = Vec::with_capacity(arr.len());
+            let mut has_sliding = false;
+            for s in arr {
+                match s.as_str().unwrap_or("full_attention") {
+                    "linear_attention" => {
+                        kinds.push(LayerKind::LinearAttention);
+                        windows.push(0);
+                    }
+                    "sliding_attention" => {
+                        if sliding_window <= 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "layer_types contains 'sliding_attention' without sliding_window > 0",
+                            ));
+                        }
+                        kinds.push(LayerKind::FullAttention);
+                        windows.push(sliding_window as usize);
+                        has_sliding = true;
+                    }
+                    _ => {
+                        kinds.push(LayerKind::FullAttention);
+                        windows.push(0);
+                    }
+                }
+            }
+            (kinds, if has_sliding { windows } else { Vec::new() })
+        } else if is_qwen3_vl || is_muse_glimmer {
+            (
+                vec![LayerKind::FullAttention; num_hidden_layers],
+                Vec::new(),
+            )
         } else {
             let interval = tc
                 .get("full_attention_interval")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(4) as usize;
-            (0..num_hidden_layers)
+            let kinds = (0..num_hidden_layers)
                 .map(|i| {
                     if interval == 1 || (interval > 1 && (i + 1) % interval == 0) {
                         LayerKind::FullAttention
@@ -1017,7 +1186,8 @@ impl ModelConfig {
                         LayerKind::LinearAttention
                     }
                 })
-                .collect()
+                .collect();
+            (kinds, Vec::new())
         };
 
         let num_experts = tc.get("num_experts").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1052,19 +1222,26 @@ impl ModelConfig {
             })
             .unwrap_or_default();
 
-        let vision_config = root.get("vision_config").and_then(|vc| {
-            let mut vcfg: crate::vision::VisionConfig = serde_json::from_value(vc.clone()).ok()?;
-            if let Some(id) = root.get("image_token_id").and_then(|v| v.as_i64()) {
-                vcfg.image_token_id = id as i32;
-            }
-            if let Some(id) = root.get("vision_start_token_id").and_then(|v| v.as_i64()) {
-                vcfg.vision_start_token_id = id as i32;
-            }
-            if let Some(id) = root.get("vision_end_token_id").and_then(|v| v.as_i64()) {
-                vcfg.vision_end_token_id = id as i32;
-            }
-            Some(vcfg)
-        });
+        let vision_config = if is_muse_glimmer {
+            // Muse Glimmer's ViT-G/14 uses a distinct vision_config schema; keep Qwen3-VL
+            // VisionConfig absent until the Muse Glimmer vision backend is wired.
+            None
+        } else {
+            root.get("vision_config").and_then(|vc| {
+                let mut vcfg: crate::vision::VisionConfig =
+                    serde_json::from_value(vc.clone()).ok()?;
+                if let Some(id) = root.get("image_token_id").and_then(|v| v.as_i64()) {
+                    vcfg.image_token_id = id as i32;
+                }
+                if let Some(id) = root.get("vision_start_token_id").and_then(|v| v.as_i64()) {
+                    vcfg.vision_start_token_id = id as i32;
+                }
+                if let Some(id) = root.get("vision_end_token_id").and_then(|v| v.as_i64()) {
+                    vcfg.vision_end_token_id = id as i32;
+                }
+                Some(vcfg)
+            })
+        };
         let mtp_num_hidden_layers = tc
             .get("mtp_num_hidden_layers")
             .or_else(|| tc.get("mtp").and_then(|m| m.get("num_hidden_layers")))
@@ -1221,9 +1398,11 @@ impl ModelConfig {
                 }
             }
         }
-        for default_eos in [248044i32, 248046i32] {
-            if (default_eos as usize) < vocab_size && !eos_token_ids.contains(&default_eos) {
-                eos_token_ids.push(default_eos);
+        if family.is_qwen() {
+            for default_eos in [248044i32, 248046i32] {
+                if (default_eos as usize) < vocab_size && !eos_token_ids.contains(&default_eos) {
+                    eos_token_ids.push(default_eos);
+                }
             }
         }
 
@@ -1319,7 +1498,13 @@ impl ModelConfig {
             vocab_size,
             max_position_embeddings,
             rms_norm_eps,
+            post_norm_eps,
+            qk_scale_factor,
+            output_multiplier,
+            final_logit_softcapping,
             rope_theta,
+            layer_rope_thetas,
+            layer_windows,
             rotary_dim,
             mrope_section,
             yarn_factor,
@@ -2062,27 +2247,50 @@ impl ModelConfig {
             .count()
     }
 
+    pub fn family(&self) -> ModelFamily {
+        ModelFamily::from_config(&self.model_type, &self.architectures)
+    }
+
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.family() == ModelFamily::MuseGlimmer
+    }
+
     pub fn is_qwen3_vl(&self) -> bool {
-        matches!(self.model_type.as_str(), "qwen3_vl" | "qwen3_vl_text")
-            || self
-                .architectures
-                .iter()
-                .any(|a| a == "Qwen3VLForConditionalGeneration")
+        self.family() == ModelFamily::Qwen3Vl
     }
 
     pub fn is_qwen4_exp(&self) -> bool {
-        matches!(self.model_type.as_str(), "qwen4_exp" | "qwen4_exp_text")
-            || self.architectures.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "Qwen4ExpForConditionalGeneration"
-                        | "Qwen4ExpForCausalLM"
-                        | "Qwen4MoeForConditionalGeneration"
-                        | "Qwen4MoeForCausalLM"
-                        | "Qwen4ForConditionalGeneration"
-                        | "Qwen4ForCausalLM"
-                )
-            })
+        self.family() == ModelFamily::Qwen4Exp
+    }
+
+    /// Per-layer sliding window (`0` = global full attention).
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> usize {
+        self.layer_windows.get(layer_idx).copied().unwrap_or(0)
+    }
+
+    /// Per-layer RoPE base theta (`0.0` = NoPE).
+    pub fn layer_rope_theta(&self, layer_idx: usize) -> f32 {
+        self.layer_rope_thetas
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(self.rope_theta)
+    }
+
+    /// True when the backbone uses Gemma2-style 4-norm sandwich layers (`input` /
+    /// `post_attention` / `pre_feedforward` / `post_feedforward`).
+    pub fn has_sandwich_norms(&self) -> bool {
+        self.is_muse_glimmer()
+    }
+
+    /// True when target embeddings pass through a weightless RMSNorm (`embed_norm`).
+    pub fn has_embed_norm(&self) -> bool {
+        self.is_muse_glimmer()
+    }
+
+    /// True when the final layer norm uses `1.0 + weight` (`GemmaRMSNorm`).
+    /// `MuseGlimmer`'s final `model.language_model.norm` uses plain `x * weight`.
+    pub fn final_norm_is_unit_offset(&self) -> bool {
+        !self.is_muse_glimmer()
     }
 
     pub fn uses_hyper_connection(&self) -> bool {

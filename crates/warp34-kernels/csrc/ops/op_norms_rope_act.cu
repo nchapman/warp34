@@ -14,6 +14,7 @@
 extern "C" __device__ float __nv_sinf(float);
 extern "C" __device__ float __nv_cosf(float);
 extern "C" __device__ float __nv_powf(float, float);
+extern "C" __device__ float __nv_tanhf(float);
 
 namespace warp34 {
 
@@ -141,12 +142,17 @@ __global__ void gemma_rms_norm_vec8_f16_kernel(
         const bool active = vi < vec_cols;
         uint4 ov = make_uint4(0u, 0u, 0u, 0u);
         if (active) {
-            const uint4 wv = __ldg(&w_v[vi]);
+            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+            if (w_v != nullptr) {
+                wv = __ldg(&w_v[vi]);
+            }
             const __half* wh = reinterpret_cast<const __half*>(&wv);
             __half* oh = reinterpret_cast<__half*>(&ov);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float w = (weight_bias != 0.0f) ? (weight_bias + __half2float(wh[j])) : __half2float(wh[j]);
+                const float w = (w_v != nullptr)
+                    ? ((weight_bias != 0.0f) ? (weight_bias + __half2float(wh[j])) : __half2float(wh[j]))
+                    : 1.0f;
                 oh[j] = __float2half((reg_v8[k][j] * inv_rms) * w);
             }
             if (out_v != nullptr) {
@@ -205,7 +211,9 @@ __global__ void gemma_rms_norm_f16_kernel(
         const int i = threadIdx.x + k * blockDim.x;
         if (i < hidden_size) {
             float v = reg_v[k] * inv_rms;
-            float w = (weight_bias != 0.0f) ? (weight_bias + __half2float(weight[i])) : __half2float(weight[i]);
+            float w = (weight != nullptr)
+                ? ((weight_bias != 0.0f) ? (weight_bias + __half2float(weight[i])) : __half2float(weight[i]))
+                : 1.0f;
             out_row[i] = __float2half(v * w);
         }
     }
@@ -250,7 +258,9 @@ __global__ void gemma_rms_norm_strided_f16_kernel(
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float v = __half2float(x_row[col + j]) * inv_rms;
-                const float w = (weight_bias != 0.0f) ? (weight_bias + __half2float(weight[col + j])) : __half2float(weight[col + j]);
+                const float w = (weight != nullptr)
+                    ? ((weight_bias != 0.0f) ? (weight_bias + __half2float(weight[col + j])) : __half2float(weight[col + j]))
+                    : 1.0f;
                 const __half h = __float2half(v * w);
                 oh[j] = h;
                 if (out_row != nullptr) out_row[col + j] = h;
@@ -265,7 +275,9 @@ __global__ void gemma_rms_norm_strided_f16_kernel(
     } else if (out_row != nullptr) {
         for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {
             const float v = __half2float(x_row[i]) * inv_rms;
-            const float w = (weight_bias != 0.0f) ? (weight_bias + __half2float(weight[i])) : __half2float(weight[i]);
+            const float w = (weight != nullptr)
+                ? ((weight_bias != 0.0f) ? (weight_bias + __half2float(weight[i])) : __half2float(weight[i]))
+                : 1.0f;
             out_row[i] = __float2half(v * w);
         }
     }
@@ -1035,7 +1047,7 @@ static int launch_rms_norm_hadamard_f16(
     int hidden_size,
     float eps,
     float weight_bias) {
-    if (ex == nullptr || x == nullptr || weight == nullptr || (out == nullptr && out_had64 == nullptr)) {
+    if (ex == nullptr || x == nullptr || (out == nullptr && out_had64 == nullptr)) {
         return (int)cudaErrorInvalidValue;
     }
     if (num_tokens <= 0 || hidden_size <= 0) return 0;
@@ -1273,7 +1285,7 @@ extern "C" int warp34_fused_add_gemma_rms_norm_tap_hadamard1024_f16(
 extern "C" int warp34_gemma_rms_norm_f16(const warp34_exec* ex, const void* x, const void* weight,
                                       void* out, const uint8_t* valid_token_mask,
                                       int num_tokens, int hidden_size, float eps) {
-    if (out == nullptr) return (int)cudaErrorInvalidValue;
+    if (out == nullptr || weight == nullptr) return (int)cudaErrorInvalidValue;
     return launch_rms_norm_hadamard_f16(
         ex, x, weight, out, nullptr, valid_token_mask, num_tokens, hidden_size, eps, 1.0f);
 }
@@ -1281,9 +1293,17 @@ extern "C" int warp34_gemma_rms_norm_f16(const warp34_exec* ex, const void* x, c
 extern "C" int warp34_rms_norm_f16(const warp34_exec* ex, const void* x, const void* weight,
                                 void* out, const uint8_t* valid_token_mask,
                                 int num_tokens, int hidden_size, float eps) {
-    if (out == nullptr) return (int)cudaErrorInvalidValue;
+    if (out == nullptr || weight == nullptr) return (int)cudaErrorInvalidValue;
     return launch_rms_norm_hadamard_f16(
         ex, x, weight, out, nullptr, valid_token_mask, num_tokens, hidden_size, eps, 0.0f);
+}
+
+extern "C" int warp34_rms_norm_weightless_f16(const warp34_exec* ex, const void* x,
+                                              void* out, const uint8_t* valid_token_mask,
+                                              int num_tokens, int hidden_size, float eps) {
+    if (out == nullptr) return (int)cudaErrorInvalidValue;
+    return launch_rms_norm_hadamard_f16(
+        ex, x, nullptr, out, nullptr, valid_token_mask, num_tokens, hidden_size, eps, 1.0f);
 }
 
 static int launch_fused_add_rms_norm_tap_hadamard_f16(
@@ -1306,7 +1326,7 @@ static int launch_fused_add_rms_norm_tap_hadamard_f16(
         return (int)cudaErrorInvalidValue;
     }
     if (num_tokens <= 0 || hidden_size <= 0) return 0;
-    if (hidden_size > 6144) return (int)cudaErrorInvalidValue;
+    if (hidden_size > 8192) return (int)cudaErrorInvalidValue;
     if (out_had64 != nullptr && (hidden_size & 63) != 0) {
         return (int)cudaErrorInvalidValue;
     }
@@ -1355,8 +1375,13 @@ static int launch_fused_add_rms_norm_tap_hadamard_f16(
             (const __half*)x, (__half*)residual, (const __half*)weight, (__half*)out,
             (__nv_bfloat16*)tap_dst_bf16, valid_token_mask, hidden_size, eps,
             tap_row_stride, tap_col_offset, weight_bias);
-    } else {
+    } else if (hidden_size <= 6144) {
         warp34::fused_add_gemma_rms_norm_f16_kernel<24><<<num_tokens, 256, 0, (cudaStream_t)ex->stream>>>(
+            (const __half*)x, (__half*)residual, (const __half*)weight, (__half*)out,
+            (__nv_bfloat16*)tap_dst_bf16, valid_token_mask, hidden_size, eps,
+            tap_row_stride, tap_col_offset, weight_bias);
+    } else {
+        warp34::fused_add_gemma_rms_norm_f16_kernel<32><<<num_tokens, 256, 0, (cudaStream_t)ex->stream>>>(
             (const __half*)x, (__half*)residual, (const __half*)weight, (__half*)out,
             (__nv_bfloat16*)tap_dst_bf16, valid_token_mask, hidden_size, eps,
             tap_row_stride, tap_col_offset, weight_bias);
@@ -2758,7 +2783,194 @@ __global__ void midloop_damped_euler_f16_kernel(
     }
 }
 
+// Weightless per-head RMSNorm on Q and K + optional Q pre-scale (`qk_scale_factor`) +
+// optional 1D NEOX RoPE (`rope_theta > 0.0f`; NoPE when `rope_theta <= 0.0f`).
+// Grid: (num_tokens, num_q_heads + num_kv_heads), Block: 128 threads.
+__global__ void fused_qk_weightless_rmsnorm_irope_f16_kernel(
+    const __half* __restrict__ q_in,
+    const __half* __restrict__ k_in,
+    const int32_t* __restrict__ positions,
+    const uint8_t* __restrict__ valid_token_mask,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float rms_eps,
+    float qk_scale_factor) {
+    const int tok = blockIdx.x;
+    if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) return;
+
+    const int head_idx = blockIdx.y;
+    const bool is_q = head_idx < num_q_heads;
+    const int local_head = is_q ? head_idx : (head_idx - num_q_heads);
+
+    extern __shared__ float smem[];
+    float* s_warp = smem;         // [32]
+    float* s_normed = smem + 32;  // [head_dim]
+
+    const __half* src_head = is_q
+        ? (q_in + ((size_t)tok * num_q_heads + local_head) * head_dim)
+        : (k_in + ((size_t)tok * num_kv_heads + local_head) * head_dim);
+    __half* dst_head = is_q
+        ? (q_out + ((size_t)tok * num_q_heads + local_head) * head_dim)
+        : (k_out + ((size_t)tok * num_kv_heads + local_head) * head_dim);
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float v = __half2float(src_head[i]);
+        sum_sq += v * v;
+    }
+    sum_sq = block_reduce_sum(sum_sq, s_warp);
+    const float inv_rms = rsqrtf(sum_sq / (float)head_dim + rms_eps);
+    const float post_scale = is_q ? qk_scale_factor : 1.0f;
+
+    if (rope_theta <= 0.0f || rotary_dim <= 0) {
+        // NoPE layer: weightless QK-norm (+ qk_scale_factor on Q) directly to dst_head.
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            const float normed = __half2float(__float2half_rn(__half2float(src_head[i]) * inv_rms));
+            dst_head[i] = __float2half_rn(normed * post_scale);
+        }
+        return;
+    }
+
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float normed = __half2float(__float2half_rn(__half2float(src_head[i]) * inv_rms));
+        s_normed[i] = __half2float(__float2half_rn(normed * post_scale));
+    }
+    __syncthreads();
+
+    const float pos = (float)positions[tok];
+    const int half_rot = rotary_dim / 2;
+    for (int i = threadIdx.x; i < half_rot; i += blockDim.x) {
+        const float inv_freq =
+            __fdiv_rn(1.0f, __nv_powf(rope_theta, (float)(2 * i) / (float)rotary_dim));
+        const float angle = pos * inv_freq;
+        const float sin_a = __half2float(__float2half_rn(__nv_sinf(angle)));
+        const float cos_a = __half2float(__float2half_rn(__nv_cosf(angle)));
+        const float x1 = s_normed[i];
+        const float x2 = s_normed[i + half_rot];
+        dst_head[i] = __float2half_rn(x1 * cos_a - x2 * sin_a);
+        dst_head[i + half_rot] = __float2half_rn(x2 * cos_a + x1 * sin_a);
+    }
+    for (int i = rotary_dim + threadIdx.x; i < head_dim; i += blockDim.x) {
+        dst_head[i] = __float2half_rn(s_normed[i]);
+    }
+}
+
+__global__ void scale_softcap_logits_f32_kernel(
+    float* __restrict__ logits,
+    const uint8_t* __restrict__ valid_token_mask,
+    int num_tokens,
+    int vocab_size,
+    float output_multiplier,
+    float softcap) {
+    const int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) return;
+
+    float* row = logits + (size_t)tok * vocab_size;
+    const int tid = blockIdx.y * blockDim.x + threadIdx.x;
+    const int stride = gridDim.y * blockDim.x;
+    const bool has_softcap = softcap > 0.0f;
+    const float inv_softcap = has_softcap ? __fdiv_rn(1.0f, softcap) : 0.0f;
+
+    if ((vocab_size & 3) == 0 && ((((uintptr_t)row) & 15u) == 0u)) {
+        const int vec_n = vocab_size >> 2;
+        float4* row_v = reinterpret_cast<float4*>(row);
+        for (int vi = tid; vi < vec_n; vi += stride) {
+            float4 v = row_v[vi];
+            v.x *= output_multiplier;
+            v.y *= output_multiplier;
+            v.z *= output_multiplier;
+            v.w *= output_multiplier;
+            if (has_softcap) {
+                v.x = softcap * __nv_tanhf(v.x * inv_softcap);
+                v.y = softcap * __nv_tanhf(v.y * inv_softcap);
+                v.z = softcap * __nv_tanhf(v.z * inv_softcap);
+                v.w = softcap * __nv_tanhf(v.w * inv_softcap);
+            }
+            row_v[vi] = v;
+        }
+    } else {
+        for (int i = tid; i < vocab_size; i += stride) {
+            float v = row[i] * output_multiplier;
+            if (has_softcap) {
+                v = softcap * __nv_tanhf(v * inv_softcap);
+            }
+            row[i] = v;
+        }
+    }
+}
+
 }  // namespace warp34
+
+extern "C" int warp34_fused_qk_weightless_rmsnorm_irope_f16(
+    const warp34_exec* ex,
+    const void* q_in,
+    const void* k_in,
+    const int32_t* positions,
+    const uint8_t* valid_token_mask,
+    void* q_out,
+    void* k_out,
+    int num_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    float rope_theta,
+    float rms_eps,
+    float qk_scale_factor) {
+    if (ex == nullptr || q_in == nullptr || k_in == nullptr || q_out == nullptr ||
+        k_out == nullptr || num_tokens < 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0) return 0;
+    if (num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0 || rotary_dim < 0 ||
+        rotary_dim > head_dim || (rotary_dim & 1) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (rope_theta > 0.0f && rotary_dim > 0 && positions == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)num_tokens, (unsigned)(num_q_heads + num_kv_heads));
+    const size_t smem = (32 + (size_t)head_dim) * sizeof(float);
+    warp34::fused_qk_weightless_rmsnorm_irope_f16_kernel<<<grid, 128, smem, (cudaStream_t)ex->stream>>>(
+        (const __half*)q_in, (const __half*)k_in,
+        positions, valid_token_mask,
+        (__half*)q_out, (__half*)k_out,
+        num_q_heads, num_kv_heads, head_dim, rotary_dim,
+        rope_theta, rms_eps, qk_scale_factor);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_scale_softcap_logits_f32(
+    const warp34_exec* ex,
+    float* logits,
+    const uint8_t* valid_token_mask,
+    int num_tokens,
+    int vocab_size,
+    float output_multiplier,
+    float softcap) {
+    if (ex == nullptr || logits == nullptr || num_tokens < 0 || vocab_size < 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0 || vocab_size == 0) return 0;
+    if (output_multiplier == 1.0f && softcap <= 0.0f) return 0;
+    const unsigned blk = 256u;
+    const unsigned work = ((vocab_size & 3) == 0 && ((((uintptr_t)logits) & 15u) == 0u))
+        ? (unsigned)(vocab_size >> 2)
+        : (unsigned)vocab_size;
+    unsigned grid_y = (work + blk - 1u) / blk;
+    if (grid_y > 512u) grid_y = 512u;
+    if (grid_y == 0u) grid_y = 1u;
+    dim3 grid((unsigned)num_tokens, grid_y);
+    warp34::scale_softcap_logits_f32_kernel<<<grid, blk, 0, (cudaStream_t)ex->stream>>>(
+        logits, valid_token_mask, num_tokens, vocab_size, output_multiplier, softcap);
+    return (int)cudaGetLastError();
+}
 
 extern "C" int warp34_midloop_damped_euler_f16(
     const warp34_exec* ex,
