@@ -245,9 +245,11 @@ pub(super) fn validate_config(dir: &Path, role: ModelRole) -> io::Result<()> {
                     | "qwen4_moe_text"
                     | "sensenova_loop"
                     | "sensenova_loop_text"
+                    | "muse_glimmer"
+                    | "muse_glimmer_text"
             ) {
                 return Err(invalid(format!(
-                    "unsupported target model_type '{}'; expected a Qwen 3.5/3.6/3.8/4 hybrid checkpoint; remote model code is never executed",
+                    "unsupported target model_type '{}'; expected a supported target checkpoint (Qwen 3.5/3.6/3.8/4, SenseNova Loop, or Muse Glimmer 1.5); remote model code is never executed",
                     crate::loader::sanitize_diag(kind)
                 )));
             }
