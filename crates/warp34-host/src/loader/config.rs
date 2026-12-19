@@ -1151,14 +1151,23 @@ impl ModelConfig {
                         windows.push(0);
                     }
                     "sliding_attention" => {
-                        if sliding_window <= 0 {
+                        let effective_window = if sliding_window > 0 {
+                            sliding_window
+                        } else {
+                            tc.get("dflash_config")
+                                .or_else(|| root.get("dflash_config"))
+                                .and_then(|v| v.get("swa_window_size"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0)
+                        };
+                        if effective_window <= 0 {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "layer_types contains 'sliding_attention' without sliding_window > 0",
                             ));
                         }
                         kinds.push(LayerKind::FullAttention);
-                        windows.push(sliding_window as usize);
+                        windows.push(effective_window as usize);
                         has_sliding = true;
                     }
                     _ => {
