@@ -664,7 +664,7 @@ impl Qwen3_5Engine {
         // Verify rows then fall back to whatever slots are free, silently shrinking `k`.
         let pool_slots = self.ranks[0].state_pool.total_slots;
         let needed = proposer.min_state_slots_for_full_block();
-        if pool_slots < needed {
+        if self.cfg.num_linear_attention_layers() > 0 && pool_slots < needed {
             eprintln!(
                 "warning: GDN state pool has {pool_slots} slots but full-width speculative verification needs {needed} \
                  (3 request states + k={} verify rows + 1 radix checkpoint); verify width is limited to about \
