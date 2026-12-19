@@ -150,6 +150,8 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             2,
             128,
             128,
+            0,
+            0,
             500_000.0,
             1e-5,
             3.87,
@@ -167,6 +169,18 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             20.0,
         ),
         "warmup warp34_scale_softcap_logits_f32"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_scale_softcap_logits_f16(
+            ex,
+            buf_d as *mut c_void,
+            core::ptr::null(),
+            1,
+            128,
+            0.196_116_14,
+            20.0,
+        ),
+        "warmup warp34_scale_softcap_logits_f16"
     )?;
     warmup_ffi!(
         ffi::warp34_fused_add_rms_norm_f16(

@@ -12,8 +12,13 @@ pub struct FullAttentionLayerWeights {
     pub layer_id: usize,
     pub kv_layer_ordinal: usize,
     pub qkv_proj: LinearProj,
+    /// Optional separate attention output gate projection (e.g. Muse Glimmer `self_attn.gate_proj`),
+    /// when Q is plain `[q_dim]` instead of Qwen's interleaved `[2 * q_dim]` Q+gate projection.
+    pub output_gate_proj: Option<LinearProj>,
     pub o_proj: LinearProj,
+    /// Device pointer to Q-norm weights, or `0` for weightless QK-norm (e.g. Muse Glimmer).
     pub q_norm_ptr: u64,
+    /// Device pointer to K-norm weights, or `0` for weightless QK-norm (e.g. Muse Glimmer).
     pub k_norm_ptr: u64,
     pub qsa_indexer: Option<QsaIndexerWeights>,
 }
@@ -42,21 +47,36 @@ impl FullAttentionLayerWeights {
         h_dim: usize,
         allow_h512: bool,
     ) -> ([u64; 2], usize) {
+        let gate_matches_h64 = self
+            .output_gate_proj
+            .as_ref()
+            .is_none_or(LinearProj::can_fuse_h64_from_producer);
+        let gate_matches_h512 = self
+            .output_gate_proj
+            .as_ref()
+            .is_none_or(LinearProj::can_fuse_h512_from_producer);
+        let gate_matches_h1024 = self
+            .output_gate_proj
+            .as_ref()
+            .is_none_or(LinearProj::can_fuse_h1024_from_producer);
         let had_block = if h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
             && h_dim.is_multiple_of(HADAMARD_BLOCK_64)
             && self.qkv_proj.can_fuse_h64_from_producer()
+            && gate_matches_h64
         {
             HADAMARD_BLOCK_64
         } else if allow_h512
             && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
             && h_dim.is_multiple_of(512)
             && self.qkv_proj.can_fuse_h512_from_producer()
+            && gate_matches_h512
         {
             512
         } else if allow_h512
             && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
             && h_dim.is_multiple_of(1024)
             && self.qkv_proj.can_fuse_h1024_from_producer()
+            && gate_matches_h1024
         {
             1024
         } else {
@@ -489,6 +509,15 @@ pub enum LayerResidual {
         input_layernorm_ptr: u64,
         post_attention_layernorm_ptr: u64,
     },
+    /// Gemma2 / Muse Glimmer sandwich-norm single-stream residual (`GemmaRMSNorm` pre + post
+    /// around both attention and FFN, with distinct `post_norm_eps` for the post-norms).
+    SandwichStream {
+        input_layernorm_ptr: u64,
+        post_attention_layernorm_ptr: u64,
+        pre_feedforward_layernorm_ptr: u64,
+        post_feedforward_layernorm_ptr: u64,
+        post_norm_eps: f32,
+    },
     /// Multi-stream `[num_tokens, hc_count * h_dim]` HyperConnection residual (Qwen 3.8 / 4).
     HyperConnection {
         attn_hc: HcBlockWeights,
@@ -503,6 +532,10 @@ impl LayerResidual {
             Self::SingleStream {
                 input_layernorm_ptr,
                 ..
+            }
+            | Self::SandwichStream {
+                input_layernorm_ptr,
+                ..
             } => Some(*input_layernorm_ptr),
             Self::HyperConnection { .. } => None,
         }
@@ -510,7 +543,7 @@ impl LayerResidual {
 
     pub fn hc_input_norm_ptr(&self) -> Option<u64> {
         match self {
-            Self::SingleStream { .. } => None,
+            Self::SingleStream { .. } | Self::SandwichStream { .. } => None,
             Self::HyperConnection { attn_hc, .. } => Some(attn_hc.hc_norm_ptr),
         }
     }
@@ -520,13 +553,20 @@ impl LayerResidual {
             Self::SingleStream {
                 post_attention_layernorm_ptr,
                 ..
+            }
+            | Self::SandwichStream {
+                post_attention_layernorm_ptr,
+                ..
             } => Some(*post_attention_layernorm_ptr),
             Self::HyperConnection { .. } => None,
         }
     }
 
     pub fn is_single_stream(&self) -> bool {
-        matches!(self, Self::SingleStream { .. })
+        matches!(
+            self,
+            Self::SingleStream { .. } | Self::SandwichStream { .. }
+        )
     }
 
     /// Runs the pre-attention normalization / stream mixing step.
@@ -570,6 +610,10 @@ impl LayerResidual {
     ) -> Result<()> {
         match self {
             Self::SingleStream {
+                input_layernorm_ptr,
+                ..
+            }
+            | Self::SandwichStream {
                 input_layernorm_ptr,
                 ..
             } => {
@@ -718,6 +762,68 @@ impl LayerResidual {
                     )
                 }
             }
+            Self::SandwichStream {
+                post_attention_layernorm_ptr,
+                pre_feedforward_layernorm_ptr,
+                post_norm_eps,
+                ..
+            } => {
+                if let Some(comm) = tp2 {
+                    comm.all_reduce_chunked_f16(
+                        ctx.ex,
+                        block_out_buf,
+                        block_out_buf,
+                        rank as i32,
+                        ctx.num_tokens * ctx.h_dim,
+                    )?;
+                }
+                check_rc(
+                    // SAFETY: `block_out_buf` holds `num_tokens * h_dim` FP16s; in-place RMSNorm
+                    // completes its block reduction before writing output.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            ctx.ex,
+                            block_out_buf as *const c_void,
+                            *post_attention_layernorm_ptr as *const c_void,
+                            block_out_buf as *mut c_void,
+                            core::ptr::null(),
+                            ctx.num_tokens as i32,
+                            ctx.h_dim as i32,
+                            *post_norm_eps,
+                        )
+                    },
+                    "warp34_gemma_rms_norm_f16 (sandwich post_attn)",
+                )?;
+                let norm_fn = if had_block == 1024 && norm_had64 != 0 {
+                    ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard1024_f16
+                } else if had_block == 512 && norm_had64 != 0 {
+                    ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard512_f16
+                } else {
+                    ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard_f16
+                };
+                check_rc(
+                    // SAFETY: `block_out_buf`, `residual_buf`, `norm_out`, and `norm_had64` each
+                    // hold `num_tokens * h_dim` FP16 elements.
+                    unsafe {
+                        norm_fn(
+                            ctx.ex,
+                            block_out_buf as *const c_void,
+                            ctx.residual_buf as *mut c_void,
+                            *pre_feedforward_layernorm_ptr as *const c_void,
+                            norm_out as *mut c_void,
+                            norm_had64 as *mut c_void,
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                            ctx.num_tokens as i32,
+                            ctx.h_dim as i32,
+                            ctx.eps,
+                            0,
+                            0,
+                        )
+                    },
+                    "warp34_fused_add_gemma_rms_norm_tap_hadamard_f16 (sandwich pre_ffn)",
+                )
+            }
             Self::HyperConnection { attn_hc, mlp_hc } => {
                 if let Some(comm) = tp2 {
                     let ar_out = if preserve_block_out_on_tp2 {
@@ -807,6 +913,30 @@ impl LayerResidual {
         next_had_block: usize,
         tap: TapExport,
     ) -> Result<()> {
+        self.post_mlp_with_targets_block_ex(
+            ctx,
+            tp2,
+            rank,
+            mlp_out_buf,
+            [next_norm_weight, next_norm_out, next_norm_had64],
+            next_had_block,
+            tap,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_mlp_with_targets_block_ex(
+        &self,
+        ctx: &HcStepContext<'_>,
+        tp2: Option<&Tp2Collectives>,
+        rank: usize,
+        mlp_out_buf: u64,
+        [next_norm_weight, next_norm_out, next_norm_had64]: [u64; 3],
+        next_had_block: usize,
+        tap: TapExport,
+        next_norm_gemma_offset: bool,
+    ) -> Result<()> {
         match self {
             Self::SingleStream { .. } => {
                 if let Some(comm) = tp2 {
@@ -856,6 +986,107 @@ impl LayerResidual {
                         },
                         "warp34_fused_add_gemma_rms_norm_tap_hadamard_f16 (post_mlp)",
                     )
+                }
+            }
+            Self::SandwichStream {
+                post_feedforward_layernorm_ptr,
+                post_norm_eps,
+                ..
+            } => {
+                if let Some(comm) = tp2 {
+                    comm.all_reduce_chunked_f16(
+                        ctx.ex,
+                        mlp_out_buf,
+                        mlp_out_buf,
+                        rank as i32,
+                        ctx.num_tokens * ctx.h_dim,
+                    )?;
+                }
+                check_rc(
+                    // SAFETY: `mlp_out_buf` holds `num_tokens * h_dim` FP16 elements; in-place
+                    // RMSNorm finishes its reduction before writing output.
+                    unsafe {
+                        ffi::warp34_gemma_rms_norm_f16(
+                            ctx.ex,
+                            mlp_out_buf as *const c_void,
+                            *post_feedforward_layernorm_ptr as *const c_void,
+                            mlp_out_buf as *mut c_void,
+                            core::ptr::null(),
+                            ctx.num_tokens as i32,
+                            ctx.h_dim as i32,
+                            *post_norm_eps,
+                        )
+                    },
+                    "warp34_gemma_rms_norm_f16 (sandwich post_ffn)",
+                )?;
+                if next_norm_gemma_offset {
+                    let norm_fn = if next_had_block == 1024 && next_norm_had64 != 0 {
+                        ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard1024_f16
+                    } else if next_had_block == 512 && next_norm_had64 != 0 {
+                        ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard512_f16
+                    } else {
+                        ffi::warp34_fused_add_gemma_rms_norm_tap_hadamard_f16
+                    };
+                    check_rc(
+                        // SAFETY: `mlp_out_buf`, `residual_buf`, `next_norm_out`, and `next_norm_had64`
+                        // hold `num_tokens * h_dim` FP16 elements; `tap.dst` is 0 or a validated BF16 tap buffer.
+                        unsafe {
+                            norm_fn(
+                                ctx.ex,
+                                mlp_out_buf as *const c_void,
+                                ctx.residual_buf as *mut c_void,
+                                next_norm_weight as *const c_void,
+                                next_norm_out as *mut c_void,
+                                next_norm_had64 as *mut c_void,
+                                tap.dst as *mut c_void,
+                                core::ptr::null(),
+                                ctx.num_tokens as i32,
+                                ctx.h_dim as i32,
+                                ctx.eps,
+                                tap.stride,
+                                tap.offset,
+                            )
+                        },
+                        "warp34_fused_add_gemma_rms_norm_tap_hadamard_f16 (sandwich post_mlp)",
+                    )
+                } else {
+                    check_rc(
+                        // SAFETY: `mlp_out_buf`, `residual_buf`, and `next_norm_out` hold
+                        // `num_tokens * h_dim` FP16 elements; `next_norm_weight` holds `h_dim` FP16s.
+                        unsafe {
+                            ffi::warp34_fused_add_rms_norm_f16(
+                                ctx.ex,
+                                mlp_out_buf as *const c_void,
+                                ctx.residual_buf as *mut c_void,
+                                next_norm_weight as *const c_void,
+                                next_norm_out as *mut c_void,
+                                core::ptr::null(),
+                                ctx.num_tokens as i32,
+                                ctx.h_dim as i32,
+                                ctx.eps,
+                            )
+                        },
+                        "warp34_fused_add_rms_norm_f16 (sandwich final_norm)",
+                    )?;
+                    if tap.dst != 0 {
+                        check_rc(
+                            // SAFETY: `residual_buf` holds `num_tokens * h_dim` FP16s; `tap.dst` holds BF16 taps.
+                            unsafe {
+                                ffi::warp34_tap_add_f16_to_bf16(
+                                    ctx.ex,
+                                    ctx.residual_buf as *const c_void,
+                                    core::ptr::null(),
+                                    tap.dst as *mut c_void,
+                                    ctx.num_tokens as i32,
+                                    ctx.h_dim as i32,
+                                    tap.stride,
+                                    tap.offset,
+                                )
+                            },
+                            "warp34_tap_add_f16_to_bf16 (sandwich final_norm)",
+                        )?;
+                    }
+                    Ok(())
                 }
             }
             Self::HyperConnection { mlp_hc, .. } => {
@@ -913,10 +1144,12 @@ pub fn gemma_rms_norm_has_folded_signs(f16_bits: &[u16]) -> bool {
 #[cfg(feature = "cuda")]
 #[allow(clippy::large_enum_variant)]
 pub enum FinalResidual {
-    /// Single-stream `GemmaRMSNorm` (`[num_tokens, h_dim] -> [num_tokens, h_dim]`).
+    /// Single-stream RMSNorm (`[num_tokens, h_dim] -> [num_tokens, h_dim]`).
     SingleStream {
         norm_ptr: u64,
         norm_has_folded_signs: bool,
+        /// `true` for GemmaRMSNorm (`scale = 1 + w`, Qwen); `false` for plain RMSNorm (`scale = w`, Muse Glimmer).
+        gemma_offset: bool,
     },
     /// Multi-stream HyperConnection mixer (`[num_tokens, hc_count * h_dim] -> [num_tokens, h_dim]`).
     HyperConnection { mixer: HcBlockWeights },
@@ -928,6 +1161,13 @@ impl FinalResidual {
         match self {
             Self::SingleStream { norm_ptr, .. } => Some(*norm_ptr),
             Self::HyperConnection { .. } => None,
+        }
+    }
+
+    pub fn single_stream_gemma_offset(&self) -> bool {
+        match self {
+            Self::SingleStream { gemma_offset, .. } => *gemma_offset,
+            Self::HyperConnection { .. } => true,
         }
     }
 

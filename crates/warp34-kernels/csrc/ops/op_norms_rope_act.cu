@@ -2797,6 +2797,8 @@ __global__ void fused_qk_weightless_rmsnorm_irope_f16_kernel(
     int num_kv_heads,
     int head_dim,
     int rotary_dim,
+    int q_row_stride,
+    int k_row_stride,
     float rope_theta,
     float rms_eps,
     float qk_scale_factor) {
@@ -2812,8 +2814,8 @@ __global__ void fused_qk_weightless_rmsnorm_irope_f16_kernel(
     float* s_normed = smem + 32;  // [head_dim]
 
     const __half* src_head = is_q
-        ? (q_in + ((size_t)tok * num_q_heads + local_head) * head_dim)
-        : (k_in + ((size_t)tok * num_kv_heads + local_head) * head_dim);
+        ? (q_in + (size_t)tok * q_row_stride + (size_t)local_head * head_dim)
+        : (k_in + (size_t)tok * k_row_stride + (size_t)local_head * head_dim);
     __half* dst_head = is_q
         ? (q_out + ((size_t)tok * num_q_heads + local_head) * head_dim)
         : (k_out + ((size_t)tok * num_kv_heads + local_head) * head_dim);
@@ -2905,6 +2907,47 @@ __global__ void scale_softcap_logits_f32_kernel(
     }
 }
 
+__global__ void scale_softcap_logits_f16_kernel(
+    __half* __restrict__ logits,
+    const uint8_t* __restrict__ valid_token_mask,
+    int num_tokens,
+    int vocab_size,
+    float output_multiplier,
+    float softcap) {
+    const int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    if (valid_token_mask != nullptr && valid_token_mask[tok] == 0) return;
+
+    __half* row = logits + (size_t)tok * vocab_size;
+    const int tid = blockIdx.y * blockDim.x + threadIdx.x;
+    const int stride = gridDim.y * blockDim.x;
+    const bool has_softcap = softcap > 0.0f;
+    const float inv_softcap = has_softcap ? __fdiv_rn(1.0f, softcap) : 0.0f;
+
+    if ((vocab_size & 1) == 0 && ((((uintptr_t)row) & 3u) == 0u)) {
+        const int vec_n = vocab_size >> 1;
+        __half2* row_v = reinterpret_cast<__half2*>(row);
+        for (int vi = tid; vi < vec_n; vi += stride) {
+            const float2 f = __half22float2(row_v[vi]);
+            float x = f.x * output_multiplier;
+            float y = f.y * output_multiplier;
+            if (has_softcap) {
+                x = softcap * __nv_tanhf(x * inv_softcap);
+                y = softcap * __nv_tanhf(y * inv_softcap);
+            }
+            row_v[vi] = __halves2half2(__float2half_rn(x), __float2half_rn(y));
+        }
+    } else {
+        for (int i = tid; i < vocab_size; i += stride) {
+            float v = __half2float(row[i]) * output_multiplier;
+            if (has_softcap) {
+                v = softcap * __nv_tanhf(v * inv_softcap);
+            }
+            row[i] = __float2half_rn(v);
+        }
+    }
+}
+
 }  // namespace warp34
 
 extern "C" int warp34_fused_qk_weightless_rmsnorm_irope_f16(
@@ -2920,6 +2963,8 @@ extern "C" int warp34_fused_qk_weightless_rmsnorm_irope_f16(
     int num_kv_heads,
     int head_dim,
     int rotary_dim,
+    int q_row_stride,
+    int k_row_stride,
     float rope_theta,
     float rms_eps,
     float qk_scale_factor) {
@@ -2935,6 +2980,8 @@ extern "C" int warp34_fused_qk_weightless_rmsnorm_irope_f16(
     if (rope_theta > 0.0f && rotary_dim > 0 && positions == nullptr) {
         return (int)cudaErrorInvalidValue;
     }
+    const int q_stride = (q_row_stride > 0) ? q_row_stride : (num_q_heads * head_dim);
+    const int k_stride = (k_row_stride > 0) ? k_row_stride : (num_kv_heads * head_dim);
     dim3 grid((unsigned)num_tokens, (unsigned)(num_q_heads + num_kv_heads));
     const size_t smem = (32 + (size_t)head_dim) * sizeof(float);
     warp34::fused_qk_weightless_rmsnorm_irope_f16_kernel<<<grid, 128, smem, (cudaStream_t)ex->stream>>>(
@@ -2942,6 +2989,7 @@ extern "C" int warp34_fused_qk_weightless_rmsnorm_irope_f16(
         positions, valid_token_mask,
         (__half*)q_out, (__half*)k_out,
         num_q_heads, num_kv_heads, head_dim, rotary_dim,
+        q_stride, k_stride,
         rope_theta, rms_eps, qk_scale_factor);
     return (int)cudaGetLastError();
 }
@@ -2969,6 +3017,32 @@ extern "C" int warp34_scale_softcap_logits_f32(
     dim3 grid((unsigned)num_tokens, grid_y);
     warp34::scale_softcap_logits_f32_kernel<<<grid, blk, 0, (cudaStream_t)ex->stream>>>(
         logits, valid_token_mask, num_tokens, vocab_size, output_multiplier, softcap);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_scale_softcap_logits_f16(
+    const warp34_exec* ex,
+    void* logits_f16,
+    const uint8_t* valid_token_mask,
+    int num_tokens,
+    int vocab_size,
+    float output_multiplier,
+    float softcap) {
+    if (ex == nullptr || logits_f16 == nullptr || num_tokens < 0 || vocab_size < 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0 || vocab_size == 0) return 0;
+    if (output_multiplier == 1.0f && softcap <= 0.0f) return 0;
+    const unsigned blk = 256u;
+    const unsigned work = ((vocab_size & 1) == 0 && ((((uintptr_t)logits_f16) & 3u) == 0u))
+        ? (unsigned)(vocab_size >> 1)
+        : (unsigned)vocab_size;
+    unsigned grid_y = (work + blk - 1u) / blk;
+    if (grid_y > 512u) grid_y = 512u;
+    if (grid_y == 0u) grid_y = 1u;
+    dim3 grid((unsigned)num_tokens, grid_y);
+    warp34::scale_softcap_logits_f16_kernel<<<grid, blk, 0, (cudaStream_t)ex->stream>>>(
+        (__half*)logits_f16, valid_token_mask, num_tokens, vocab_size, output_multiplier, softcap);
     return (int)cudaGetLastError();
 }
 

@@ -254,6 +254,23 @@ impl Qwen3_5ModelRank {
             logits,
             1,
         )?;
+        if self.cfg.output_multiplier != 1.0 || self.cfg.final_logit_softcapping.is_some() {
+            check_rc(
+                // SAFETY: `logits` holds one row of `local_vocab_size` FP16 elements.
+                unsafe {
+                    ffi::warp34_scale_softcap_logits_f16(
+                        &ex,
+                        logits as *mut c_void,
+                        core::ptr::null(),
+                        1,
+                        self.local_vocab_size as i32,
+                        self.cfg.output_multiplier,
+                        self.cfg.final_logit_softcapping.unwrap_or(0.0),
+                    )
+                },
+                "warp34_scale_softcap_logits_f16",
+            )?;
+        }
         if tp2.is_some() {
             self.sample_forward_rows(
                 &ex,
@@ -604,6 +621,23 @@ impl Qwen3_5ModelRank {
             rt.state.set_device_ids(orig_lora_ids_ptr);
         }
         lm_res?;
+        if self.cfg.output_multiplier != 1.0 || self.cfg.final_logit_softcapping.is_some() {
+            check_rc(
+                // SAFETY: `logits` holds `n * local_vocab_size` FP16 elements.
+                unsafe {
+                    ffi::warp34_scale_softcap_logits_f16(
+                        &ex,
+                        logits as *mut c_void,
+                        core::ptr::null(),
+                        n as i32,
+                        self.local_vocab_size as i32,
+                        self.cfg.output_multiplier,
+                        self.cfg.final_logit_softcapping.unwrap_or(0.0),
+                    )
+                },
+                "warp34_scale_softcap_logits_f16 (multi_row)",
+            )?;
+        }
         if emit_device_greedy {
             self.sample_forward_rows(
                 &ex,
@@ -671,6 +705,24 @@ impl Qwen3_5ModelRank {
             },
             "warp34_embed_lookup_f16",
         )?;
+        if self.cfg.is_muse_glimmer() {
+            check_rc(
+                // SAFETY: `embed` holds `rows * h` FP16 elements; in-place weightless RMSNorm
+                // completes its block reduction before writing back.
+                unsafe {
+                    ffi::warp34_rms_norm_weightless_f16(
+                        ex,
+                        embed as *const c_void,
+                        embed as *mut c_void,
+                        core::ptr::null(),
+                        rows as i32,
+                        h as i32,
+                        eps,
+                    )
+                },
+                "warp34_rms_norm_weightless_f16 (embed_norm)",
+            )?;
+        }
         if let Some((vis, indices, count)) = self.pending_visual_splice
             && count > 0
         {
@@ -1257,9 +1309,14 @@ impl Qwen3_5ModelRank {
             } else {
                 (0, 0, 0)
             };
+            let next_norm_gemma_offset = if self.execution_plan.get(exec_idx + 1).is_some() {
+                true
+            } else {
+                self.final_residual.single_stream_gemma_offset()
+            };
             self.layers[layer_idx]
                 .residual
-                .post_mlp_with_targets_block(
+                .post_mlp_with_targets_block_ex(
                     &hc_ctx,
                     tp2,
                     self.rank,
@@ -1271,6 +1328,7 @@ impl Qwen3_5ModelRank {
                         stride,
                         offset,
                     },
+                    next_norm_gemma_offset,
                 )?;
             if let Some((a, b, passes, pass_idx)) = active_midloop
                 && layer_idx == b
@@ -1510,75 +1568,153 @@ impl Qwen3_5ModelRank {
                 let qh = self.cfg.num_attention_heads / self.tp_size;
                 let kh = self.cfg.local_kv_heads(self.tp_size);
                 let hd = self.cfg.head_dim;
-                let qgd = qh * hd * 2;
                 let kd = kh * hd;
-                let stride = (qgd + 2 * kd) as i32;
-                if pre_attn_had64 != 0 {
-                    fa.qkv_proj.forward_prerotated(
-                        ex,
-                        &self.cublas,
-                        mw,
-                        mi,
-                        pre_attn_had64,
-                        qkv,
-                        rows,
+                let layout = &self.kv_pool.layers[cache_ord].layout;
+                let mut layer_attn = *attn;
+                let layer_win = self.cfg.layer_sliding_window(layer_idx);
+                if layer_win > 0 {
+                    layer_attn.sliding_window = layer_win as i32;
+                }
+                if let Some(gate_proj) = &fa.output_gate_proj {
+                    // Muse Glimmer: plain QKV projection (`q_dim + 2*kv_dim`), separate output
+                    // gate projection reading pre-attn `normed`, weightless QK-norm + qk_scale +
+                    // 1D NEOX iRoPE/NoPE.
+                    let qd = qh * hd;
+                    let stride = (qd + 2 * kd) as i32;
+                    if pre_attn_had64 != 0 {
+                        fa.qkv_proj.forward_prerotated(
+                            ex,
+                            &self.cublas,
+                            mw,
+                            mi,
+                            pre_attn_had64,
+                            qkv,
+                            rows,
+                        )?;
+                        gate_proj.forward_prerotated(
+                            ex,
+                            &self.cublas,
+                            mw,
+                            mi,
+                            pre_attn_had64,
+                            gate,
+                            rows,
+                        )?;
+                    } else {
+                        fa.qkv_proj
+                            .forward(ex, &self.cublas, mw, mi, s.normed, qkv, rows)?;
+                        gate_proj.forward(ex, &self.cublas, mw, mi, s.normed, gate, rows)?;
+                    }
+                    check_rc(
+                        // SAFETY: packed QKV and contiguous Q/K scratch buffers match local heads.
+                        unsafe {
+                            ffi::warp34_fused_qk_weightless_rmsnorm_irope_f16(
+                                ex,
+                                qkv as *const c_void,
+                                (qkv + (qd * 2) as u64) as *const c_void,
+                                positions as *const i32,
+                                core::ptr::null(),
+                                q as *mut c_void,
+                                k as *mut c_void,
+                                rows as i32,
+                                qh as i32,
+                                kh as i32,
+                                hd as i32,
+                                self.cfg.rotary_dim as i32,
+                                stride,
+                                stride,
+                                self.cfg.layer_rope_theta(layer_idx),
+                                eps,
+                                self.cfg.qk_scale_factor,
+                            )
+                        },
+                        "warp34_fused_qk_weightless_rmsnorm_irope_f16",
+                    )?;
+                    check_rc(
+                        // SAFETY: K is contiguous, V is the packed QKV suffix.
+                        unsafe {
+                            ffi::warp34_kv_cache_write_strided(
+                                ex,
+                                layout,
+                                &layer_attn,
+                                k as *const c_void,
+                                (qkv + ((qd + kd) * 2) as u64) as *const c_void,
+                                kd as i32,
+                                stride,
+                            )
+                        },
+                        "warp34_kv_cache_write_strided (muse_glimmer)",
                     )?;
                 } else {
-                    fa.qkv_proj
-                        .forward(ex, &self.cublas, mw, mi, s.normed, qkv, rows)?;
+                    let qgd = qh * hd * 2;
+                    let stride = (qgd + 2 * kd) as i32;
+                    if pre_attn_had64 != 0 {
+                        fa.qkv_proj.forward_prerotated(
+                            ex,
+                            &self.cublas,
+                            mw,
+                            mi,
+                            pre_attn_had64,
+                            qkv,
+                            rows,
+                        )?;
+                    } else {
+                        fa.qkv_proj
+                            .forward(ex, &self.cublas, mw, mi, s.normed, qkv, rows)?;
+                    }
+                    check_rc(
+                        // SAFETY: packed QKV and separate Q/K/gate buffers match the local head geometry.
+                        // Caller supplies position planes according to current_pos_plane_stride.
+                        unsafe {
+                            ffi::warp34_fused_qk_rmsnorm_rope_gate_strided_yarn_f16(
+                                ex,
+                                qkv as *const c_void,
+                                (qkv + (qgd * 2) as u64) as *const c_void,
+                                fa.q_norm_ptr as *const c_void,
+                                fa.k_norm_ptr as *const c_void,
+                                positions as *const i32,
+                                core::ptr::null(),
+                                q as *mut c_void,
+                                k as *mut c_void,
+                                gate as *mut c_void,
+                                rows as i32,
+                                self.current_pos_plane_stride,
+                                qh as i32,
+                                kh as i32,
+                                hd as i32,
+                                self.cfg.rotary_dim as i32,
+                                self.cfg.mrope_section[0] as i32,
+                                self.cfg.mrope_section[1] as i32,
+                                self.cfg.mrope_section[2] as i32,
+                                stride,
+                                stride,
+                                self.cfg.rope_theta,
+                                eps,
+                                self.cfg.yarn_factor,
+                                self.cfg.yarn_low,
+                                self.cfg.yarn_inv_span,
+                                self.cfg.yarn_mscale,
+                            )
+                        },
+                        "warp34_fused_qk_rmsnorm_rope_gate_strided_yarn_f16",
+                    )?;
+                    check_rc(
+                        // SAFETY: K is contiguous, V is the packed projection suffix; batch slots index the owned KV pool.
+                        unsafe {
+                            ffi::warp34_kv_cache_write_strided(
+                                ex,
+                                layout,
+                                &layer_attn,
+                                k as *const c_void,
+                                (qkv + ((qgd + kd) * 2) as u64) as *const c_void,
+                                kd as i32,
+                                stride,
+                            )
+                        },
+                        "warp34_kv_cache_write_strided",
+                    )?;
                 }
-                check_rc(
-                    // SAFETY: packed QKV and separate Q/K/gate buffers match the local head geometry.
-                    // Caller supplies position planes according to current_pos_plane_stride.
-                    unsafe {
-                        ffi::warp34_fused_qk_rmsnorm_rope_gate_strided_yarn_f16(
-                            ex,
-                            qkv as *const c_void,
-                            (qkv + (qgd * 2) as u64) as *const c_void,
-                            fa.q_norm_ptr as *const c_void,
-                            fa.k_norm_ptr as *const c_void,
-                            positions as *const i32,
-                            core::ptr::null(),
-                            q as *mut c_void,
-                            k as *mut c_void,
-                            gate as *mut c_void,
-                            rows as i32,
-                            self.current_pos_plane_stride,
-                            qh as i32,
-                            kh as i32,
-                            hd as i32,
-                            self.cfg.rotary_dim as i32,
-                            self.cfg.mrope_section[0] as i32,
-                            self.cfg.mrope_section[1] as i32,
-                            self.cfg.mrope_section[2] as i32,
-                            stride,
-                            stride,
-                            self.cfg.rope_theta,
-                            eps,
-                            self.cfg.yarn_factor,
-                            self.cfg.yarn_low,
-                            self.cfg.yarn_inv_span,
-                            self.cfg.yarn_mscale,
-                        )
-                    },
-                    "warp34_fused_qk_rmsnorm_rope_gate_strided_yarn_f16",
-                )?;
-                let layout = &self.kv_pool.layers[cache_ord].layout;
-                check_rc(
-                    // SAFETY: K is contiguous, V is the packed projection suffix; batch slots index the owned KV pool.
-                    unsafe {
-                        ffi::warp34_kv_cache_write_strided(
-                            ex,
-                            layout,
-                            attn,
-                            k as *const c_void,
-                            (qkv + ((qgd + kd) * 2) as u64) as *const c_void,
-                            kd as i32,
-                            stride,
-                        )
-                    },
-                    "warp34_kv_cache_write_strided",
-                )?;
+                let attn = &layer_attn;
                 let fuse_o_h64 = fa.o_proj.can_fuse_h64_from_producer();
                 let fuse_o_h512 = !fuse_o_h64
                     && fa.qsa_indexer.is_none()

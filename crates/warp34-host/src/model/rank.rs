@@ -125,6 +125,7 @@ pub struct Qwen3_5ModelRank {
 enum PreloadedAttnShards {
     FullAttention {
         qkv_shard: RawLinearHost,
+        output_gate_shard: Option<RawLinearHost>,
         o_shard: RawLinearHost,
     },
     LinearAttention {
@@ -152,8 +153,10 @@ fn prepare_layer_linear_shards(
     let local_q_heads = cfg.num_attention_heads / tp_size;
     let local_kv_heads = cfg.local_kv_heads(tp_size);
     let kv_shard_idx = cfg.kv_head_shard_index(rank, tp_size);
-    let q_gate_total = cfg.num_attention_heads * cfg.head_dim * 2;
-    let q_gate_local = local_q_heads * cfg.head_dim * 2;
+    let is_muse_glimmer = cfg.is_muse_glimmer();
+    let q_mult = if is_muse_glimmer { 1 } else { 2 };
+    let q_gate_total = cfg.num_attention_heads * cfg.head_dim * q_mult;
+    let q_gate_local = local_q_heads * cfg.head_dim * q_mult;
     let kv_local = local_kv_heads * cfg.head_dim;
 
     let gdn_k_total = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
@@ -243,6 +246,33 @@ fn prepare_layer_linear_shards(
                     )?
                     .into_slice_cols(rank * o_cols, (rank + 1) * o_cols)
                 });
+                let gate_h = is_muse_glimmer.then(|| {
+                    s.spawn(move || -> Result<RawLinearHost> {
+                        let gate_prefix = if archive
+                            .resolve_name(&format!("{pfx_ref}.self_attn.gate_proj.weight"))
+                            .is_some()
+                            || archive
+                                .resolve_name(&format!(
+                                    "{pfx_ref}.self_attn.gate_proj.weight_packed"
+                                ))
+                                .is_some()
+                            || archive
+                                .resolve_name(&format!("{pfx_ref}.self_attn.gate_proj.qweight"))
+                                .is_some()
+                        {
+                            format!("{pfx_ref}.self_attn.gate_proj")
+                        } else {
+                            format!("{pfx_ref}.self_attn.output_gate_proj")
+                        };
+                        RawLinearHost::load_row_shard(
+                            archive,
+                            &gate_prefix,
+                            &cfg.quant,
+                            rank * o_cols,
+                            (rank + 1) * o_cols,
+                        )
+                    })
+                });
                 let q_shard = q_h
                     .join()
                     .map_err(|_| loader_err("q_proj loader panicked"))??;
@@ -255,8 +285,19 @@ fn prepare_layer_linear_shards(
                 let o_shard = o_h
                     .join()
                     .map_err(|_| loader_err("o_proj loader panicked"))??;
+                let output_gate_shard = match gate_h {
+                    Some(h) => Some(
+                        h.join()
+                            .map_err(|_| loader_err("self_attn.gate_proj loader panicked"))??,
+                    ),
+                    None => None,
+                };
                 let qkv_shard = RawLinearHost::concat_rows(&[q_shard, k_shard, v_shard])?;
-                PreloadedAttnShards::FullAttention { qkv_shard, o_shard }
+                PreloadedAttnShards::FullAttention {
+                    qkv_shard,
+                    output_gate_shard,
+                    o_shard,
+                }
             }
             LayerKind::LinearAttention => {
                 let qkv_h = s.spawn(move || -> Result<Vec<RawLinearHost>> {
@@ -1808,11 +1849,12 @@ impl Qwen3_5ModelRank {
             let norm_f16 = archive
                 .read_f16_bits(&norm_key)
                 .map_err(|_| loader_err("read model.norm.weight"))?;
-            let norm_has_folded_signs =
-                crate::model::weights::gemma_rms_norm_has_folded_signs(&norm_f16);
+            let norm_has_folded_signs = !cfg.is_muse_glimmer()
+                && crate::model::weights::gemma_rms_norm_has_folded_signs(&norm_f16);
             FinalResidual::SingleStream {
                 norm_ptr: upload_ring.upload_slice(&mut weight_arena, &norm_f16, &stream)?,
                 norm_has_folded_signs,
+                gemma_offset: !cfg.is_muse_glimmer(),
             }
         };
 
@@ -1926,9 +1968,37 @@ impl Qwen3_5ModelRank {
                             .map_err(|_| loader_err("read post_attention_layernorm"))?;
                         let post_attention_layernorm_ptr =
                             upload_ring.upload_slice(&mut weight_arena, &post_ln, &stream)?;
-                        LayerResidual::SingleStream {
-                            input_layernorm_ptr,
-                            post_attention_layernorm_ptr,
+                        if cfg.is_muse_glimmer() {
+                            let pre_ffn_key = archive
+                                .resolve_name(&format!("{pfx}.pre_feedforward_layernorm.weight"))
+                                .ok_or_else(|| loader_err("missing pre_feedforward_layernorm"))?;
+                            let pre_ffn = archive
+                                .read_f16_bits(&pre_ffn_key)
+                                .map_err(|_| loader_err("read pre_feedforward_layernorm"))?;
+                            let pre_feedforward_layernorm_ptr =
+                                upload_ring.upload_slice(&mut weight_arena, &pre_ffn, &stream)?;
+
+                            let post_ffn_key = archive
+                                .resolve_name(&format!("{pfx}.post_feedforward_layernorm.weight"))
+                                .ok_or_else(|| loader_err("missing post_feedforward_layernorm"))?;
+                            let post_ffn = archive
+                                .read_f16_bits(&post_ffn_key)
+                                .map_err(|_| loader_err("read post_feedforward_layernorm"))?;
+                            let post_feedforward_layernorm_ptr =
+                                upload_ring.upload_slice(&mut weight_arena, &post_ffn, &stream)?;
+
+                            LayerResidual::SandwichStream {
+                                input_layernorm_ptr,
+                                post_attention_layernorm_ptr,
+                                pre_feedforward_layernorm_ptr,
+                                post_feedforward_layernorm_ptr,
+                                post_norm_eps: cfg.post_norm_eps,
+                            }
+                        } else {
+                            LayerResidual::SingleStream {
+                                input_layernorm_ptr,
+                                post_attention_layernorm_ptr,
+                            }
                         }
                     };
                     let ple = if cfg.uses_ple() && cfg.ple_layer_ids.contains(&(layer_id + 1)) {
@@ -1992,7 +2062,11 @@ impl Qwen3_5ModelRank {
                     };
 
                     let block = match preloaded.attn {
-                        PreloadedAttnShards::FullAttention { qkv_shard, o_shard } => {
+                        PreloadedAttnShards::FullAttention {
+                            qkv_shard,
+                            output_gate_shard,
+                            o_shard,
+                        } => {
                             let kv_ord = full_attn_layer_ids.len();
                             full_attn_layer_ids.push(layer_id);
 
@@ -2001,29 +2075,48 @@ impl Qwen3_5ModelRank {
                                 &stream,
                                 &mut upload_ring,
                             )?;
+                            let output_gate_proj = match output_gate_shard {
+                                Some(shard) => Some(shard.upload_pipelined(
+                                    &mut weight_arena,
+                                    &stream,
+                                    &mut upload_ring,
+                                )?),
+                                None => None,
+                            };
                             let o_proj = o_shard.upload_pipelined(
                                 &mut weight_arena,
                                 &stream,
                                 &mut upload_ring,
                             )?;
 
-                            let q_norm_key = archive
-                                .resolve_name(&format!("{pfx}.self_attn.q_norm.weight"))
-                                .ok_or_else(|| loader_err("missing q_norm"))?;
-                            let q_norm = archive
-                                .read_f16_bits(&q_norm_key)
-                                .map_err(|_| loader_err("read q_norm"))?;
-                            let q_norm_ptr =
-                                upload_ring.upload_slice(&mut weight_arena, &q_norm, &stream)?;
+                            let (q_norm_ptr, k_norm_ptr) = if cfg.is_muse_glimmer() {
+                                (0u64, 0u64)
+                            } else {
+                                let q_norm_key = archive
+                                    .resolve_name(&format!("{pfx}.self_attn.q_norm.weight"))
+                                    .ok_or_else(|| loader_err("missing q_norm"))?;
+                                let q_norm = archive
+                                    .read_f16_bits(&q_norm_key)
+                                    .map_err(|_| loader_err("read q_norm"))?;
+                                let q_norm_ptr = upload_ring.upload_slice(
+                                    &mut weight_arena,
+                                    &q_norm,
+                                    &stream,
+                                )?;
 
-                            let k_norm_key = archive
-                                .resolve_name(&format!("{pfx}.self_attn.k_norm.weight"))
-                                .ok_or_else(|| loader_err("missing k_norm"))?;
-                            let k_norm = archive
-                                .read_f16_bits(&k_norm_key)
-                                .map_err(|_| loader_err("read k_norm"))?;
-                            let k_norm_ptr =
-                                upload_ring.upload_slice(&mut weight_arena, &k_norm, &stream)?;
+                                let k_norm_key = archive
+                                    .resolve_name(&format!("{pfx}.self_attn.k_norm.weight"))
+                                    .ok_or_else(|| loader_err("missing k_norm"))?;
+                                let k_norm = archive
+                                    .read_f16_bits(&k_norm_key)
+                                    .map_err(|_| loader_err("read k_norm"))?;
+                                let k_norm_ptr = upload_ring.upload_slice(
+                                    &mut weight_arena,
+                                    &k_norm,
+                                    &stream,
+                                )?;
+                                (q_norm_ptr, k_norm_ptr)
+                            };
 
                             let qsa_indexer = if cfg.uses_qsa() {
                                 Some(load_qsa_indexer_weights(
@@ -2042,6 +2135,7 @@ impl Qwen3_5ModelRank {
                                 layer_id,
                                 kv_layer_ordinal: kv_ord,
                                 qkv_proj,
+                                output_gate_proj,
                                 o_proj,
                                 q_norm_ptr,
                                 k_norm_ptr,

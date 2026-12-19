@@ -1312,6 +1312,8 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        q_row_stride: i32,
+        k_row_stride: i32,
         rope_theta: f32,
         rms_eps: f32,
         qk_scale_factor: f32,
@@ -1320,6 +1322,16 @@ unsafe extern "C" {
     pub fn warp34_scale_softcap_logits_f32(
         ex: *const Warp34Exec,
         logits: *mut f32,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        vocab_size: i32,
+        output_multiplier: f32,
+        softcap: f32,
+    ) -> i32;
+
+    pub fn warp34_scale_softcap_logits_f16(
+        ex: *const Warp34Exec,
+        logits_f16: *mut c_void,
         valid_token_mask: *const u8,
         num_tokens: i32,
         vocab_size: i32,

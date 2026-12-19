@@ -1044,3 +1044,231 @@ fn mtp_load_rows_validates_full_n_across_all_encodings() {
     .unwrap();
     assert_eq!(sidecar_ok.dims(), (8, k));
 }
+
+#[test]
+fn synthetic_muse_glimmer_engine_forward_generate_and_tp2_parity() {
+    let _gpu_guard = crate::LIB_GPU_ENGINE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = 256usize;
+    let interm = 512usize;
+    let vocab = 512usize;
+    let nq = 4usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let q_dim = nq * hd;
+    let kv_dim = nkv * hd;
+    let num_layers = 4usize;
+
+    let det_f16 = |n: usize, seed: usize, scale: f32| -> Vec<u8> {
+        let bits: Vec<u16> = (0..n)
+            .map(|i| {
+                let x = ((i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(97))) % 199) as f32;
+                f32_to_f16(((x / 99.5) - 1.0) * scale)
+            })
+            .collect();
+        halves(&bits)
+    };
+    let const_f16 = |n: usize, val: f32| -> Vec<u8> { halves(&vec![f32_to_f16(val); n]) };
+
+    let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.embed_tokens.weight".into(),
+            "F16",
+            vec![vocab, h],
+            det_f16(vocab * h, 1, 0.25),
+        ),
+        // Plain RMSNorm (scale = w, NOT 1 + w)
+        (
+            "model.norm.weight".into(),
+            "F16",
+            vec![h],
+            const_f16(h, 1.0),
+        ),
+        (
+            "lm_head.weight".into(),
+            "F16",
+            vec![vocab, h],
+            det_f16(vocab * h, 2, 0.15),
+        ),
+    ];
+
+    for l in 0..num_layers {
+        let pfx = format!("model.layers.{l}");
+        let base_seed = 10 + l * 13;
+        tensors.push((
+            format!("{pfx}.input_layernorm.weight"),
+            "F16",
+            vec![h],
+            const_f16(h, 0.0),
+        ));
+        tensors.push((
+            format!("{pfx}.post_attention_layernorm.weight"),
+            "F16",
+            vec![h],
+            const_f16(h, 0.0),
+        ));
+        tensors.push((
+            format!("{pfx}.pre_feedforward_layernorm.weight"),
+            "F16",
+            vec![h],
+            const_f16(h, 0.0),
+        ));
+        tensors.push((
+            format!("{pfx}.post_feedforward_layernorm.weight"),
+            "F16",
+            vec![h],
+            const_f16(h, 0.0),
+        ));
+        tensors.push((
+            format!("{pfx}.self_attn.q_proj.weight"),
+            "F16",
+            vec![q_dim, h],
+            det_f16(q_dim * h, base_seed + 1, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.self_attn.k_proj.weight"),
+            "F16",
+            vec![kv_dim, h],
+            det_f16(kv_dim * h, base_seed + 2, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.self_attn.v_proj.weight"),
+            "F16",
+            vec![kv_dim, h],
+            det_f16(kv_dim * h, base_seed + 3, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.self_attn.gate_proj.weight"),
+            "F16",
+            vec![q_dim, h],
+            det_f16(q_dim * h, base_seed + 4, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.self_attn.o_proj.weight"),
+            "F16",
+            vec![h, q_dim],
+            det_f16(h * q_dim, base_seed + 5, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.mlp.gate_proj.weight"),
+            "F16",
+            vec![interm, h],
+            det_f16(interm * h, base_seed + 6, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.mlp.up_proj.weight"),
+            "F16",
+            vec![interm, h],
+            det_f16(interm * h, base_seed + 7, 0.05),
+        ));
+        tensors.push((
+            format!("{pfx}.mlp.down_proj.weight"),
+            "F16",
+            vec![h, interm],
+            det_f16(h * interm, base_seed + 8, 0.05),
+        ));
+    }
+
+    let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(k, dt, shape, bytes)| (k.as_str(), *dt, shape.clone(), bytes.clone()))
+        .collect();
+    let fixture = Fixture::new(borrowed);
+
+    std::fs::write(
+        fixture.0.join("config.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "hidden_size": h,
+                "intermediate_size": interm,
+                "num_hidden_layers": num_layers,
+                "num_attention_heads": nq,
+                "num_key_value_heads": nkv,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "max_position_embeddings": 2048,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.25,
+                "final_logit_softcapping": 20.0,
+                "hidden_activation": "silu",
+                "sliding_window": 8,
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention"
+                ],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+                "rope_parameters": {
+                    "rope_theta": 500000.0,
+                    "partial_rotary_factor": 1.0
+                },
+                "tie_word_embeddings": false,
+                "eos_token_id": [500, 501]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 24-token prompt (> 16 so prefill exercises Warp34PagedD128 SWA + global FA2).
+    let prompt: Vec<i32> = (1..=24).collect();
+
+    let mut tp1 = Qwen3_5Engine::load(
+        fixture.0.to_str().unwrap(),
+        1,
+        KvFormatPolicy::Fp16,
+        Some(64),
+        true,
+    )
+    .unwrap();
+    assert_eq!(tp1.cfg.family(), crate::loader::ModelFamily::MuseGlimmer);
+    let dump_tp1 = tp1.dump_prompt(&prompt).unwrap();
+    let (_, fn_tp1) = dump_tp1
+        .tensors_f32
+        .get("final_norm")
+        .expect("missing final_norm in TP=1 dump");
+    assert!(fn_tp1.iter().all(|v| v.is_finite()));
+    assert!(fn_tp1.iter().any(|v| v.abs() > 1e-3));
+    assert_eq!(dump_tp1.top5_ids.len(), 5);
+
+    let gen_tp1 = tp1.generate_tokens(&prompt, 5, false).unwrap();
+    assert_eq!(gen_tp1.generated_token_ids.len(), 5);
+    drop(tp1);
+
+    if crate::cuda::CudaDevice::count().unwrap_or(0) >= 2 {
+        let mut tp2 = Qwen3_5Engine::load(
+            fixture.0.to_str().unwrap(),
+            2,
+            KvFormatPolicy::Fp16,
+            Some(64),
+            true,
+        )
+        .unwrap();
+        let dump_tp2 = tp2.dump_prompt(&prompt).unwrap();
+        let (_, fn_tp2) = dump_tp2
+            .tensors_f32
+            .get("final_norm")
+            .expect("missing final_norm in TP=2 dump");
+        assert_eq!(fn_tp1.len(), fn_tp2.len());
+        let max_diff = fn_tp1
+            .iter()
+            .zip(fn_tp2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-2,
+            "Muse Glimmer TP=1 vs TP=2 final_norm max_diff={max_diff}"
+        );
+        assert_eq!(dump_tp1.top5_ids[0], dump_tp2.top5_ids[0]);
+
+        let gen_tp2 = tp2.generate_tokens(&prompt, 5, false).unwrap();
+        assert_eq!(gen_tp1.generated_token_ids, gen_tp2.generated_token_ids);
+    }
+}

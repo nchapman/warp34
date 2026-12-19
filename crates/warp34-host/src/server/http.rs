@@ -1244,8 +1244,37 @@ fn build_thinking_budget_config(
             enc(tag)
         }
     };
-    let start_token_ids = tag_ids("<think>")?;
-    let end_token_ids = tag_ids("</think>")?;
+    let (start_token_ids, end_token_ids, post_close_token_ids) = if s.worker.model_family
+        == crate::loader::ModelFamily::MuseGlimmer
+    {
+        let Some(msg_id) = tokenizer.token_to_id("<|message|>") else {
+            return if is_effort_derived {
+                Ok(None)
+            } else {
+                Err(
+                        "tokenizer missing <|message|> special token required for MuseGlimmer thinking budget"
+                            .into(),
+                    )
+            };
+        };
+        let Some(eom_id) = tokenizer.token_to_id("<|eom|>") else {
+            return if is_effort_derived {
+                Ok(None)
+            } else {
+                Err(
+                        "tokenizer missing <|eom|> special token required for MuseGlimmer thinking budget"
+                            .into(),
+                    )
+            };
+        };
+        let mut start = enc("to=self")?;
+        start.push(msg_id as i32);
+        let mut to_user = enc("to=user")?;
+        to_user.push(msg_id as i32);
+        (start, vec![eom_id as i32], to_user)
+    } else {
+        (tag_ids("<think>")?, tag_ids("</think>")?, Vec::new())
+    };
     let explicit_custom_msg = budget_msg.is_some();
     let mut forced_token_ids = Vec::new();
     // Skip the default transition line when budget == 0 (immediate close) unless
@@ -1258,12 +1287,13 @@ fn build_thinking_budget_config(
     if !effective_msg.is_empty() {
         forced_token_ids.extend(enc(effective_msg)?);
     }
-    // Stop forcing at `</think>` (do not append `\n`) so XGrammar structured
-    // outputs and tool grammars control byte 0 of the answer cleanly.
+    // Stop forcing at `</think>` (Qwen) or `<|eom|>to=user<|message|>` (MuseGlimmer)
+    // so structured outputs and tool grammars control byte 0 of the answer cleanly.
     forced_token_ids.extend_from_slice(&end_token_ids);
+    forced_token_ids.extend_from_slice(&post_close_token_ids);
     if start_token_ids.is_empty() || end_token_ids.is_empty() || forced_token_ids.is_empty() {
         return Err(
-            "tokenizer cannot encode <think>/</think> tags required for thinking budget".into(),
+            "tokenizer cannot encode reasoning boundary tags required for thinking budget".into(),
         );
     }
     // Reserve headroom for forced closing tokens + at least 1 answer token so
@@ -1278,14 +1308,17 @@ fn build_thinking_budget_config(
                 budget = max_tokens - forced_token_ids.len() - 1;
             } else {
                 forced_token_ids.clone_from(&end_token_ids);
+                forced_token_ids.extend_from_slice(&post_close_token_ids);
                 budget = max_tokens.saturating_sub(forced_token_ids.len() + 1);
             }
         } else if !explicit_custom_msg {
             forced_token_ids.clone_from(&end_token_ids);
+            forced_token_ids.extend_from_slice(&post_close_token_ids);
         }
     }
     let mut extra_end_token_ids = Vec::new();
     if has_tools
+        && s.worker.model_family != crate::loader::ModelFamily::MuseGlimmer
         && let Ok(tool_ids) = tag_ids("<tool_call>")
         && !tool_ids.is_empty()
     {

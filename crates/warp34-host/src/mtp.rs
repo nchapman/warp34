@@ -1164,6 +1164,7 @@ impl Qwen3_5MtpRank {
                 FinalResidual::SingleStream {
                     norm_ptr: norms[4],
                     norm_has_folded_signs,
+                    gemma_offset: true,
                 },
             )
         };
@@ -1195,6 +1196,7 @@ impl Qwen3_5MtpRank {
             layer_id: c.num_hidden_layers,
             kv_layer_ordinal: 0,
             qkv_proj,
+            output_gate_proj: None,
             o_proj,
             q_norm_ptr: norm(
                 &mut weights,

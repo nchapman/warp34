@@ -1749,10 +1749,37 @@ fn test_muse_glimmer_norms_irope_softcap_parity() {
         let exp = softcap * ((h_logits[i] * mult) / softcap).tanh();
         assert!((got_logits[i] - exp).abs() < 1e-5);
     }
+
+    // 2b. FP16 logit scale + tanh softcap at vocab_size = 202048.
+    let h_logits_f16: Vec<u16> = h_logits.iter().map(|&v| f32_to_f16(v)).collect();
+    let d_logits_f16 = upload_slice(&h_logits_f16, &stream);
+    // SAFETY: `d_logits_f16` is a valid device allocation of `vocab` FP16 elements.
+    let rc = unsafe {
+        ffi::warp34_scale_softcap_logits_f16(
+            &ex,
+            d_logits_f16.addr() as *mut core::ffi::c_void,
+            core::ptr::null(),
+            1,
+            vocab as i32,
+            mult,
+            softcap,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut got_logits_f16 = vec![0u16; vocab];
+    d_logits_f16
+        .copy_to_host(&mut got_logits_f16, &stream)
+        .unwrap();
+    stream.synchronize().unwrap();
+    for i in 0..vocab {
+        let exp = softcap * ((f16_to_f32(h_logits_f16[i]) * mult) / softcap).tanh();
+        assert!((f16_to_f32(got_logits_f16[i]) - exp).abs() < 2e-2);
+    }
 }
 
 #[cfg(feature = "cuda")]
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn test_muse_glimmer_qk_irope_and_d128_swa_fa2_parity() {
     const F16_BYTES: usize = 2;
     let _dev = CudaDevice::set_current(0).unwrap();
@@ -1797,6 +1824,8 @@ fn test_muse_glimmer_qk_irope_and_d128_swa_fa2_parity() {
                 nkv as i32,
                 hd as i32,
                 hd as i32,
+                0,
+                0,
                 rope_theta,
                 eps,
                 qk_scale,
@@ -1964,6 +1993,52 @@ fn test_muse_glimmer_qk_irope_and_d128_swa_fa2_parity() {
                     assert!((f16_to_f32(got_o[q_base + d]) as f64 - acc).abs() < 3e-3);
                 }
             }
+        }
+
+        // 2b. Decode M=1 (scalar paged_attention_kernel<__half>) at qt = 63 must match prefill FA2.
+        let d_q_dec = upload_slice(&h_q_fa[(seq_len - 1) * nq * hd..], &stream);
+        let d_o_dec = DeviceBuffer::alloc(0, nq * hd * F16_BYTES).unwrap();
+        let d_qstart_dec = upload_slice(&[0i32, 1i32], &stream);
+        let d_ctx_dec = upload_slice(&[(seq_len - 1) as i32], &stream);
+        let dec_batch = ffi::Warp34AttentionBatch {
+            num_reqs: 1,
+            total_tokens: 1,
+            max_q_len: 1,
+            max_seq_len: seq_len as i32,
+            max_blocks_per_req: num_pages as i32,
+            mask_mode: ffi::WARP34_ATTN_MASK_CAUSAL,
+            sliding_window: swa,
+            sm_scale,
+            query_start_loc: d_qstart_dec.addr() as *const i32,
+            context_lens_before: d_ctx_dec.addr() as *const i32,
+            seq_lens_after: d_seq.addr() as *const i32,
+            block_tables: d_bt.addr() as *const i32,
+            write_slot_mapping: core::ptr::null(),
+            valid_token_mask: core::ptr::null(),
+            valid_req_mask: core::ptr::null(),
+            reserved: 0,
+        };
+        // SAFETY: decode batch covers 1 query token over the same `seq_len` paged KV pool.
+        let rc = unsafe {
+            ffi::warp34_paged_attention_f16(
+                &ex,
+                &layout,
+                &dec_batch,
+                d_q_dec.addr() as *const core::ffi::c_void,
+                d_o_dec.addr() as *mut core::ffi::c_void,
+                nq as i32,
+            )
+        };
+        assert_eq!(rc, 0, "decode paged_attention_f16 failed for swa={swa}");
+        let mut got_dec = vec![0u16; nq * hd];
+        d_o_dec.copy_to_host(&mut got_dec, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let prefill_last = &got_o[(seq_len - 1) * nq * hd..];
+        for i in 0..nq * hd {
+            assert!(
+                (f16_to_f32(got_dec[i]) - f16_to_f32(prefill_last[i])).abs() < 3e-3,
+                "decode vs prefill mismatch at swa={swa} idx={i}"
+            );
         }
     }
 }

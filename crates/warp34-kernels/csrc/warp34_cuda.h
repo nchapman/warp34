@@ -1205,9 +1205,13 @@ int warp34_fused_qk_weightless_rmsnorm_irope_f16(
     void* q_out, void* k_out,
     int num_tokens, int num_q_heads, int num_kv_heads,
     int head_dim, int rotary_dim,
+    int q_row_stride, int k_row_stride,
     float rope_theta, float rms_eps, float qk_scale_factor);
 int warp34_scale_softcap_logits_f32(
     const warp34_exec* ex, float* logits, const uint8_t* valid_token_mask,
+    int num_tokens, int vocab_size, float output_multiplier, float softcap);
+int warp34_scale_softcap_logits_f16(
+    const warp34_exec* ex, void* logits_f16, const uint8_t* valid_token_mask,
     int num_tokens, int vocab_size, float output_multiplier, float softcap);
 int warp34_embedding_add_f16(
     const warp34_exec* ex, void* dst_embeds, const void* src_visual_embeds,
