@@ -263,7 +263,9 @@ impl OpenAiServerState {
                 .filter(|&id| t.id_to_token(id).is_some())
                 .collect();
             match crate::constraints::ConstraintFactory::new(t, worker.vocab_size, &eos) {
-                Ok(factory) => Some(factory),
+                Ok(factory) => Some(factory.with_muse_glimmer(
+                    worker.model_family == crate::loader::ModelFamily::MuseGlimmer,
+                )),
                 Err(err) => {
                     eprintln!("warning: structured output constraints disabled: {err}");
                     None

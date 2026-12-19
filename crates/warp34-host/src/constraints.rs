@@ -60,6 +60,7 @@ pub struct ConstraintFactory {
     valid_mask: Arc<Vec<u32>>,
     vocab_size: usize,
     eos_ids: Vec<i32>,
+    muse_glimmer: bool,
 }
 impl ConstraintFactory {
     pub fn new(
@@ -94,7 +95,14 @@ impl ConstraintFactory {
             valid_mask: Arc::new(valid_mask),
             vocab_size,
             eos_ids,
+            muse_glimmer: false,
         })
+    }
+    /// Configure the factory for Muse Glimmer channel framing (`to=user<|message|>`
+    /// reasoning gate and ATEM tool-choice guard).
+    pub fn with_muse_glimmer(mut self, enabled: bool) -> Self {
+        self.muse_glimmer = enabled;
+        self
     }
     /// Reuse compiled grammars while overriding request-specific termination IDs,
     /// like vLLM's all_stop_token_ids. Stop tokens remain masked until completion.
@@ -117,6 +125,7 @@ impl ConstraintFactory {
             valid_mask: Arc::clone(&self.valid_mask),
             vocab_size: self.vocab_size,
             eos_ids,
+            muse_glimmer: self.muse_glimmer,
         })
     }
 
@@ -199,6 +208,23 @@ impl ConstraintFactory {
         thinking: bool,
         parallel: bool,
     ) -> Result<TokenBitmaskConstraint, String> {
+        if self.muse_glimmer {
+            return match choice {
+                crate::tool_constraints::ToolChoice::Auto
+                | crate::tool_constraints::ToolChoice::None => {
+                    let mut c = TokenBitmaskConstraint::unconstrained(self.vocab_size)
+                        .with_terminal_eos_ids(self.eos_ids.clone());
+                    c.mask.clone_from(self.valid_mask.as_ref());
+                    c.base_mask = Arc::clone(&self.valid_mask);
+                    Ok(c)
+                }
+                crate::tool_constraints::ToolChoice::Required
+                | crate::tool_constraints::ToolChoice::Named(_) => Err(
+                    "constrained tool_choice (required/named) is not yet supported for Muse Glimmer ATEM tool calls; use tool_choice=\"auto\""
+                        .to_string(),
+                ),
+            };
+        }
         let Some(value) =
             crate::tool_constraints::tool_structural_tag_with_parallel(tools, choice, parallel)?
         else {
@@ -231,6 +257,7 @@ impl ConstraintFactory {
         c.eos_ids.clone_from(&self.eos_ids);
         c.gate = thinking.then(Vec::new);
         c.implicit_tool = implicit_tool;
+        c.muse_glimmer = self.muse_glimmer;
         c.refresh()?;
         Ok(c)
     }
@@ -590,6 +617,7 @@ pub struct TokenBitmaskConstraint {
     eos_ids: Vec<i32>,
     gate: Option<Vec<u8>>,
     implicit_tool: bool,
+    muse_glimmer: bool,
     reasoning_masks: ReasoningMasks,
     terminal: bool,
     pending_token: Option<i32>,
@@ -623,6 +651,7 @@ impl TokenBitmaskConstraint {
             eos_ids: Vec::new(),
             gate: None,
             implicit_tool: false,
+            muse_glimmer: false,
             reasoning_masks: Arc::new(Mutex::new(HashMap::new())),
             terminal: false,
             pending_token: None,
@@ -659,7 +688,7 @@ impl TokenBitmaskConstraint {
                 .ok()
                 .and_then(|idx| self.bytes.get(idx))
         {
-            let (_, answer) = gate_token(prefix, bytes, self.implicit_tool);
+            let (_, answer) = gate_token(prefix, bytes, self.implicit_tool, self.muse_glimmer);
             return answer.is_none();
         }
         true
@@ -715,7 +744,12 @@ impl TokenBitmaskConstraint {
             if self.eos_ids.contains(&id) {
                 return Err("EOS token is not allowed inside reasoning gate".into());
             }
-            let (next, answer) = gate_token(prefix, &self.bytes[id as usize], self.implicit_tool);
+            let (next, answer) = gate_token(
+                prefix,
+                &self.bytes[id as usize],
+                self.implicit_tool,
+                self.muse_glimmer,
+            );
             if let Some(answer) = answer
                 && !answer.is_empty()
             {
@@ -783,7 +817,7 @@ impl TokenBitmaskConstraint {
                 if id >= self.vocab_size || self.eos_ids.contains(&(id as i32)) {
                     continue;
                 }
-                let (_, answer) = gate_token(prefix, bytes, self.implicit_tool);
+                let (_, answer) = gate_token(prefix, bytes, self.implicit_tool, self.muse_glimmer);
                 if let Some(answer) = answer
                     && !answer.is_empty()
                     && !self.matcher.as_ref().unwrap().fork().accept_bytes(&answer)
@@ -838,10 +872,13 @@ fn gate_token(
     prefix: &[u8],
     bytes: &[u8],
     implicit_tool: bool,
+    muse_glimmer: bool,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let mut input = prefix.to_vec();
     input.extend_from_slice(bytes);
-    let markers: &[&[u8]] = if implicit_tool {
+    let markers: &[&[u8]] = if muse_glimmer {
+        &[b"to=user<|message|>", b"assistant<|message|>"]
+    } else if implicit_tool {
         &[b"</think>", b"<tool_call>"]
     } else {
         &[b"</think>"]
@@ -863,7 +900,12 @@ fn gate_token(
         };
         return (None, Some(input[start..].to_vec()));
     }
-    let keep = (1..=input.len().min(10))
+    let max_keep = markers
+        .iter()
+        .map(|m| m.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let keep = (1..=input.len().min(max_keep))
         .rev()
         .find(|n| {
             markers
@@ -903,6 +945,7 @@ mod tests {
             valid_mask: Arc::new(mask),
             vocab_size: 263,
             eos_ids: vec![256],
+            muse_glimmer: false,
         }
     }
     #[test]
@@ -1199,6 +1242,7 @@ mod tests {
             valid_mask: Arc::new(mask),
             vocab_size,
             eos_ids: vec![256],
+            muse_glimmer: false,
         };
         let tools = json!([{
             "type": "function",
@@ -1301,6 +1345,68 @@ mod tests {
         assert!(
             t.is_token_allowed(256),
             "EOS must be allowed after </think> for tools(Auto)"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_reasoning_gate_activates_on_to_user_message_and_guards_tools() {
+        let f = factory().with_muse_glimmer(true);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let mut c = f.json_schema(&schema, true).unwrap();
+        assert!(c.in_reasoning_gate());
+        assert!(
+            !c.is_token_allowed(256),
+            "EOS masked inside Muse Glimmer reasoning"
+        );
+        for &b in b" to=self<|message|>thinking<|eom|><|start|>assistant to=user<|message|>" {
+            c.advance(b as i32).unwrap();
+        }
+        assert!(
+            !c.in_reasoning_gate(),
+            "gate should open after to=user<|message|>"
+        );
+        assert!(c.is_token_allowed(b'{' as i32));
+        assert!(!c.is_token_allowed(b'x' as i32));
+        for &b in br#"{"ok":true}"# {
+            c.advance(b as i32).unwrap();
+        }
+        assert!(c.is_token_allowed(256), "EOS allowed after valid JSON");
+
+        // Bare assistant<|message|> (without explicit to=user) also opens the gate.
+        let mut c_bare = f.json_schema(&schema, true).unwrap();
+        for &b in b"<|start|>assistant<|message|>" {
+            c_bare.advance(b as i32).unwrap();
+        }
+        assert!(!c_bare.in_reasoning_gate());
+        assert!(c_bare.is_token_allowed(b'{' as i32));
+
+        // Auto tool_choice is unconstrained; Required is rejected cleanly for ATEM.
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}}
+        }]);
+        assert!(
+            f.tools_with_parallel(
+                &tools,
+                &crate::tool_constraints::ToolChoice::Auto,
+                true,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            f.tools_with_parallel(
+                &tools,
+                &crate::tool_constraints::ToolChoice::Required,
+                true,
+                true,
+            )
+            .is_err()
         );
     }
 }

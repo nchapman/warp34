@@ -22,7 +22,6 @@ const MSG_OPEN: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
 const START_TOK: &str = "<|start|>";
-const FUNCTION_CALLS_OPEN: &str = "<atem:function_calls>";
 const INVOKE_OPEN: &str = "<atem:invoke";
 const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAM_OPEN: &str = "<atem:parameter";
@@ -410,23 +409,18 @@ impl MuseGlimmerParser {
 
         if messages.is_empty() {
             // Unframed text: either no headers exist or the very first header is still
-            // streaming in.
-            let has_atem = self.raw_accum.contains(FUNCTION_CALLS_OPEN)
-                || self.raw_accum.contains(INVOKE_OPEN);
-            if has_atem && self.tools_enabled {
-                tool_bodies.push(self.raw_accum.as_str());
+            // streaming in. Never promote unframed ATEM markup to a tool call — tool calls
+            // must be scoped to a framed tool recipient header.
+            let slice = if finishing {
+                self.raw_accum.as_str()
             } else {
-                let slice = if finishing {
-                    self.raw_accum.as_str()
-                } else {
-                    let before_start = self
-                        .raw_accum
-                        .find(START_TOK)
-                        .map_or(self.raw_accum.as_str(), |i| &self.raw_accum[..i]);
-                    trim_open_body(before_start)
-                };
-                content.push_str(slice);
-            }
+                let before_start = self
+                    .raw_accum
+                    .find(START_TOK)
+                    .map_or(self.raw_accum.as_str(), |i| &self.raw_accum[..i]);
+                trim_open_body(before_start)
+            };
+            content.push_str(slice);
         } else {
             let mut last_reasoning_idx = None;
             let mut last_content_idx = None;
@@ -438,17 +432,21 @@ impl MuseGlimmerParser {
                 }
             }
             if let Some(last) = messages.last() {
-                in_reasoning = last.recipient == Some("self") && !last.closed;
+                in_reasoning =
+                    self.enable_thinking && last.recipient == Some("self") && !last.closed;
             }
             for (idx, msg) in messages.iter().enumerate() {
                 match msg.recipient {
                     Some("self") => {
-                        let body = if !finishing && !msg.closed && last_reasoning_idx == Some(idx) {
-                            trim_open_body(msg.body)
-                        } else {
-                            msg.body
-                        };
-                        reasoning.push_str(body);
+                        if self.enable_thinking {
+                            let body =
+                                if !finishing && !msg.closed && last_reasoning_idx == Some(idx) {
+                                    trim_open_body(msg.body)
+                                } else {
+                                    msg.body
+                                };
+                            reasoning.push_str(body);
+                        }
                     }
                     None | Some("user") | Some("commentary") => {
                         let body = if !finishing && !msg.closed && last_content_idx == Some(idx) {
@@ -721,5 +719,33 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].function.name, "get_weather");
         assert!(turn.tool_calls[0].function.arguments.contains("NYC"));
+    }
+
+    #[test]
+    fn enable_thinking_false_suppresses_self_reasoning_channel() {
+        let mut p = MuseGlimmerParser::new(false);
+        let text = " to=self<|message|>Hidden thought.<|eom|><|start|>assistant to=user<|message|>Visible answer.<|eot|>";
+        let mut saw_reasoning = false;
+        for chunk in text.as_bytes().chunks(5) {
+            let delta = p.push_str(std::str::from_utf8(chunk).unwrap());
+            if delta.reasoning_delta.is_some() || p.in_reasoning() {
+                saw_reasoning = true;
+            }
+        }
+        let (_, turn) = p.finish();
+        assert!(!saw_reasoning);
+        assert_eq!(turn.reasoning_content, None);
+        assert_eq!(turn.content.as_deref(), Some("Visible answer."));
+    }
+
+    #[test]
+    fn unframed_atem_markup_is_never_promoted_to_tool_call() {
+        let tools = vec![serde_json::json!({"function": {"name": "get_weather"}})];
+        let mut p = MuseGlimmerParser::with_tools(true, &tools).unwrap();
+        let text = "Here is an example: <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">NYC</atem:parameter></atem:invoke></atem:function_calls>";
+        let _ = p.push_str(text);
+        let (_, turn) = p.finish();
+        assert!(turn.tool_calls.is_empty());
+        assert_eq!(turn.content.as_deref(), Some(text));
     }
 }

@@ -1703,7 +1703,7 @@ pub(crate) fn prepare_cuda_cli_with_env(
     let Some(mut options) = parse_cuda_options(args)? else {
         return Ok(None);
     };
-    let policy = validate_cuda_options(&options, sub)?;
+    let mut policy = validate_cuda_options(&options, sub)?;
     if let Some(ref pf) = options.prompt_file {
         options.prompt = fs::read_to_string(pf)
             .map_err(|e| format!("failed to read --prompt-file '{pf}': {e}"))?;
@@ -1729,6 +1729,14 @@ pub(crate) fn prepare_cuda_cli_with_env(
         )
         .map_err(|e| e.to_string())?,
     )?;
+    if !options.explicit_kv_format
+        && !matches!(policy, KvFormatPolicy::Fp16 | KvFormatPolicy::Bf16)
+        && crate::loader::ModelConfig::from_dir(std::path::Path::new(&options.resolved_model))
+            .is_ok_and(|cfg| cfg.head_dim != 256)
+    {
+        policy = KvFormatPolicy::Fp16;
+        options.kv_format = "fp16".to_string();
+    }
     if options.speculative_choice == SpeculativeChoice::Auto
         && options.speculative_kind.is_none()
         && options.image_urls.is_empty()
