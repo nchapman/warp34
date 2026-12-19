@@ -777,14 +777,8 @@ pub fn parse_openai_messages_with_vision_config(
                 .map_err(|e| format!("invalid image_url: {e}"))?;
             crate::vision::validate_image_aspect_ratio(h, w)
                 .map_err(|e| format!("invalid image_url: {e}"))?;
-            expected_tokens += crate::vision::expected_vision_tokens(
-                h,
-                w,
-                vision_preprocessor.patch_size,
-                vision_preprocessor.spatial_merge_size,
-                vision_preprocessor.min_pixels,
-                vision_preprocessor.max_pixels,
-            );
+            expected_tokens +=
+                crate::vision::expected_vision_tokens_with_config(h, w, vision_preprocessor);
             // Reject over-context requests incrementally, before fetching more images.
             if let Some(limit) = max_vision_tokens
                 && expected_tokens > limit
@@ -801,15 +795,8 @@ pub fn parse_openai_messages_with_vision_config(
                 fetched.push(IngressImage::Hit(cached));
                 continue;
             }
-            let exp_bytes = crate::vision::expected_patch_bytes(
-                h,
-                w,
-                vision_preprocessor.patch_size,
-                vision_preprocessor.temporal_patch_size,
-                vision_preprocessor.spatial_merge_size,
-                vision_preprocessor.min_pixels,
-                vision_preprocessor.max_pixels,
-            );
+            let exp_bytes =
+                crate::vision::expected_patch_bytes_with_config(h, w, vision_preprocessor);
             miss_bytes.push(exp_bytes);
             fetched.push(IngressImage::Miss {
                 payload,
@@ -891,13 +878,19 @@ pub fn parse_openai_messages_with_vision_config(
                             }
                             let prep = &images[image_idx];
                             image_idx += 1;
-                            text.push_str("<|vision_start|>");
-                            for _ in
-                                0..prep.num_merged_tokens(vision_preprocessor.spatial_merge_size)
-                            {
-                                text.push_str("<|image_pad|>");
+                            let n_toks =
+                                prep.num_merged_tokens(vision_preprocessor.spatial_merge_size);
+                            if vision_preprocessor.is_muse_glimmer {
+                                for _ in 0..n_toks {
+                                    text.push_str("<|patch|>");
+                                }
+                            } else {
+                                text.push_str("<|vision_start|>");
+                                for _ in 0..n_toks {
+                                    text.push_str("<|image_pad|>");
+                                }
+                                text.push_str("<|vision_end|>");
                             }
-                            text.push_str("<|vision_end|>");
                         }
                         other => {
                             return Err(format!("unsupported message content part type '{other}'"));

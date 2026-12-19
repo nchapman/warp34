@@ -366,9 +366,11 @@ impl Qwen3_5Engine {
                 self.ranks[0].device.make_current()?;
             }
             let r0 = &self.ranks[0];
-            let enc = crate::vision::Qwen3VisionEncoder::try_load(
+            let enc = crate::vision::VisionEncoder::try_load(
                 &archive,
                 vcfg,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
                 &self.cfg.quant,
                 r0.device.device_id,
                 &r0.stream,
@@ -674,12 +676,22 @@ impl Qwen3_5Engine {
             .as_ref()
             .map_or((2, 248056), |v| (v.spatial_merge_size, v.image_token_id));
         let grids: Vec<[usize; 3]> = images.iter().map(|img| img.grid_thw).collect();
-        let (mrope_planes, mrope_delta) = crate::vision::compute_mrope_positions(
-            prompt_token_ids,
-            &grids,
-            image_token_id,
-            merge_size,
-        );
+        let is_mg_vision = self
+            .cfg
+            .vision_config
+            .as_ref()
+            .is_some_and(|v| v.is_muse_glimmer);
+        let (mrope_planes, mrope_delta) = if is_mg_vision {
+            let pos: Vec<i32> = (0..prompt_token_ids.len() as i32).collect();
+            ([pos.clone(), pos.clone(), pos], 0)
+        } else {
+            crate::vision::compute_mrope_positions(
+                prompt_token_ids,
+                &grids,
+                image_token_id,
+                merge_size,
+            )
+        };
         let hashed_prompt_ids = crate::vision::compute_multimodal_radix_key(
             prompt_token_ids,
             images,

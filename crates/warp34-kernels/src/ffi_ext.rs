@@ -65,6 +65,64 @@ unsafe extern "C" {
         hidden_size: i32,
     ) -> i32;
 
+    pub fn warp34_vision_permute_rows_f16(
+        ex: *const Warp34Exec,
+        src: *const c_void,
+        perm: *const i32,
+        dst: *mut c_void,
+        rows: i32,
+        cols: i32,
+    ) -> i32;
+
+    pub fn warp34_vision_pixel_shuffle_f16(
+        ex: *const Warp34Exec,
+        src: *const c_void,
+        order: *const i32,
+        dst: *mut c_void,
+        num_merged: i32,
+        factor_sq: i32,
+        hidden: i32,
+    ) -> i32;
+
+    pub fn warp34_vision_permute_rows_f32(
+        ex: *const Warp34Exec,
+        src: *const f32,
+        perm: *const i32,
+        dst: *mut f32,
+        rows: i32,
+        cols: i32,
+    ) -> i32;
+
+    pub fn warp34_vision_scale_bias_add_f16_to_f32(
+        ex: *const Warp34Exec,
+        x: *const c_void,
+        bias: *const c_void,
+        residual: *const f32,
+        out: *mut f32,
+        rows: i32,
+        cols: i32,
+        x_scale: f32,
+    ) -> i32;
+
+    pub fn warp34_vision_layernorm_f32_to_f16(
+        ex: *const Warp34Exec,
+        x: *const f32,
+        weight: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        cols: i32,
+        eps: f32,
+    ) -> i32;
+
+    pub fn warp34_vision_scale_f16(
+        ex: *const Warp34Exec,
+        x: *const c_void,
+        out: *mut c_void,
+        n_elems: usize,
+        scale: f32,
+    ) -> i32;
+
     pub fn warp34_moe_topk_router_f16(
         ex: *const Warp34Exec,
         router_logits: *const c_void,

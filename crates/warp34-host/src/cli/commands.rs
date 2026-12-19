@@ -13,18 +13,24 @@ pub(crate) fn prepare_multimodal_prompt_and_images(
     let merge_size = cfg.vision_preprocessor.spatial_merge_size;
     let mut images = Vec::with_capacity(image_urls.len());
     let mut prefix = String::new();
+    let is_mg = cfg.vision_preprocessor.is_muse_glimmer;
+    let placeholder = if is_mg { "<|patch|>" } else { "<|image_pad|>" };
     for url in image_urls {
         let (rgb, h, w) = crate::vision::load_cli_image_with_policy(url, allow_remote_images)?;
         crate::vision::validate_image_aspect_ratio(h, w)?;
         let pre =
             crate::vision::preprocess_rgb_image_with_config(&rgb, h, w, &cfg.vision_preprocessor);
-        if !raw_prompt.contains("<|image_pad|>") {
+        if !raw_prompt.contains(placeholder) {
             let n_pads = pre.num_merged_tokens(merge_size);
-            prefix.push_str("<|vision_start|>");
-            for _ in 0..n_pads {
-                prefix.push_str("<|image_pad|>");
+            if !is_mg {
+                prefix.push_str("<|vision_start|>");
             }
-            prefix.push_str("<|vision_end|>");
+            for _ in 0..n_pads {
+                prefix.push_str(placeholder);
+            }
+            if !is_mg {
+                prefix.push_str("<|vision_end|>");
+            }
         }
         images.push(pre);
     }

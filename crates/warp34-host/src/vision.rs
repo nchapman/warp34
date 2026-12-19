@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 #[path = "vision/ingress.rs"]
 pub mod ingress;
+#[path = "vision/muse_glimmer.rs"]
+pub mod muse_glimmer;
 
 #[cfg(feature = "cuda")]
 use crate::cuda::{
@@ -33,7 +35,7 @@ use std::ffi::c_void;
 #[cfg(feature = "cuda")]
 use warp34_kernels::ffi;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct VisionConfig {
     #[serde(default = "default_depth")]
     pub depth: usize,
@@ -65,6 +67,30 @@ pub struct VisionConfig {
     pub vision_start_token_id: i32,
     #[serde(default = "default_vision_end_token_id")]
     pub vision_end_token_id: i32,
+    /// True for Meta Muse Glimmer 1.x ViT-G/14 vision towers (`model.vision_tower.*`).
+    #[serde(default)]
+    pub is_muse_glimmer: bool,
+    /// Muse Glimmer `vision_adapter` hidden width (4096 on 30B).
+    #[serde(default)]
+    pub projector_hidden_size: usize,
+    /// Muse Glimmer learned 2D position-embedding grid height (32 on 30B).
+    #[serde(default)]
+    pub pos_emb_height: usize,
+    /// Muse Glimmer learned 2D position-embedding grid width (32 on 30B).
+    #[serde(default)]
+    pub pos_emb_width: usize,
+    /// True for Muse Glimmer 1.5+ (`indexing="ij"`), false for 1.0 (`indexing="xy"`).
+    #[serde(default)]
+    pub use_ij_pos_encoding: bool,
+    /// Vision LayerNorm epsilon (`1e-5` on Muse Glimmer, `1e-6` on Qwen3-VL).
+    #[serde(default = "default_vis_ln_eps")]
+    pub layer_norm_eps: f32,
+    /// Vision 2D axial RoPE theta (`10000.0`).
+    #[serde(default = "default_vis_rope_theta")]
+    pub rope_theta: f32,
+    /// Per-layer attention type (`"window_attention"` vs `"full_attention"`).
+    #[serde(default)]
+    pub layer_types: Vec<String>,
 }
 
 /// Image preprocessing parameters loaded from `preprocessor_config.json` or
@@ -80,6 +106,8 @@ pub struct VisionPreprocessorConfig {
     pub patch_size: usize,
     pub temporal_patch_size: usize,
     pub spatial_merge_size: usize,
+    pub is_muse_glimmer: bool,
+    pub max_image_tokens: usize,
 }
 
 impl Default for VisionPreprocessorConfig {
@@ -94,6 +122,8 @@ impl Default for VisionPreprocessorConfig {
             patch_size: default_patch_size(),
             temporal_patch_size: default_temporal_patch_size(),
             spatial_merge_size: default_spatial_merge_size(),
+            is_muse_glimmer: false,
+            max_image_tokens: 4096,
         }
     }
 }
@@ -109,6 +139,7 @@ impl VisionPreprocessorConfig {
             cfg.patch_size = vc.patch_size.max(1);
             cfg.temporal_patch_size = vc.temporal_patch_size.max(1);
             cfg.spatial_merge_size = vc.spatial_merge_size.max(1);
+            cfg.is_muse_glimmer = vc.is_muse_glimmer;
         }
         let read_json = |filename: &str| -> Option<serde_json::Value> {
             let path = model_dir.join(filename);
@@ -226,6 +257,21 @@ impl VisionPreprocessorConfig {
         {
             self.spatial_merge_size = ms;
         }
+        if obj
+            .get("image_processor_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("MuseGlimmerImageProcessor")
+        {
+            self.is_muse_glimmer = true;
+        }
+        if let Some(mt) = obj
+            .get("max_image_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+        {
+            self.max_image_tokens = mt;
+        }
     }
 }
 
@@ -270,6 +316,12 @@ pub fn default_vision_start_token_id() -> i32 {
 }
 pub fn default_vision_end_token_id() -> i32 {
     248054
+}
+fn default_vis_ln_eps() -> f32 {
+    1e-6
+}
+fn default_vis_rope_theta() -> f32 {
+    10_000.0
 }
 
 impl VisionConfig {
@@ -446,18 +498,188 @@ pub fn payload_cache_key(
         frame(&v.to_le_bytes());
     }
     frame(&cfg.rescale_factor.to_le_bytes());
+    frame(&[u8::from(cfg.is_muse_glimmer)]);
+    frame(&(cfg.max_image_tokens as u64).to_le_bytes());
     *hasher.finalize().as_bytes()
 }
 
-/// Resizes an `[H, W, 3]` RGB `u8` image via `smart_resize` + bicubic interpolation,
-/// normalizes with `cfg.image_mean` / `cfg.image_std` / `cfg.rescale_factor`, duplicates across
-/// `cfg.temporal_patch_size`, and extracts `[N_patches, patch_dim]` in merge-grouped order.
+/// `MuseGlimmerImageProcessor` `smart_resize`:
+/// Picks the integer `(patches_h, patches_w)` grid closest to the input aspect ratio
+/// under `max_tokens`, returning `(patches_h * factor, patches_w * factor)` in pixels.
+pub fn muse_glimmer_smart_resize(
+    height: usize,
+    width: usize,
+    factor: usize,
+    max_tokens: usize,
+) -> (usize, usize) {
+    let h_in = height.max(1);
+    let w_in = width.max(1);
+    let f = factor.max(1) as f64;
+    let max_t = max_tokens.max(1);
+    let mut ideal_h = h_in as f64 / f;
+    let mut ideal_w = w_in as f64 / f;
+    let ratio = if ideal_h > 0.0 {
+        ideal_w / ideal_h
+    } else {
+        1.0
+    };
+    if ideal_h * ideal_w > max_t as f64 {
+        ideal_h = (max_t as f64 / ratio).sqrt();
+        ideal_w = ideal_h * ratio;
+    }
+    let mut candidates = Vec::with_capacity(4);
+    for ph in [ideal_h.floor() as usize, ideal_h.ceil() as usize] {
+        for pw in [ideal_w.floor() as usize, ideal_w.ceil() as usize] {
+            if ph >= 1 && pw >= 1 && ph * pw <= max_t && !candidates.contains(&(ph, pw)) {
+                candidates.push((ph, pw));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        let max_u = max_tokens.clamp(1, 65_536);
+        let mut th = (ideal_h.floor().max(1.0) as usize).min(max_u);
+        let mut tw = (ideal_w.floor().max(1.0) as usize).min(max_u);
+        while th.saturating_mul(tw) > max_u {
+            if th >= tw && th > 1 {
+                th -= 1;
+            } else if tw > 1 {
+                tw -= 1;
+            } else {
+                break;
+            }
+        }
+        candidates.push((th.max(1), tw.max(1)));
+    }
+    let target_ar = h_in as f64 / w_in as f64;
+    let (best_h, best_w) = candidates
+        .into_iter()
+        .min_by(|&(ah, aw), &(bh, bw)| {
+            let da = (ah as f64 / aw as f64 - target_ar).abs();
+            let db = (bh as f64 / bw as f64 - target_ar).abs();
+            da.total_cmp(&db)
+        })
+        .unwrap();
+    (best_h * factor.max(1), best_w * factor.max(1))
+}
+
+/// Resizes an `[H, W, 3]` RGB `u8` image using `MuseGlimmerImageProcessor` rules:
+/// `muse_glimmer_smart_resize` + Lanczos-3 resample + normalize + row-major `(grid_h, grid_w)`
+/// patchify with inner layout `[temporal_patch_size, C=3, patch_size, patch_size]`.
+pub fn preprocess_muse_glimmer_rgb_image(
+    rgb: &[u8],
+    height: usize,
+    width: usize,
+    cfg: &VisionPreprocessorConfig,
+) -> PreprocessedImage {
+    assert!(
+        height >= 1 && width >= 1,
+        "image dimensions must be non-zero"
+    );
+    assert_eq!(rgb.len(), height * width * 3, "RGB buffer size mismatch");
+    let patch_size = cfg.patch_size.max(1);
+    let spatial_merge_size = cfg.spatial_merge_size.max(1);
+    let temporal_patch_size = cfg.temporal_patch_size.max(1);
+    let safe_std = [
+        if cfg.image_std[0].is_finite() && cfg.image_std[0] != 0.0 {
+            cfg.image_std[0]
+        } else {
+            1.0
+        },
+        if cfg.image_std[1].is_finite() && cfg.image_std[1] != 0.0 {
+            cfg.image_std[1]
+        } else {
+            1.0
+        },
+        if cfg.image_std[2].is_finite() && cfg.image_std[2] != 0.0 {
+            cfg.image_std[2]
+        } else {
+            1.0
+        },
+    ];
+    let factor = patch_size
+        .checked_mul(spatial_merge_size)
+        .expect("Muse Glimmer factor overflow");
+    let (out_h, out_w) = muse_glimmer_smart_resize(height, width, factor, cfg.max_image_tokens);
+    let content_hash = image_content_hash(rgb, out_h, out_w);
+
+    let src_img =
+        image::RgbImage::from_raw(width as u32, height as u32, rgb.to_vec()).expect("valid RGB");
+    let resized = image::imageops::resize(
+        &src_img,
+        out_w as u32,
+        out_h as u32,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let raw = resized.as_raw();
+
+    let norm_len = out_h
+        .checked_mul(out_w)
+        .and_then(|v| v.checked_mul(3))
+        .expect("Muse Glimmer norm buffer overflow");
+    let mut norm_chw = vec![0.0f32; norm_len];
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let px = (y * out_w + x) * 3;
+            for c in 0..3 {
+                let v = raw[px + c] as f32;
+                norm_chw[(c * out_h + y) * out_w + x] =
+                    (v * cfg.rescale_factor - cfg.image_mean[c]) / safe_std[c];
+            }
+        }
+    }
+
+    let grid_t = 1usize;
+    let grid_h = out_h / patch_size;
+    let grid_w = out_w / patch_size;
+    let num_patches = grid_t
+        .checked_mul(grid_h)
+        .and_then(|v| v.checked_mul(grid_w))
+        .expect("Muse Glimmer num_patches overflow");
+    let patch_dim = temporal_patch_size
+        .checked_mul(3)
+        .and_then(|v| v.checked_mul(patch_size))
+        .and_then(|v| v.checked_mul(patch_size))
+        .expect("Muse Glimmer patch_dim overflow");
+    let total_patch_elems = num_patches
+        .checked_mul(patch_dim)
+        .expect("Muse Glimmer patch buffer overflow");
+    let mut patches = Vec::with_capacity(total_patch_elems);
+
+    // Row-major `(grid_h, grid_w)` patches; each patch laid out as `[T, C, ph, pw]`.
+    for ph_idx in 0..grid_h {
+        for pw_idx in 0..grid_w {
+            for _tp in 0..temporal_patch_size {
+                for c in 0..3 {
+                    for py in 0..patch_size {
+                        let y = ph_idx * patch_size + py;
+                        let row_off = (c * out_h + y) * out_w + pw_idx * patch_size;
+                        patches.extend_from_slice(&norm_chw[row_off..row_off + patch_size]);
+                    }
+                }
+            }
+        }
+    }
+
+    PreprocessedImage {
+        patches_f32: patches.into(),
+        grid_thw: [grid_t, grid_h, grid_w],
+        content_hash,
+        ingress_reservation: None,
+    }
+}
+
+/// Resizes an `[H, W, 3]` RGB `u8` image via `smart_resize` + bicubic interpolation
+/// (or Lanczos-3 + `(T, C, ph, pw)` patchify for Muse Glimmer), normalizes with
+/// `cfg.image_mean` / `cfg.image_std` / `cfg.rescale_factor`, and extracts patches.
 pub fn preprocess_rgb_image_with_config(
     rgb: &[u8],
     height: usize,
     width: usize,
     cfg: &VisionPreprocessorConfig,
 ) -> PreprocessedImage {
+    if cfg.is_muse_glimmer {
+        return preprocess_muse_glimmer_rgb_image(rgb, height, width, cfg);
+    }
     preprocess_rgb_image_inner(
         rgb,
         height,
@@ -986,6 +1208,53 @@ pub const MAX_FETCHED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Host patch-row bytes retained for one preprocessed image.
 pub fn vision_patch_bytes(image: &PreprocessedImage) -> usize {
     image.patches_f32.len() * std::mem::size_of::<f32>()
+}
+
+/// Merged vision tokens `preprocess_rgb_image_with_config` will splice into the prompt.
+pub fn expected_vision_tokens_with_config(
+    height: usize,
+    width: usize,
+    cfg: &VisionPreprocessorConfig,
+) -> usize {
+    if cfg.is_muse_glimmer {
+        let factor = cfg.patch_size.max(1) * cfg.spatial_merge_size.max(1);
+        let (out_h, out_w) = muse_glimmer_smart_resize(height, width, factor, cfg.max_image_tokens);
+        (out_h / factor) * (out_w / factor)
+    } else {
+        expected_vision_tokens(
+            height,
+            width,
+            cfg.patch_size,
+            cfg.spatial_merge_size,
+            cfg.min_pixels,
+            cfg.max_pixels,
+        )
+    }
+}
+
+/// Exact host patch bytes `preprocess_rgb_image_with_config` will allocate for `(height, width)`.
+pub fn expected_patch_bytes_with_config(
+    height: usize,
+    width: usize,
+    cfg: &VisionPreprocessorConfig,
+) -> usize {
+    if cfg.is_muse_glimmer {
+        let factor = cfg.patch_size.max(1) * cfg.spatial_merge_size.max(1);
+        let (out_h, out_w) = muse_glimmer_smart_resize(height, width, factor, cfg.max_image_tokens);
+        let num_patches = (out_h / cfg.patch_size.max(1)) * (out_w / cfg.patch_size.max(1));
+        let patch_dim = 3 * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
+        num_patches * patch_dim * std::mem::size_of::<f32>()
+    } else {
+        expected_patch_bytes(
+            height,
+            width,
+            cfg.patch_size,
+            cfg.temporal_patch_size,
+            cfg.spatial_merge_size,
+            cfg.min_pixels,
+            cfg.max_pixels,
+        )
+    }
 }
 
 /// Exact host patch bytes `preprocess_rgb_image*` will allocate for `(height, width)` under
@@ -1567,6 +1836,88 @@ struct VisionMergerGpu {
     fc1_b: u64,
     fc2_w: LinearProj,
     fc2_b: u64,
+}
+
+#[cfg(feature = "cuda")]
+pub enum VisionEncoder {
+    Qwen3(Box<Qwen3VisionEncoder>),
+    MuseGlimmer(Box<muse_glimmer::MuseGlimmerVisionEncoder>),
+}
+
+#[cfg(feature = "cuda")]
+impl VisionEncoder {
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_load(
+        archive: &SafetensorsArchive,
+        cfg: &VisionConfig,
+        text_hidden_size: usize,
+        text_rms_norm_eps: f32,
+        quant: &QuantScheme,
+        device_id: i32,
+        stream: &CudaStream,
+    ) -> Result<Option<Self>> {
+        if cfg.is_muse_glimmer {
+            Ok(muse_glimmer::MuseGlimmerVisionEncoder::try_load(
+                archive,
+                cfg,
+                text_hidden_size,
+                text_rms_norm_eps,
+                quant,
+                device_id,
+                stream,
+            )?
+            .map(|enc| Self::MuseGlimmer(Box::new(enc))))
+        } else {
+            Ok(
+                Qwen3VisionEncoder::try_load(archive, cfg, quant, device_id, stream)?
+                    .map(|enc| Self::Qwen3(Box::new(enc))),
+            )
+        }
+    }
+
+    pub fn encode_images(
+        &self,
+        images: &[PreprocessedImage],
+        cublas: &CublasHandle,
+        stream: &CudaStream,
+    ) -> Result<DeviceBuffer> {
+        match self {
+            Self::Qwen3(enc) => enc.encode_images(images, cublas, stream),
+            Self::MuseGlimmer(enc) => enc.encode_images(images, cublas, stream),
+        }
+    }
+
+    pub fn encode_images_with_trace(
+        &self,
+        images: &[PreprocessedImage],
+        cublas: &CublasHandle,
+        stream: &CudaStream,
+        trace: Option<&mut VisionTrace>,
+    ) -> Result<DeviceBuffer> {
+        match self {
+            Self::Qwen3(enc) => enc.encode_images_with_trace(images, cublas, stream, trace),
+            Self::MuseGlimmer(enc) => enc.encode_images(images, cublas, stream),
+        }
+    }
+
+    pub fn replicate_to_peers_pinned(
+        &self,
+        dev0: &DeviceBuffer,
+        rank0_stream: &CudaStream,
+        peers: &[(i32, &CudaStream)],
+    ) -> Result<Vec<DeviceBuffer>> {
+        match self {
+            Self::Qwen3(enc) => enc.replicate_to_peers_pinned(dev0, rank0_stream, peers),
+            Self::MuseGlimmer(enc) => enc.replicate_to_peers_pinned(dev0, rank0_stream, peers),
+        }
+    }
+
+    pub fn clear_workspace(&self) {
+        match self {
+            Self::Qwen3(enc) => enc.clear_workspace(),
+            Self::MuseGlimmer(_) => {}
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]

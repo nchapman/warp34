@@ -1333,6 +1333,54 @@ fn build_thinking_budget_config(
     }))
 }
 
+fn sanitize_muse_glimmer_messages(raw: &Value) -> Value {
+    let mut raw_msgs = raw.clone();
+    if let Some(arr) = raw_msgs.as_array_mut() {
+        for m in arr {
+            if let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) {
+                for p in parts {
+                    if p.get("type").and_then(Value::as_str) == Some("image_url") {
+                        *p = serde_json::json!({"type": "image_url"});
+                    }
+                }
+            }
+        }
+    }
+    raw_msgs
+}
+
+fn expand_muse_glimmer_image_tokens(
+    prompt: Vec<i32>,
+    images: &[crate::vision::PreprocessedImage],
+    vcfg: &crate::vision::VisionConfig,
+) -> Result<Vec<i32>, String> {
+    let image_tok = vcfg.image_token_id;
+    let merge = vcfg.spatial_merge_size;
+    let mut expanded = Vec::with_capacity(prompt.len() + images.len() * 64);
+    let mut img_idx = 0usize;
+    for &tok in &prompt {
+        if tok == image_tok {
+            let Some(img) = images.get(img_idx) else {
+                return Err(format!(
+                    "Muse Glimmer prompt emitted more image placeholders than provided images ({})",
+                    images.len()
+                ));
+            };
+            expanded.extend(std::iter::repeat_n(image_tok, img.num_merged_tokens(merge)));
+            img_idx += 1;
+        } else {
+            expanded.push(tok);
+        }
+    }
+    if img_idx != images.len() {
+        return Err(format!(
+            "Muse Glimmer prompt emitted {img_idx} image placeholder(s), expected {}",
+            images.len()
+        ));
+    }
+    Ok(expanded)
+}
+
 fn prepare(
     s: &OpenAiServerState,
     request: Value,
@@ -1446,10 +1494,19 @@ fn prepare(
             .filter(|v| !v.is_null() && !tools_disabled);
         let msg_cnt = messages.len();
         let tool_cnt = active_tools.and_then(Value::as_array).map_or(0, Vec::len);
-        let rendered =
+        let rendered = if s.worker.vision_preprocessor.is_muse_glimmer && !images.is_empty() {
+            // Muse Glimmer's chat_template escapes `<|` in string content, so pass structured
+            // content parts (`image_url` stripped of payload) to emit unescaped `<|patch|>`
+            // placeholders, which are expanded to per-image merged token counts after tokenization.
+            let raw_msgs = sanitize_muse_glimmer_messages(&request["messages"]);
             s.worker
                 .chat_template
-                .render(&messages, active_tools, true, &template_kwargs)?;
+                .render_value(raw_msgs, active_tools, true, &template_kwargs)?
+        } else {
+            s.worker
+                .chat_template
+                .render(&messages, active_tools, true, &template_kwargs)?
+        };
         let effective_thinking = thinking && !rendered.trim_end().ends_with("</think>");
         (
             rendered,
@@ -1474,13 +1531,19 @@ fn prepare(
     let thinking = enable_thinking.unwrap_or(false);
     params.enable_thinking = thinking;
     let tokenizer = s.worker.tokenizer.as_ref().ok_or("tokenizer unavailable")?;
-    let prompt: Vec<i32> = tokenizer
+    let mut prompt: Vec<i32> = tokenizer
         .encode(prompt, false)
         .map_err(|e| e.to_string())?
         .get_ids()
         .iter()
         .map(|&id| id as i32)
         .collect();
+    if s.worker.vision_preprocessor.is_muse_glimmer
+        && !images.is_empty()
+        && let Some(vcfg) = s.worker.vision_config.as_ref()
+    {
+        prompt = expand_muse_glimmer_image_tokens(prompt, &images, vcfg)?;
+    }
     if prompt.is_empty() {
         return Err("prompt must be nonempty".into());
     }
@@ -3917,6 +3980,75 @@ pub fn run_blocking_server(addr: &str, state: Arc<OpenAiServerState>) -> std::io
         );
         serve(listener, state, shutdown_signal()).await
     })
+}
+
+#[cfg(test)]
+mod muse_glimmer_http_tests {
+    use super::*;
+
+    fn dummy_img(grid_h: usize, grid_w: usize) -> crate::vision::PreprocessedImage {
+        crate::vision::PreprocessedImage {
+            patches_f32: Vec::new().into(),
+            grid_thw: [1, grid_h, grid_w],
+            content_hash: 0,
+            ingress_reservation: None,
+        }
+    }
+
+    #[test]
+    fn expand_muse_glimmer_image_tokens_matches_or_errors_on_mismatch() {
+        let vcfg = crate::vision::VisionConfig {
+            depth: 1,
+            hidden_size: 1536,
+            intermediate_size: 8960,
+            num_heads: 16,
+            in_channels: 3,
+            patch_size: 14,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            num_position_embeddings: 1024,
+            out_hidden_size: 6144,
+            hidden_act: "gelu".to_string(),
+            deepstack_visual_indexes: Vec::new(),
+            image_token_id: 200_092,
+            vision_start_token_id: -1,
+            vision_end_token_id: -1,
+            is_muse_glimmer: true,
+            projector_hidden_size: 4096,
+            pos_emb_height: 32,
+            pos_emb_width: 32,
+            use_ij_pos_encoding: true,
+            layer_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            layer_types: vec!["full_attention".to_string()],
+        };
+
+        // 4x4 patches with merge=2 -> 4 merged tokens
+        let img = dummy_img(4, 4);
+        let ok = expand_muse_glimmer_image_tokens(
+            vec![1, 200_092, 2],
+            std::slice::from_ref(&img),
+            &vcfg,
+        )
+        .expect("exact placeholder count");
+        assert_eq!(ok, vec![1, 200_092, 200_092, 200_092, 200_092, 2]);
+
+        // Extra placeholder -> error
+        assert!(
+            expand_muse_glimmer_image_tokens(
+                vec![1, 200_092, 200_092, 2],
+                std::slice::from_ref(&img),
+                &vcfg,
+            )
+            .is_err()
+        );
+
+        // Missing placeholder -> error
+        assert!(
+            expand_muse_glimmer_image_tokens(vec![1, 2], std::slice::from_ref(&img), &vcfg)
+                .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

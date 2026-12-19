@@ -52,6 +52,102 @@ pub(super) fn load_projection(
     raw.upload(arena, stream, staging.as_ref().unwrap())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_projection_no_bias(
+    archive: &SafetensorsArchive,
+    prefix: &str,
+    quant: &QuantScheme,
+    n: usize,
+    k: usize,
+    arena: &mut DeviceArena,
+    stream: &CudaStream,
+    staging: &mut Option<DeviceBuffer>,
+) -> Result<LinearProj> {
+    let raw = RawLinearHost::load(archive, prefix, quant)?;
+    if raw.dims() != (n, k) {
+        return Err(CudaError::with_detail(
+            -10,
+            "vision projection dimensions",
+            format!("{prefix}: expected ({n}, {k}), got {:?}", raw.dims()),
+        ));
+    }
+    if let RawLinearHost::DenseF16 { weight, n, k } = &raw {
+        return Ok(LinearProj::DenseF16 {
+            weight_ptr: arena.upload_slice(weight, stream)?,
+            size_n: *n,
+            size_k: *k,
+        });
+    }
+    let bytes = repack_bytes(&raw)?;
+    if staging.as_ref().is_none_or(|buf| buf.len_bytes < bytes) {
+        *staging = Some(DeviceBuffer::alloc(arena.device_id(), bytes)?);
+    }
+    raw.upload(arena, stream, staging.as_ref().unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_fused_qkv_projection(
+    archive: &SafetensorsArchive,
+    q_prefix: &str,
+    k_prefix: &str,
+    v_prefix: &str,
+    quant: &QuantScheme,
+    hidden: usize,
+    arena: &mut DeviceArena,
+    stream: &CudaStream,
+    staging: &mut Option<DeviceBuffer>,
+) -> Result<(LinearProj, u64)> {
+    let q_raw = RawLinearHost::load(archive, q_prefix, quant)?;
+    let k_raw = RawLinearHost::load(archive, k_prefix, quant)?;
+    let v_raw = RawLinearHost::load(archive, v_prefix, quant)?;
+    for (label, raw) in [("q", &q_raw), ("k", &k_raw), ("v", &v_raw)] {
+        if raw.dims() != (hidden, hidden) {
+            return Err(CudaError::with_detail(
+                -10,
+                "vision qkv dimensions",
+                format!(
+                    "{label}_proj: expected ({hidden}, {hidden}), got {:?}",
+                    raw.dims()
+                ),
+            ));
+        }
+    }
+    let fused = RawLinearHost::concat_rows(&[q_raw, k_raw, v_raw])?;
+    let mut fused_bias = Vec::with_capacity(3 * hidden);
+    for pfx in [q_prefix, k_prefix, v_prefix] {
+        let name = format!("{pfx}.bias");
+        let key = archive
+            .resolve_name(&name)
+            .ok_or_else(|| CudaError::with_detail(-10, "missing vision qkv bias", &name))?;
+        let vals = archive
+            .read_f16_bits(&key)
+            .map_err(|e| CudaError::with_detail(-10, "load vision qkv bias", e.to_string()))?;
+        if vals.len() != hidden {
+            return Err(CudaError::with_detail(
+                -10,
+                "vision qkv bias dimensions",
+                name,
+            ));
+        }
+        fused_bias.extend_from_slice(&vals);
+    }
+    let bias_ptr = arena.upload_slice(&fused_bias, stream)?;
+    let proj = if let RawLinearHost::DenseF16 { weight, n, k } = &fused {
+        LinearProj::DenseF16 {
+            weight_ptr: arena.upload_slice(weight, stream)?,
+            size_n: *n,
+            size_k: *k,
+        }
+    } else {
+        let bytes = repack_bytes(&fused)?;
+        if staging.as_ref().is_none_or(|buf| buf.len_bytes < bytes) {
+            *staging = Some(DeviceBuffer::alloc(arena.device_id(), bytes)?);
+        }
+        fused.upload(arena, stream, staging.as_ref().unwrap())?
+    };
+    Ok((proj, bias_ptr))
+}
+
 // Hadamard upload pads its inner packed weight before repacking it.
 fn repack_bytes(raw: &RawLinearHost) -> Result<usize> {
     let (n, k, divisor) = match raw {

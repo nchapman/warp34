@@ -32,7 +32,7 @@ pub struct Qwen3_5Engine {
     pub use_cuda_graph: bool,
     pub radix: MambaRadixCache,
     pub speculative: Option<crate::proposer::NativeProposer>,
-    pub vision_encoder: Option<crate::vision::Qwen3VisionEncoder>,
+    pub vision_encoder: Option<crate::vision::VisionEncoder>,
     pub(crate) vision_embed_cache: Vec<VisionEmbedCacheEntry>,
     pub has_vision_weights: bool,
     pub decision_profile: crate::decision::DecisionModelProfile,
@@ -703,6 +703,9 @@ impl Qwen3_5Engine {
                 .is_some()
                 || archive
                     .resolve_name("visual.patch_embed.proj.weight")
+                    .is_some()
+                || archive
+                    .resolve_name("model.vision_tower.patch_embedder.patch_embedding.weight")
                     .is_some());
 
         let rank_capacity = capacity;

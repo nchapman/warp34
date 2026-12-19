@@ -427,6 +427,21 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, String> {
+        self.render_value(
+            serde_json::to_value(messages).map_err(|e| e.to_string())?,
+            tools,
+            add_generation_prompt,
+            kwargs,
+        )
+    }
+
+    pub fn render_value(
+        &self,
+        messages_value: Value,
+        tools: Option<&Value>,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Result<String, String> {
         let mut ctx = kwargs.clone();
         if self.strict_xhigh_effort
             && let Some(Value::String(eff)) = ctx.get_mut("reasoning_effort")
@@ -448,10 +463,7 @@ impl ChatTemplate {
         {
             *eff = Self::clamp_muse_glimmer_effort(eff).to_string();
         }
-        ctx.insert(
-            "messages".into(),
-            serde_json::to_value(messages).map_err(|e| e.to_string())?,
-        );
+        ctx.insert("messages".into(), messages_value);
         ctx.insert(
             "add_generation_prompt".into(),
             Value::Bool(add_generation_prompt),

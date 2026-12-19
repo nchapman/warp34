@@ -61,12 +61,22 @@ impl Qwen3_5Engine {
             .as_ref()
             .map_or((2, 248056), |v| (v.spatial_merge_size, v.image_token_id));
         let grids: Vec<[usize; 3]> = images.iter().map(|img| img.grid_thw).collect();
-        let (mrope_planes, _) = crate::vision::compute_mrope_positions(
-            prompt_token_ids,
-            &grids,
-            image_token_id,
-            merge_size,
-        );
+        let is_mg_vision = self
+            .cfg
+            .vision_config
+            .as_ref()
+            .is_some_and(|v| v.is_muse_glimmer);
+        let (mrope_planes, _) = if is_mg_vision {
+            let pos: Vec<i32> = (0..prompt_token_ids.len() as i32).collect();
+            ([pos.clone(), pos.clone(), pos], 0)
+        } else {
+            crate::vision::compute_mrope_positions(
+                prompt_token_ids,
+                &grids,
+                image_token_id,
+                merge_size,
+            )
+        };
         let mut pos_3d = Vec::with_capacity(3 * num_tokens);
         pos_3d.extend_from_slice(&mrope_planes[0]);
         pos_3d.extend_from_slice(&mrope_planes[1]);

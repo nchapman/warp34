@@ -1223,9 +1223,157 @@ impl ModelConfig {
             .unwrap_or_default();
 
         let vision_config = if is_muse_glimmer {
-            // Muse Glimmer's ViT-G/14 uses a distinct vision_config schema; keep Qwen3-VL
-            // VisionConfig absent until the Muse Glimmer vision backend is wired.
-            None
+            if let Some(vc) = root.get("vision_config").filter(|v| !v.is_null()) {
+                let req_pos = |key: &str| -> io::Result<usize> {
+                    let v = vc.get(key).and_then(|v| v.as_u64()).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Muse Glimmer vision_config missing or invalid integer '{key}'"
+                            ),
+                        )
+                    })? as usize;
+                    if v == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Muse Glimmer vision_config '{key}' must be > 0"),
+                        ));
+                    }
+                    Ok(v)
+                };
+                let opt_pos = |key: &str, default: usize| -> io::Result<usize> {
+                    match vc.get(key) {
+                        None | Some(serde_json::Value::Null) => Ok(default),
+                        Some(v) => {
+                            let n = v.as_u64().ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Muse Glimmer vision_config '{key}' must be a positive integer"
+                                    ),
+                                )
+                            })? as usize;
+                            if n == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("Muse Glimmer vision_config '{key}' must be > 0"),
+                                ));
+                            }
+                            Ok(n)
+                        }
+                    }
+                };
+                let depth = req_pos("num_hidden_layers")?;
+                let hidden_size = req_pos("hidden_size")?;
+                let intermediate_size = req_pos("intermediate_size")?;
+                let num_heads = req_pos("num_attention_heads")?;
+                if !hidden_size.is_multiple_of(num_heads) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Muse Glimmer vision_config hidden_size ({hidden_size}) not divisible by num_attention_heads ({num_heads})"
+                        ),
+                    ));
+                }
+                let patch_size = opt_pos("patch_size", 14)?;
+                let temporal_patch_size = opt_pos("patch_temporal", 2)?;
+                let spatial_merge_size = opt_pos("merge_size", 2)?;
+                let pos_emb_height = opt_pos("pos_emb_height", 32)?;
+                let pos_emb_width = opt_pos("pos_emb_width", 32)?;
+                let default_pos_emb =
+                    pos_emb_height.checked_mul(pos_emb_width).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Muse Glimmer vision_config pos_emb_height * pos_emb_width overflow",
+                        )
+                    })?;
+                let num_position_embeddings = vc
+                    .get("max_position_embeddings")
+                    .and_then(|v| v.as_u64())
+                    .map_or(default_pos_emb, |u| u as usize);
+                let merge_sq = spatial_merge_size
+                    .checked_mul(spatial_merge_size)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Muse Glimmer vision_config merge_size overflow",
+                        )
+                    })?;
+                let default_out_hidden = hidden_size.checked_mul(merge_sq).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Muse Glimmer vision_config out_hidden_size overflow",
+                    )
+                })?;
+                let out_hidden_size = root
+                    .get("out_hidden_size")
+                    .and_then(|v| v.as_u64())
+                    .map_or(default_out_hidden, |u| u as usize);
+                let projector_hidden_size = root
+                    .get("projector_hidden_size")
+                    .and_then(|v| v.as_u64())
+                    .map_or(4096, |u| u as usize);
+                let image_token_id = root
+                    .get("image_token_id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(200_092) as i32;
+                let layer_norm_eps = vc
+                    .get("layer_norm_eps")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1e-5) as f32;
+                let rope_theta = vc
+                    .get("rope_parameters")
+                    .and_then(|r| r.get("rope_theta"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10_000.0) as f32;
+                let use_ij_pos_encoding = vc
+                    .get("use_ij_pos_encoding")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let layer_types: Vec<String> = vc
+                    .get("layer_types")
+                    .and_then(|v| v.as_array())
+                    .map_or_else(
+                        || vec!["full_attention".to_string(); depth],
+                        |arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        },
+                    );
+                let hidden_act = vc
+                    .get("hidden_act")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("gelu")
+                    .to_string();
+                Some(crate::vision::VisionConfig {
+                    depth,
+                    hidden_size,
+                    intermediate_size,
+                    num_heads,
+                    in_channels: 3,
+                    patch_size,
+                    temporal_patch_size,
+                    spatial_merge_size,
+                    num_position_embeddings,
+                    out_hidden_size,
+                    hidden_act,
+                    deepstack_visual_indexes: Vec::new(),
+                    image_token_id,
+                    vision_start_token_id: -1,
+                    vision_end_token_id: -1,
+                    is_muse_glimmer: true,
+                    projector_hidden_size,
+                    pos_emb_height,
+                    pos_emb_width,
+                    use_ij_pos_encoding,
+                    layer_norm_eps,
+                    rope_theta,
+                    layer_types,
+                })
+            } else {
+                None
+            }
         } else {
             root.get("vision_config").and_then(|vc| {
                 let mut vcfg: crate::vision::VisionConfig =

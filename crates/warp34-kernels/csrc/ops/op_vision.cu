@@ -401,6 +401,140 @@ __global__ void embedding_add_f16_kernel(
     }
 }
 
+__global__ void vision_permute_rows_f16_kernel(
+    const __half* __restrict__ src,
+    const int32_t* __restrict__ perm,
+    __half* __restrict__ dst,
+    int rows,
+    int cols) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int src_r = perm[r];
+    __half* d = dst + (size_t)r * cols;
+    if (src_r < 0 || src_r >= rows) {
+        const __half zero = __float2half(0.0f);
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            d[c] = zero;
+        }
+        return;
+    }
+    const __half* s = src + (size_t)src_r * cols;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        d[c] = s[c];
+    }
+}
+
+// Muse Glimmer pixel-shuffle downsample:
+//   hidden[order].view(num_merged, factor_sq, hidden).permute(0, 2, 1).reshape(num_merged, hidden * factor_sq)
+__global__ void vision_pixel_shuffle_f16_kernel(
+    const __half* __restrict__ src,
+    const int32_t* __restrict__ order,
+    __half* __restrict__ dst,
+    int num_merged,
+    int factor_sq,
+    int hidden) {
+    const int m = blockIdx.x;
+    if (m >= num_merged) return;
+    const int max_src_rows = num_merged * factor_sq;
+    __half* d = dst + (size_t)m * hidden * factor_sq;
+    const int32_t* ord = order + (size_t)m * factor_sq;
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+        const size_t base = (size_t)c * factor_sq;
+        for (int k = 0; k < factor_sq; ++k) {
+            const int src_r = ord[k];
+            d[base + k] = (src_r >= 0 && src_r < max_src_rows)
+                              ? src[(size_t)src_r * hidden + c]
+                              : __float2half(0.0f);
+        }
+    }
+}
+
+__global__ void vision_permute_rows_f32_kernel(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ perm,
+    float* __restrict__ dst,
+    int rows,
+    int cols) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int src_r = perm[r];
+    float* d = dst + (size_t)r * cols;
+    if (src_r < 0 || src_r >= rows) {
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            d[c] = 0.0f;
+        }
+        return;
+    }
+    const float* s = src + (size_t)src_r * cols;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        d[c] = s[c];
+    }
+}
+
+__global__ void vision_scale_bias_add_f16_to_f32_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ bias,
+    const float* __restrict__ residual,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    float x_scale) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows || col >= cols) return;
+    const size_t idx = (size_t)row * cols + col;
+    float v = __half2float(x[idx]) * x_scale;
+    if (bias != nullptr) v += __half2float(bias[col]);
+    if (residual != nullptr) v += residual[idx];
+    out[idx] = v;
+}
+
+__global__ void vision_layernorm_f32_to_f16_kernel(
+    const float* __restrict__ x,
+    const __half* __restrict__ weight,
+    const __half* __restrict__ bias,
+    __half* __restrict__ out,
+    int rows,
+    int cols,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float s_warp[8];
+    const float* x_row = x + (size_t)row * cols;
+    __half* out_row = out + (size_t)row * cols;
+
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        sum += x_row[c];
+    }
+    const float mean = block_reduce_sum(sum, s_warp) / (float)cols;
+
+    float var_sum = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float d = x_row[c] - mean;
+        var_sum += d * d;
+    }
+    const float inv_std = rsqrtf(block_reduce_sum(var_sum, s_warp) / (float)cols + eps);
+
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float n = (x_row[c] - mean) * inv_std;
+        const float w = (weight != nullptr) ? __half2float(weight[c]) : 1.0f;
+        const float b = (bias != nullptr) ? __half2float(bias[c]) : 0.0f;
+        out_row[c] = __float2half(n * w + b);
+    }
+}
+
+__global__ void vision_scale_f16_kernel(
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    size_t n_elems,
+    float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_elems) {
+        out[idx] = __float2half(__half2float(x[idx]) * scale);
+    }
+}
+
 } // namespace warp34_vision
 
 extern "C" int warp34_vision_bias_add_f16(
@@ -486,7 +620,7 @@ extern "C" int warp34_vision_qkv_rope_attn_f16(
         return (int)cudaErrorInvalidValue;
     }
     if (total_patches == 0) return 0;
-    if (head_dim == 64 || head_dim == 72) {
+    if (head_dim == 64 || head_dim == 72 || head_dim == 96) {
         int rc = warp34_vision_fa2_validate(ex, qkv, out, total_patches, num_images, num_heads, head_dim);
         if (rc) return rc;
     }
@@ -495,7 +629,7 @@ extern "C" int warp34_vision_qkv_rope_attn_f16(
         (__half*)qkv, (const __half*)qkv_bias, pos_hw, total_patches, num_heads, head_dim, rope_theta);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return (int)err;
-    if (head_dim == 64 || head_dim == 72)
+    if (head_dim == 64 || head_dim == 72 || head_dim == 96)
         return warp34_vision_fa2(ex, qkv, cu_seqlens, out, total_patches, num_images, num_heads, head_dim);
     warp34_vision::vision_mha_f16_kernel<<<grid, 128, 0, (cudaStream_t)ex->stream>>>(
         (const __half*)qkv, cu_seqlens, (__half*)out, total_patches, num_images, num_heads, head_dim);
@@ -534,5 +668,109 @@ extern "C" int warp34_embedding_add_f16(
     if (num_visual_tokens == 0) return 0;
     warp34_vision::embedding_add_f16_kernel<<<(unsigned)num_visual_tokens, 256, 0, (cudaStream_t)ex->stream>>>(
         (__half*)dst_embeds, (const __half*)src_visual_embeds, token_indices, num_visual_tokens, dst_rows, hidden_size);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_permute_rows_f16(
+    const warp34_exec* ex,
+    const void* src,
+    const int32_t* perm,
+    void* dst,
+    int rows,
+    int cols) {
+    if (ex == nullptr || src == nullptr || perm == nullptr || dst == nullptr || rows < 0 || cols <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (rows == 0) return 0;
+    warp34_vision::vision_permute_rows_f16_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)ex->stream>>>(
+        (const __half*)src, perm, (__half*)dst, rows, cols);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_pixel_shuffle_f16(
+    const warp34_exec* ex,
+    const void* src,
+    const int32_t* order,
+    void* dst,
+    int num_merged,
+    int factor_sq,
+    int hidden) {
+    if (ex == nullptr || src == nullptr || order == nullptr || dst == nullptr ||
+        num_merged < 0 || factor_sq <= 0 || hidden <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_merged == 0) return 0;
+    warp34_vision::vision_pixel_shuffle_f16_kernel<<<(unsigned)num_merged, 256, 0, (cudaStream_t)ex->stream>>>(
+        (const __half*)src, order, (__half*)dst, num_merged, factor_sq, hidden);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_permute_rows_f32(
+    const warp34_exec* ex,
+    const float* src,
+    const int32_t* perm,
+    float* dst,
+    int rows,
+    int cols) {
+    if (ex == nullptr || src == nullptr || perm == nullptr || dst == nullptr || rows < 0 || cols <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (rows == 0) return 0;
+    warp34_vision::vision_permute_rows_f32_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)ex->stream>>>(
+        src, perm, dst, rows, cols);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_scale_bias_add_f16_to_f32(
+    const warp34_exec* ex,
+    const void* x,
+    const void* bias,
+    const float* residual,
+    float* out,
+    int rows,
+    int cols,
+    float x_scale) {
+    if (ex == nullptr || x == nullptr || out == nullptr || rows < 0 || cols <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (rows == 0) return 0;
+    dim3 block(256);
+    dim3 grid((unsigned)((cols + 255) / 256), (unsigned)rows);
+    warp34_vision::vision_scale_bias_add_f16_to_f32_kernel<<<grid, block, 0, (cudaStream_t)ex->stream>>>(
+        (const __half*)x, (const __half*)bias, residual, out, rows, cols, x_scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_layernorm_f32_to_f16(
+    const warp34_exec* ex,
+    const float* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int rows,
+    int cols,
+    float eps) {
+    if (ex == nullptr || x == nullptr || out == nullptr || rows < 0 || cols <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (rows == 0) return 0;
+    warp34_vision::vision_layernorm_f32_to_f16_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)ex->stream>>>(
+        x, (const __half*)weight, (const __half*)bias, (__half*)out, rows, cols, eps);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int warp34_vision_scale_f16(
+    const warp34_exec* ex,
+    const void* x,
+    void* out,
+    size_t n_elems,
+    float scale) {
+    if (ex == nullptr || x == nullptr || out == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (n_elems == 0) return 0;
+    const unsigned blocks = (unsigned)((n_elems + 255) / 256);
+    warp34_vision::vision_scale_f16_kernel<<<blocks, 256, 0, (cudaStream_t)ex->stream>>>(
+        (const __half*)x, (__half*)out, n_elems, scale);
     return (int)cudaGetLastError();
 }

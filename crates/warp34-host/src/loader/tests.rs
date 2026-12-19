@@ -324,7 +324,58 @@ fn parses_muse_glimmer_1_5_config_and_rejects_invalid_swa_irope() {
     assert!((cfg.output_multiplier - 0.19611614).abs() < 1e-6);
     assert_eq!(cfg.final_logit_softcapping, Some(20.0));
     assert_eq!(cfg.eos_token_ids, vec![200001]);
-    assert!(cfg.vision_config.is_none());
+    assert!(cfg.vision_config.is_some());
+    let mut no_vision = mg_json.clone();
+    no_vision.as_object_mut().unwrap().remove("vision_config");
+    assert!(
+        ModelConfig::from_json(&no_vision)
+            .unwrap()
+            .vision_config
+            .is_none()
+    );
+    let mut with_vision = mg_json.clone();
+    with_vision["out_hidden_size"] = serde_json::json!(6144);
+    with_vision["projector_hidden_size"] = serde_json::json!(4096);
+    with_vision["vision_config"] = serde_json::json!({
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "num_attention_heads": 16,
+        "num_hidden_layers": 50,
+        "patch_size": 14,
+        "patch_temporal": 2,
+        "merge_size": 2,
+        "pos_emb_height": 32,
+        "pos_emb_width": 32,
+        "max_position_embeddings": 1024,
+        "use_ij_pos_encoding": true,
+        "layer_norm_eps": 1e-5,
+        "hidden_act": "gelu",
+        "rope_parameters": { "rope_theta": 10000.0 },
+        "layer_types": ["window_attention", "full_attention"]
+    });
+    let vcfg = ModelConfig::from_json(&with_vision)
+        .unwrap()
+        .vision_config
+        .expect("Muse Glimmer vision_config parsed");
+    assert!(vcfg.is_muse_glimmer);
+    assert_eq!(
+        (
+            vcfg.depth,
+            vcfg.hidden_size,
+            vcfg.intermediate_size,
+            vcfg.num_heads,
+            vcfg.head_dim(),
+            vcfg.patch_size,
+            vcfg.temporal_patch_size,
+            vcfg.spatial_merge_size,
+            vcfg.out_hidden_size,
+            vcfg.projector_hidden_size,
+            vcfg.image_token_id,
+        ),
+        (50, 1536, 8960, 16, 96, 14, 2, 2, 6144, 4096, 200092)
+    );
+    assert!(vcfg.use_ij_pos_encoding);
+    assert_eq!(vcfg.layer_types, vec!["window_attention", "full_attention"]);
     for i in 0..52 {
         let is_global = (i + 1) % 4 == 0;
         assert_eq!(

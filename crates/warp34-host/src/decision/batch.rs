@@ -94,6 +94,8 @@ pub fn parse_decision_images(
         patch_size: vcfg.patch_size,
         temporal_patch_size: vcfg.temporal_patch_size,
         spatial_merge_size: vcfg.spatial_merge_size,
+        is_muse_glimmer: vcfg.is_muse_glimmer,
+        max_image_tokens: 4096,
     };
     for (idx, item) in arr.iter().enumerate() {
         let url: String = if let Some(s) = item.as_str() {

@@ -31,6 +31,8 @@ extern "C" int warp34_vision_fa2_prepare() {
     if (e != cudaSuccess) return (int)e;
     e = prepare<D72,false,false>();
     if (e != cudaSuccess) return (int)e;
+    e = prepare<D72,false,true>();
+    if (e != cudaSuccess) return (int)e;
     e = prepare<D128Causal,true,true>();
     if (e != cudaSuccess) return (int)e;
     return (int)prepare<D128Full,false,true>();
@@ -38,7 +40,7 @@ extern "C" int warp34_vision_fa2_prepare() {
 extern "C" int warp34_vision_fa2_validate(const warp34_exec* ex, const void* qkv,
                                       const void* out, int n, int b, int h, int d) {
     if (!ex || !qkv || !out || n < 0 || n > INT_MAX-128 || b <= 0 || b > 65535 ||
-        h <= 0 || h > 65535 || (d != 64 && d != 72) ||
+        h <= 0 || h > 65535 || (d != 64 && d != 72 && d != 96) ||
         ((uintptr_t(qkv) | uintptr_t(out)) & 15)) return (int)cudaErrorInvalidValue;
     if (n && (!ex->scratch_ptr || (ex->scratch_ptr & 3) ||
         ex->scratch_size < size_t(n)*h*sizeof(float))) return (int)cudaErrorInvalidValue;
@@ -72,6 +74,7 @@ extern "C" int warp34_vision_fa2(const warp34_exec* ex, const void* qkv, const i
     p.scale_softmax_rp_dropout=p.scale_softmax;
     p.window_size_left=p.window_size_right=-1; p.num_splits=1;
     return d==64 ? launch<D64,false,true>(p,(cudaStream_t)ex->stream)
+         : d==96 ? launch<D72,false,true>(p,(cudaStream_t)ex->stream)
                  : launch<D72,false,false>(p,(cudaStream_t)ex->stream);
 }
 

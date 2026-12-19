@@ -93,8 +93,12 @@ impl ScheduledVision {
         }
         let (mrope_planes, position_delta, radix_key) = if valid {
             let grids: Vec<_> = images.iter().map(|i| i.grid_thw).collect();
-            let (planes, delta) =
-                vision::compute_mrope_positions(prompt, &grids, image_token, merge);
+            let (planes, delta) = if config.is_muse_glimmer {
+                let pos: Vec<i32> = (0..prompt.len() as i32).collect();
+                ([pos.clone(), pos.clone(), pos], 0)
+            } else {
+                vision::compute_mrope_positions(prompt, &grids, image_token, merge)
+            };
             (
                 planes,
                 delta,
@@ -442,6 +446,14 @@ mod tests {
             vision_start_token_id: 97,
             vision_end_token_id: 98,
             deepstack_visual_indexes: vec![],
+            is_muse_glimmer: false,
+            projector_hidden_size: 0,
+            pos_emb_height: 0,
+            pos_emb_width: 0,
+            use_ij_pos_encoding: false,
+            layer_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            layer_types: vec![],
         }
     }
 

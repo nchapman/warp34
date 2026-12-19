@@ -70,7 +70,7 @@ pub(super) fn warmup_vision_moe_and_qwen4(
         "warmup warp34_vision_bias_gelu_f16"
     )?;
     let ex_vision = stream.exec(buf_ws, 64 * 1024);
-    for head_dim in [64, 72] {
+    for head_dim in [64, 72, 96] {
         warmup_ffi!(
             ffi::warp34_vision_qkv_rope_attn_f16(
                 &ex_vision,
@@ -88,6 +88,70 @@ pub(super) fn warmup_vision_moe_and_qwen4(
             "warmup warp34_vision_qkv_rope_attn_f16"
         )?;
     }
+    warmup_ffi!(
+        ffi::warp34_vision_permute_rows_f16(
+            ex,
+            buf_a as *const c_void,
+            zero_i32 as *const i32,
+            buf_c as *mut c_void,
+            1,
+            64,
+        ),
+        "warmup warp34_vision_permute_rows_f16"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_vision_pixel_shuffle_f16(
+            ex,
+            buf_a as *const c_void,
+            zero_i32 as *const i32,
+            buf_c as *mut c_void,
+            1,
+            1,
+            64,
+        ),
+        "warmup warp34_vision_pixel_shuffle_f16"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_vision_permute_rows_f32(
+            ex,
+            buf_a as *const f32,
+            zero_i32 as *const i32,
+            buf_c as *mut f32,
+            1,
+            64,
+        ),
+        "warmup warp34_vision_permute_rows_f32"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_vision_scale_bias_add_f16_to_f32(
+            ex,
+            buf_a as *const c_void,
+            buf_b as *const c_void,
+            buf_c as *const f32,
+            buf_c as *mut f32,
+            1,
+            64,
+            1.0,
+        ),
+        "warmup warp34_vision_scale_bias_add_f16_to_f32"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_vision_layernorm_f32_to_f16(
+            ex,
+            buf_c as *const f32,
+            buf_b as *const c_void,
+            buf_b as *const c_void,
+            buf_a as *mut c_void,
+            1,
+            64,
+            1e-5,
+        ),
+        "warmup warp34_vision_layernorm_f32_to_f16"
+    )?;
+    warmup_ffi!(
+        ffi::warp34_vision_scale_f16(ex, buf_a as *const c_void, buf_b as *mut c_void, 64, 1.0,),
+        "warmup warp34_vision_scale_f16"
+    )?;
     warmup_ffi!(
         ffi::warp34_embedding_splice_f16(
             ex,
@@ -1419,7 +1483,7 @@ pub(super) fn warmup_qwen_image_plan(
         "warmup warp34_vision_bias_gelu_f16"
     )?;
     let ex_vision = stream.exec(buf_ws, 64 * 1024);
-    for head_dim in [64, 72] {
+    for head_dim in [64, 72, 96] {
         warmup_ffi!(
             ffi::warp34_vision_qkv_rope_attn_f16(
                 &ex_vision,

@@ -720,6 +720,21 @@ int warp34_vision_qkv_rope_attn_f16(const warp34_exec* ex, void* qkv, const void
 int warp34_embedding_splice_f16(const warp34_exec* ex, void* dst_embeds,
                              const void* src_visual_embeds, const int32_t* token_indices,
                              int num_visual_tokens, int hidden_size);
+int warp34_vision_permute_rows_f16(const warp34_exec* ex, const void* src,
+                                const int32_t* perm, void* dst, int rows, int cols);
+int warp34_vision_pixel_shuffle_f16(const warp34_exec* ex, const void* src,
+                                 const int32_t* order, void* dst,
+                                 int num_merged, int factor_sq, int hidden);
+int warp34_vision_permute_rows_f32(const warp34_exec* ex, const float* src,
+                                const int32_t* perm, float* dst, int rows, int cols);
+int warp34_vision_scale_bias_add_f16_to_f32(const warp34_exec* ex, const void* x,
+                                         const void* bias, const float* residual, float* out,
+                                         int rows, int cols, float x_scale);
+int warp34_vision_layernorm_f32_to_f16(const warp34_exec* ex, const float* x,
+                                    const void* weight, const void* bias, void* out,
+                                    int rows, int cols, float eps);
+int warp34_vision_scale_f16(const warp34_exec* ex, const void* x, void* out,
+                         size_t n_elems, float scale);
 
 // --- Qwen3.5 / 3.6 / 3.8 Hybrid MoE Kernels (op_moe.cu, op_moe_router.cu) ---
 int warp34_moe_topk_router_f16(const warp34_exec* ex, const void* router_logits,
