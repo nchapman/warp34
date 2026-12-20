@@ -853,7 +853,8 @@ impl Qwen3_5MtpRank {
             | LinearProj::MarlinW4A16 { .. }
             | LinearProj::MarlinW4A16Zp { .. }
             | LinearProj::MarlinW8A16 { .. }
-            | LinearProj::Ternary5Trit { .. } => proj.forward(
+            | LinearProj::Ternary5Trit { .. }
+            | LinearProj::AffineInt4G256 { .. } => proj.forward(
                 ex,
                 &t.cublas,
                 t.marlin_ws.addr(),
@@ -885,7 +886,8 @@ impl Qwen3_5MtpRank {
             | LinearProj::MarlinW4A16 { .. }
             | LinearProj::MarlinW4A16Zp { .. }
             | LinearProj::MarlinW8A16 { .. }
-            | LinearProj::Ternary5Trit { .. } => proj.forward_prerotated(
+            | LinearProj::Ternary5Trit { .. }
+            | LinearProj::AffineInt4G256 { .. } => proj.forward_prerotated(
                 ex,
                 &t.cublas,
                 t.marlin_ws.addr(),

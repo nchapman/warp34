@@ -438,6 +438,96 @@ impl Tp2Collectives {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_sandwich_rms_norm_hadamard_f16(
+        &self,
+        ex: &Warp34Exec,
+        local_in_ptr: u64,
+        ar_out_ptr: u64,
+        residual_ptr: u64,
+        post_weight_ptr: u64,
+        next_weight_ptr: u64,
+        out_ptr: u64,
+        out_had64_ptr: u64,
+        tap_dst_bf16_ptr: u64,
+        rank: i32,
+        num_tokens: i32,
+        hidden_size: i32,
+        post_eps: f32,
+        next_eps: f32,
+        next_weight_bias: f32,
+        tap_row_stride: i32,
+        tap_col_offset: i32,
+    ) -> Result<()> {
+        assert!(
+            num_tokens >= 0 && hidden_size > 0,
+            "all_reduce_sandwich_rms_norm_hadamard_f16 invalid dimensions"
+        );
+        let num_elems = (num_tokens as usize).saturating_mul(hidden_size as usize);
+        assert!(
+            num_elems.saturating_mul(2) <= self.max_stage_bytes_per_epoch,
+            "all_reduce_sandwich_rms_norm_hadamard_f16 exceeds max_stage_bytes_per_epoch"
+        );
+        if self.tp_size == 2 {
+            return check_rc(
+                // SAFETY: staging capacity is asserted above; `stages[0..2]` and `sigs[0..2]` are live
+                // buffers owned by `self`, and caller guarantees valid device pointers for `[num_tokens, hidden_size]`.
+                unsafe {
+                    ffi::warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+                        ex,
+                        local_in_ptr as *const c_void,
+                        ar_out_ptr as *mut c_void,
+                        residual_ptr as *mut c_void,
+                        post_weight_ptr as *const c_void,
+                        next_weight_ptr as *const c_void,
+                        out_ptr as *mut c_void,
+                        out_had64_ptr as *mut c_void,
+                        tap_dst_bf16_ptr as *mut c_void,
+                        self.stages[0].dev_ptr(),
+                        self.stages[1].dev_ptr(),
+                        self.sigs[0].dev_ptr(),
+                        self.sigs[1].dev_ptr(),
+                        rank,
+                        num_tokens,
+                        hidden_size,
+                        post_eps,
+                        next_eps,
+                        next_weight_bias,
+                        tap_row_stride,
+                        tap_col_offset,
+                    )
+                },
+                "warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16",
+            );
+        }
+        // TP=4 fallback: chunked AllReduce followed by single-GPU fused sandwich norm.
+        self.all_reduce_chunked_f16(ex, local_in_ptr, local_in_ptr, rank, num_elems)?;
+        check_rc(
+            // SAFETY: caller guarantees valid device pointers for `[num_tokens, hidden_size]`.
+            unsafe {
+                ffi::warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16(
+                    ex,
+                    local_in_ptr as *const c_void,
+                    residual_ptr as *mut c_void,
+                    post_weight_ptr as *const c_void,
+                    next_weight_ptr as *const c_void,
+                    out_ptr as *mut c_void,
+                    out_had64_ptr as *mut c_void,
+                    tap_dst_bf16_ptr as *mut c_void,
+                    core::ptr::null(),
+                    num_tokens,
+                    hidden_size,
+                    post_eps,
+                    next_eps,
+                    next_weight_bias,
+                    tap_row_stride,
+                    tap_col_offset,
+                )
+            },
+            "warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16 (tp4 fallback)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn all_reduce_residual_gemma_rms_norm_hadamard_f16(
         &self,
         ex: &Warp34Exec,

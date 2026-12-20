@@ -1372,3 +1372,91 @@ extern "C" int warp34_marlin_gemm_s8u4_shared(const warp34_exec* ex, const void*
         ex, a, b, scales, nullptr, c, workspace, m, n, k, workspace_ints, group_blocks, 4, false,
         false, true);
 }
+
+namespace warp34_affine_vocab {
+
+__global__ void __launch_bounds__(256) affine_g256_row_group_sums_kernel(
+    const __half* __restrict__ x,
+    float* __restrict__ group_sums,
+    int m,
+    int k,
+    int num_groups) {
+    const int row = (int)blockIdx.y;
+    const int g = (int)blockIdx.x;
+    if (row >= m || g >= num_groups) return;
+    const int col = g * 256 + (int)threadIdx.x;
+    float v = __half2float(x[(size_t)row * (size_t)k + (size_t)col]);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, mask);
+    }
+    __shared__ float warp_sums[8];
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    if (lane == 0) warp_sums[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 8) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, mask);
+        }
+        if (lane == 0) {
+            group_sums[(size_t)row * (size_t)num_groups + (size_t)g] = s;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) affine_g256_add_bias_kernel(
+    const float* __restrict__ group_sums,
+    const __half* __restrict__ bias_t,      // [num_groups, n] coalesced in n
+    const __half* __restrict__ marlin_out,  // [m, n_pad]
+    __half* __restrict__ out,               // [m, n]
+    int m,
+    int n,
+    int n_pad,
+    int num_groups) {
+    const int col = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    const int row = (int)blockIdx.y;
+    if (row >= m || col >= n) return;
+    const float* gs = group_sums + (size_t)row * (size_t)num_groups;
+    float acc = 0.0f;
+    for (int g = 0; g < num_groups; ++g) {
+        acc = fmaf(gs[g], __half2float(__ldg(&bias_t[(size_t)g * (size_t)n + (size_t)col])), acc);
+    }
+    const float base = __half2float(marlin_out[(size_t)row * (size_t)n_pad + (size_t)col]);
+    out[(size_t)row * (size_t)n + (size_t)col] = __float2half(base + acc);
+}
+
+}  // namespace warp34_affine_vocab
+
+extern "C" int warp34_affine_int4_g256_add_bias_f16(
+    const warp34_exec* ex,
+    const void* a,
+    const void* bias_t,
+    void* group_sums_ws,
+    const void* marlin_out,
+    void* c,
+    int64_t m,
+    int64_t n,
+    int64_t n_pad,
+    int64_t k) {
+    if (ex == nullptr || a == nullptr || bias_t == nullptr || group_sums_ws == nullptr ||
+        marlin_out == nullptr || c == nullptr || m <= 0 || n <= 0 || n_pad < n || k <= 0 ||
+        (k & 255) != 0 || m > INT32_MAX || n > INT32_MAX || n_pad > INT32_MAX || k > INT32_MAX) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int num_groups = (int)(k >> 8);
+    cudaStream_t stream = (cudaStream_t)ex->stream;
+    float* group_sums = reinterpret_cast<float*>(group_sums_ws);
+    warp34_affine_vocab::affine_g256_row_group_sums_kernel<<<
+        dim3((unsigned int)num_groups, (unsigned int)m, 1), 256, 0, stream>>>(
+        (const __half*)a, group_sums, (int)m, (int)k, num_groups);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    warp34_affine_vocab::affine_g256_add_bias_kernel<<<
+        dim3((unsigned int)((n + 255) / 256), (unsigned int)m, 1), 256, 0, stream>>>(
+        group_sums, (const __half*)bias_t, (const __half*)marlin_out, (__half*)c,
+        (int)m, (int)n, (int)n_pad, num_groups);
+    return (int)cudaGetLastError();
+}

@@ -1027,6 +1027,30 @@ unsafe extern "C" {
         tap_col_offset: i32,
     ) -> i32;
 
+    pub fn warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+        ex: *const Warp34Exec,
+        local_in: *const c_void,
+        ar_out: *mut c_void,
+        residual: *mut c_void,
+        post_weight: *const c_void,
+        next_weight: *const c_void,
+        out: *mut c_void,
+        out_had64: *mut c_void,
+        tap_dst_bf16: *mut c_void,
+        stage0: *mut c_void,
+        stage1: *mut c_void,
+        sig0: *mut c_void,
+        sig1: *mut c_void,
+        rank: i32,
+        num_tokens: i32,
+        hidden_size: i32,
+        post_eps: f32,
+        next_eps: f32,
+        next_weight_bias: f32,
+        tap_row_stride: i32,
+        tap_col_offset: i32,
+    ) -> i32;
+
     pub fn warp34_tp2_all_reduce_residual_gemma_rms_norm_hadamard_pipelined_f16(
         ex: *const Warp34Exec,
         local_in: *const c_void,
@@ -1331,6 +1355,38 @@ unsafe extern "C" {
         num_tokens: i32,
         hidden_size: i32,
         eps: f32,
+    ) -> i32;
+
+    pub fn warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16(
+        ex: *const Warp34Exec,
+        x: *const c_void,
+        residual: *mut c_void,
+        post_weight: *const c_void,
+        next_weight: *const c_void,
+        out: *mut c_void,
+        out_had64: *mut c_void,
+        tap_dst_bf16: *mut c_void,
+        valid_token_mask: *const u8,
+        num_tokens: i32,
+        hidden_size: i32,
+        post_eps: f32,
+        next_eps: f32,
+        next_weight_bias: f32,
+        tap_row_stride: i32,
+        tap_col_offset: i32,
+    ) -> i32;
+
+    pub fn warp34_affine_int4_g256_add_bias_f16(
+        ex: *const Warp34Exec,
+        a: *const c_void,
+        bias_t: *const c_void,
+        group_sums_ws: *mut c_void,
+        marlin_out: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        n_pad: i64,
+        k: i64,
     ) -> i32;
 
     pub fn warp34_fused_qk_rmsnorm_rope_f16(

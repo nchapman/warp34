@@ -629,6 +629,245 @@ inline void launch_tp2_all_reduce_residual_gemma_rms_norm_f16(
     }
 }
 
+template <int THREADS, int VEC_ITERS>
+__global__ void __launch_bounds__(THREADS, (THREADS <= 256) ? 2 : 1) tp2_all_reduce_sandwich_rms_norm_f16_kernel(
+    const __half* local_in,
+    __half* ar_out,
+    __half* __restrict__ residual,
+    const __half* __restrict__ post_weight,
+    const __half* __restrict__ next_weight,
+    __half* __restrict__ out,
+    __half* __restrict__ out_had64,
+    __nv_bfloat16* __restrict__ tap_dst_bf16,
+    __half* __restrict__ s0,
+    __half* __restrict__ s1,
+    Signal* __restrict__ sig0,
+    Signal* __restrict__ sig1,
+    int rank_and_flags,
+    int num_tokens,
+    int hidden_size,
+    float post_eps,
+    float next_eps,
+    float next_weight_bias,
+    int tap_row_stride,
+    int tap_col_offset) {
+    const int rank = rank_and_flags & 1;
+    const bool is_p2p = (rank_and_flags & kRankP2pFlag) != 0;
+    const bool force_dma_tx = (rank_and_flags & kRankForceDmaTxFlag) != 0;
+    const bool skip_trailing_barrier = (rank_and_flags & kRankSkipTrailingBarrierFlag) != 0;
+    const int num_elems = num_tokens * hidden_size;
+    const bool dma_tx = !is_p2p &&
+        (force_dma_tx || ((size_t)num_elems * sizeof(__half) >= kDmaThresholdBytes));
+    Signal* self_sg = (rank == 0) ? sig0 : sig1;
+    bool odd = next_comm_bank_odd(self_sg, !dma_tx);
+
+    __half* s0_buf = dma_tx ? s0 : stage_epoch_ptr(s0, self_sg, odd, num_elems);
+    __half* s1_buf = dma_tx ? s1 : stage_epoch_ptr(s1, self_sg, odd, num_elems);
+    __half* __restrict__ my_s = (rank == 0) ? s0_buf : s1_buf;
+    const __half* __restrict__ peer_s = (rank == 0) ? s1_buf : s0_buf;
+
+    const int num_stages = (dma_tx || is_p2p)
+        ? 1
+        : ((num_tokens > (int)gridDim.x * 12)
+               ? 5
+               : ((num_tokens > (int)gridDim.x * 4) ? 3 : 1));
+    const int stage_rows = (num_tokens + num_stages - 1) / num_stages;
+    const int vec_cols = hidden_size >> 3;
+
+    __shared__ float s_warp[32];
+
+    auto tx_stage = [&](int st) {
+        const int rb = st * stage_rows;
+        int re = rb + stage_rows;
+        if (re > num_tokens) re = num_tokens;
+        for (int row = rb + (int)blockIdx.x; row < re; row += (int)gridDim.x) {
+            const uint4* src_v = reinterpret_cast<const uint4*>(local_in + (size_t)row * hidden_size);
+            uint4* dst_v = reinterpret_cast<uint4*>(my_s + (size_t)row * hidden_size);
+#pragma unroll
+            for (int k = 0; k < VEC_ITERS; ++k) {
+                const int c = threadIdx.x + k * THREADS;
+                if (c < vec_cols) {
+                    st_global_wb_v4(dst_v + c, src_v[c]);
+                }
+            }
+        }
+    };
+
+    if (!dma_tx) {
+        tx_stage(0);
+    }
+
+    const uint4* pw_v = reinterpret_cast<const uint4*>(post_weight);
+    const uint4* nw_v = reinterpret_cast<const uint4*>(next_weight);
+
+    for (int stage = 0; stage < num_stages; ++stage) {
+        const int row_begin = stage * stage_rows;
+        int row_end = row_begin + stage_rows;
+        if (row_end > num_tokens) row_end = num_tokens;
+
+        uint32_t epoch = 0;
+        barrier_epoch_release(sig0, sig1, self_sg, rank, &epoch);
+
+        if (!dma_tx && stage + 1 < num_stages) {
+            tx_stage(stage + 1);
+        }
+
+        for (int row = row_begin + (int)blockIdx.x; row < row_end; row += (int)gridDim.x) {
+            const uint4* local_v = reinterpret_cast<const uint4*>(local_in + (size_t)row * hidden_size);
+            const uint4* peer_v = reinterpret_cast<const uint4*>(peer_s + (size_t)row * hidden_size);
+            uint4* ar_v = (ar_out != nullptr)
+                ? reinterpret_cast<uint4*>(ar_out + (size_t)row * hidden_size)
+                : nullptr;
+            uint4* res_v = reinterpret_cast<uint4*>(residual + (size_t)row * hidden_size);
+            uint4* out_v = (out != nullptr)
+                ? reinterpret_cast<uint4*>(out + (size_t)row * hidden_size)
+                : nullptr;
+            uint4* out_had64_v = (out_had64 != nullptr)
+                ? reinterpret_cast<uint4*>(out_had64 + (size_t)row * hidden_size)
+                : nullptr;
+            __nv_bfloat16* tap_row = (tap_dst_bf16 != nullptr)
+                ? (tap_dst_bf16 + (size_t)row * tap_row_stride + tap_col_offset)
+                : nullptr;
+
+            float v_reg[VEC_ITERS][8];
+            // Pass 1: deterministic TP=2 sum + post-sublayer RMS.
+            float sum_sq_post = 0.0f;
+#pragma unroll
+            for (int k = 0; k < VEC_ITERS; ++k) {
+                const int c = threadIdx.x + k * THREADS;
+                if (c < vec_cols) {
+                    const uint4 lv = local_v[c];
+                    const uint4 pv = peer_v[c];
+                    const __half* lh = reinterpret_cast<const __half*>(&lv);
+                    const __half* ph = reinterpret_cast<const __half*>(&pv);
+                    uint4 arv;
+                    __half* arh = reinterpret_cast<__half*>(&arv);
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const float lf = __half2float(lh[d]);
+                        const float pf = __half2float(ph[d]);
+                        const float ar_f = (rank == 0) ? (lf + pf) : (pf + lf);
+                        const __half ar_h = __float2half(ar_f);
+                        arh[d] = ar_h;
+                        const float xf = __half2float(ar_h);
+                        v_reg[k][d] = xf;
+                        sum_sq_post += xf * xf;
+                    }
+                    if (ar_v != nullptr) {
+                        ar_v[c] = arv;
+                    }
+                }
+            }
+            sum_sq_post = block_reduce_sum<THREADS>(sum_sq_post, s_warp);
+            const float inv_rms_post = rsqrtf(sum_sq_post / (float)hidden_size + post_eps);
+
+            // Pass 2: Gemma post-norm + residual add + optional BF16 tap + next pre-norm RMS.
+            float sum_sq_next = 0.0f;
+#pragma unroll
+            for (int k = 0; k < VEC_ITERS; ++k) {
+                const int c = threadIdx.x + k * THREADS;
+                if (c < vec_cols) {
+                    const uint4 pwv = __ldg(&pw_v[c]);
+                    const uint4 rv = res_v[c];
+                    const __half* pwh = reinterpret_cast<const __half*>(&pwv);
+                    const __half* rh = reinterpret_cast<const __half*>(&rv);
+                    uint4 sumv;
+                    __half* sh = reinterpret_cast<__half*>(&sumv);
+                    const int base_i = c << 3;
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const float pw = 1.0f + __half2float(pwh[d]);
+                        const __half normed_post_h = __float2half((v_reg[k][d] * inv_rms_post) * pw);
+                        const __half res_old = rh[d];
+                        const float v = __half2float(normed_post_h) + __half2float(res_old);
+                        sh[d] = __hadd(normed_post_h, res_old);
+                        if (tap_row != nullptr) {
+                            tap_row[base_i + d] = __float2bfloat16(v);
+                        }
+                        v_reg[k][d] = v;
+                        sum_sq_next += v * v;
+                    }
+                    res_v[c] = sumv;
+                }
+            }
+            sum_sq_next = block_reduce_sum<THREADS>(sum_sq_next, s_warp);
+            const float inv_rms_next = rsqrtf(sum_sq_next / (float)hidden_size + next_eps);
+
+            // Pass 3: next pre-norm + optional H_64 Hadamard rotation.
+#pragma unroll
+            for (int k = 0; k < VEC_ITERS; ++k) {
+                const int c = threadIdx.x + k * THREADS;
+                if (c < vec_cols) {
+                    const uint4 nwv = __ldg(&nw_v[c]);
+                    const __half* nwh = reinterpret_cast<const __half*>(&nwv);
+                    uint4 ov;
+                    __half* oh = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const float nw = (next_weight_bias != 0.0f)
+                            ? (next_weight_bias + __half2float(nwh[d]))
+                            : __half2float(nwh[d]);
+                        oh[d] = __float2half((v_reg[k][d] * inv_rms_next) * nw);
+                    }
+                    if (out_v != nullptr) {
+                        out_v[c] = ov;
+                    }
+                    if (out_had64_v != nullptr) {
+                        out_had64_v[c] = warp34::hadamard64_vec8_f16(ov, (int)threadIdx.x);
+                    }
+                }
+            }
+        }
+        if (dma_tx && !skip_trailing_barrier) {
+            barrier_epoch_release(sig0, sig1, self_sg, rank, &epoch);
+        }
+    }
+}
+
+inline void launch_tp2_all_reduce_sandwich_rms_norm_f16(
+    cudaStream_t stream,
+    int blocks,
+    const __half* local_in,
+    __half* ar_out,
+    __half* residual,
+    const __half* post_weight,
+    const __half* next_weight,
+    __half* out,
+    __half* out_had64,
+    __nv_bfloat16* tap_dst_bf16,
+    __half* stage0,
+    __half* stage1,
+    Signal* sig0,
+    Signal* sig1,
+    int rank_and_flags,
+    int num_tokens,
+    int hidden_size,
+    float post_eps,
+    float next_eps,
+    float next_weight_bias,
+    int tap_row_stride,
+    int tap_col_offset) {
+    if (hidden_size <= 2048) {
+        tp2_all_reduce_sandwich_rms_norm_f16_kernel<256, 1>
+            <<<blocks, 256, 0, stream>>>(
+                local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+                tap_dst_bf16, stage0, stage1, sig0, sig1, rank_and_flags, num_tokens,
+                hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    } else if (hidden_size <= 4096) {
+        tp2_all_reduce_sandwich_rms_norm_f16_kernel<512, 1>
+            <<<blocks, 512, 0, stream>>>(
+                local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+                tap_dst_bf16, stage0, stage1, sig0, sig1, rank_and_flags, num_tokens,
+                hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    } else {
+        tp2_all_reduce_sandwich_rms_norm_f16_kernel<512, 2>
+            <<<blocks, 512, 0, stream>>>(
+                local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+                tap_dst_bf16, stage0, stage1, sig0, sig1, rank_and_flags, num_tokens,
+                hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+}
+
 __global__ void __launch_bounds__(512, 1) tp2_all_reduce_bf16_kernel(
     const __nv_bfloat16* local_in,
     __nv_bfloat16* out,
@@ -2113,6 +2352,61 @@ extern "C" int warp34_tp2_all_reduce_residual_gemma_rms_norm_hadamard_f16(
     return (int)cudaGetLastError();
 }
 
+extern "C" int warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+    const warp34_exec* ex, const void* local_in, void* ar_out, void* residual,
+    const void* post_weight, const void* next_weight, void* out, void* out_had64,
+    void* tap_dst_bf16, void* stage0, void* stage1, void* sig0, void* sig1,
+    int rank, int num_tokens, int hidden_size, float post_eps, float next_eps,
+    float next_weight_bias, int tap_row_stride, int tap_col_offset) {
+    if (ex == nullptr || local_in == nullptr || residual == nullptr ||
+        post_weight == nullptr || next_weight == nullptr ||
+        (out == nullptr && out_had64 == nullptr) ||
+        stage0 == nullptr || stage1 == nullptr || sig0 == nullptr || sig1 == nullptr ||
+        (rank != 0 && rank != 1) || num_tokens < 0 || hidden_size <= 0 ||
+        hidden_size > 8192 || (hidden_size & 7) != 0 ||
+        (int64_t)num_tokens * hidden_size > INT32_MAX) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((((uintptr_t)local_in | (uintptr_t)stage0 | (uintptr_t)stage1 |
+          (uintptr_t)residual | (uintptr_t)post_weight | (uintptr_t)next_weight |
+          (uintptr_t)out | (uintptr_t)out_had64 | (uintptr_t)ar_out) & 15u) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (out_had64 != nullptr && (hidden_size & 63) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (tap_dst_bf16 != nullptr &&
+        (tap_col_offset < 0 || tap_row_stride < hidden_size ||
+         tap_col_offset > tap_row_stride - hidden_size)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0) return 0;
+    bool is_p2p = false;
+    cudaError_t p2p_err = warp34_comm::query_p2p_device_stage(stage0, &is_p2p);
+    if (p2p_err != cudaSuccess) return (int)p2p_err;
+    const size_t num_bytes = (size_t)num_tokens * (size_t)hidden_size * sizeof(__half);
+    if (!is_p2p && num_bytes >= warp34_comm::kDmaThresholdBytes) {
+        cudaError_t cpy_err = cudaMemcpyAsync(
+            (rank == 0) ? stage0 : stage1, local_in, num_bytes,
+            cudaMemcpyDefault, (cudaStream_t)ex->stream);
+        if (cpy_err != cudaSuccess) return (int)cpy_err;
+    }
+    int blocks = num_tokens;
+    const int cap = warp34_comm::tp2_comm_block_cap(is_p2p);
+    if (blocks > cap) blocks = cap;
+    const int rank_and_flags = rank | (is_p2p ? warp34_comm::kRankP2pFlag : 0);
+    warp34_comm::launch_tp2_all_reduce_sandwich_rms_norm_f16(
+        (cudaStream_t)ex->stream, blocks,
+        (const __half*)local_in, (__half*)ar_out, (__half*)residual,
+        (const __half*)post_weight, (const __half*)next_weight,
+        (__half*)out, (__half*)out_had64, (__nv_bfloat16*)tap_dst_bf16,
+        (__half*)stage0, (__half*)stage1,
+        (warp34_comm::Signal*)sig0, (warp34_comm::Signal*)sig1,
+        rank_and_flags, num_tokens, hidden_size, post_eps, next_eps,
+        next_weight_bias, tap_row_stride, tap_col_offset);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int warp34_tp2_all_reduce_residual_gemma_rms_norm_hadamard_pipelined_f16(
     const warp34_exec* ex, const void* local_in, void* ar_out, void* residual,
     const void* weight, void* out, void* out_had64, void* tap_dst_bf16,
@@ -2768,6 +3062,9 @@ extern "C" int warp34_tp2_warmup(void) {
     WARM((warp34_comm::tp2_all_reduce_residual_gemma_rms_norm_f16_kernel<256, 16>));
     WARM((warp34_comm::tp2_all_reduce_residual_gemma_rms_norm_f16_kernel<512, 10>));
     WARM((warp34_comm::tp2_all_reduce_residual_gemma_rms_norm_f16_kernel<512, 12>));
+    WARM((warp34_comm::tp2_all_reduce_sandwich_rms_norm_f16_kernel<256, 1>));
+    WARM((warp34_comm::tp2_all_reduce_sandwich_rms_norm_f16_kernel<512, 1>));
+    WARM((warp34_comm::tp2_all_reduce_sandwich_rms_norm_f16_kernel<512, 2>));
     WARM(warp34_comm::tp2_all_gather_top1_f32_i32_kernel);
     WARM(warp34_comm::tp2_gather_vocab_f16_kernel);
     WARM(warp34_comm::tp2_broadcast_i32_kernel);

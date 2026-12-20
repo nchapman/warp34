@@ -93,6 +93,14 @@ pub enum LinearProj {
         size_n: usize,
         size_k: usize,
     },
+    AffineInt4G256 {
+        b_q_weight_ptr: u64,
+        b_scales_ptr: u64,
+        bias_t_ptr: u64,
+        size_n: usize,
+        size_n_pad: usize,
+        size_k: usize,
+    },
     DenseF16 {
         weight_ptr: u64,
         size_n: usize,
@@ -111,6 +119,7 @@ impl LinearProj {
             | Self::MarlinW4A16Zp { size_n, .. }
             | Self::MarlinW8A16 { size_n, .. }
             | Self::Ternary5Trit { size_n, .. }
+            | Self::AffineInt4G256 { size_n, .. }
             | Self::DenseF16 { size_n, .. } => *size_n,
         }
     }
@@ -124,6 +133,7 @@ impl LinearProj {
             | Self::MarlinW4A16Zp { size_k, .. }
             | Self::MarlinW8A16 { size_k, .. }
             | Self::Ternary5Trit { size_k, .. }
+            | Self::AffineInt4G256 { size_k, .. }
             | Self::DenseF16 { size_k, .. } => *size_k,
         }
     }
@@ -180,6 +190,11 @@ impl LinearProj {
                 (size_n * size_k) + (size_n * num_groups * 2)
             }
             Self::Ternary5Trit { size_n, size_k, .. } => size_n * (size_k / 128) * 28,
+            Self::AffineInt4G256 { size_n, size_k, .. } => {
+                (size_n * size_k / 2)
+                    + (size_n * (size_k / 128) * 2)
+                    + (size_n * (size_k / 256) * 2)
+            }
             Self::DenseF16 { size_n, size_k, .. } => size_n * size_k * 2,
         }
     }
@@ -192,7 +207,9 @@ impl LinearProj {
     #[inline]
     pub fn can_fork_on_aux_stream(&self) -> bool {
         match *self {
-            Self::Hadamard { .. } | Self::Ternary5Trit { .. } => false,
+            Self::Hadamard { .. } | Self::Ternary5Trit { .. } | Self::AffineInt4G256 { .. } => {
+                false
+            }
             Self::WithLora {
                 ref inner,
                 ref lora,
@@ -461,6 +478,74 @@ impl LinearProj {
                 },
                 "warp34_marlin_gemm_f16u8",
             ),
+            Self::AffineInt4G256 {
+                b_q_weight_ptr,
+                b_scales_ptr,
+                bias_t_ptr,
+                size_n,
+                size_n_pad,
+                size_k,
+            } => {
+                let sums_bytes = (m.saturating_mul(size_k / 256).saturating_mul(4) + 255) & !255;
+                let pad_out_bytes = if size_n_pad != size_n {
+                    (m.saturating_mul(size_n_pad).saturating_mul(2) + 255) & !255
+                } else {
+                    0
+                };
+                let needed = sums_bytes.saturating_add(pad_out_bytes);
+                if ex.scratch_ptr == 0 || ex.scratch_size < needed {
+                    return Err(loader_err(
+                        "AffineInt4G256 forward requires ex.scratch_ptr workspace",
+                    ));
+                }
+                let sums_ws = ex.scratch_ptr;
+                let marlin_out = if size_n_pad != size_n {
+                    ex.scratch_ptr + sums_bytes as u64
+                } else {
+                    out_ptr
+                };
+                check_rc(
+                    // SAFETY: `b_q_weight_ptr` and `b_scales_ptr` are valid Marlin U4B8
+                    // (group_size=128, group_blocks=8) buffers repacked from affine-int4-g256
+                    // with `size_n_pad` (multiple of 64) rows.
+                    unsafe {
+                        ffi::warp34_marlin_gemm_f16u4(
+                            ex,
+                            x_ptr as *const c_void,
+                            b_q_weight_ptr as *const c_void,
+                            b_scales_ptr as *const c_void,
+                            marlin_out as *mut c_void,
+                            marlin_ws_ptr as *mut i32,
+                            m as i64,
+                            size_n_pad as i64,
+                            size_k as i64,
+                            marlin_ws_ints as i64,
+                            8,
+                        )
+                    },
+                    "warp34_marlin_gemm_f16u4(affine_int4_g256)",
+                )?;
+                check_rc(
+                    // SAFETY: `bias_t_ptr` holds `[size_k/256, size_n]` FP16 group-offset
+                    // corrections `(offset + 8) * scale`; `sums_ws` holds `m * (k/256)` f32s;
+                    // `marlin_out` holds `[m, size_n_pad]` FP16s and `out_ptr` holds `[m, size_n]`.
+                    unsafe {
+                        ffi::warp34_affine_int4_g256_add_bias_f16(
+                            ex,
+                            x_ptr as *const c_void,
+                            bias_t_ptr as *const c_void,
+                            sums_ws as *mut c_void,
+                            marlin_out as *const c_void,
+                            out_ptr as *mut c_void,
+                            m as i64,
+                            size_n as i64,
+                            size_n_pad as i64,
+                            size_k as i64,
+                        )
+                    },
+                    "warp34_affine_int4_g256_add_bias_f16",
+                )
+            }
             Self::Ternary5Trit {
                 packed_ptr,
                 size_n,
@@ -702,6 +787,13 @@ pub(crate) enum RawLinearHost {
         n: usize,
         k: usize,
     },
+    AffineInt4G256 {
+        packed: Vec<u8>,
+        scales: Vec<u16>,
+        offsets: Vec<u16>,
+        n: usize,
+        k: usize,
+    },
     DenseF16 {
         weight: Vec<u16>,
         n: usize,
@@ -761,6 +853,7 @@ impl RawLinearHost {
             | Self::U4ZpNMajor { n, k, .. }
             | Self::U8B128NMajor { n, k, .. }
             | Self::Ternary5Trit { n, k, .. }
+            | Self::AffineInt4G256 { n, k, .. }
             | Self::DenseF16 { n, k, .. } => (*n, *k),
         }
     }
@@ -851,6 +944,52 @@ impl RawLinearHost {
             } => dequant_u8b128_n_major_to_f16(packed, scales, *n, *k, *group_size),
             Self::Ternary5Trit { packed_gpu, n, k } => {
                 crate::loader::dequant_5trit_gpu_to_f16(packed_gpu, *n, *k)
+            }
+            Self::AffineInt4G256 {
+                packed,
+                scales,
+                offsets,
+                n,
+                k,
+            } => {
+                let n = *n;
+                let k = *k;
+                let packed_row = k / 2;
+                let groups = k / 256;
+                let mut out = vec![0u16; n * k];
+                let threads = std::thread::available_parallelism()
+                    .map_or(4, std::num::NonZero::get)
+                    .clamp(1, 16);
+                let rows_per_chunk = n.div_ceil(threads).max(1);
+                std::thread::scope(|scope| {
+                    for (ci, chunk) in out.chunks_mut(rows_per_chunk * k).enumerate() {
+                        let r0 = ci * rows_per_chunk;
+                        scope.spawn(move || {
+                            for (dr, dst) in chunk.chunks_exact_mut(k).enumerate() {
+                                let row = r0 + dr;
+                                let p = &packed[row * packed_row..(row + 1) * packed_row];
+                                let s = &scales[row * groups..(row + 1) * groups];
+                                let o = &offsets[row * groups..(row + 1) * groups];
+                                for g in 0..groups {
+                                    let sc = crate::cuda::f16_to_f32(s[g]);
+                                    let off = crate::cuda::f16_to_f32(o[g]);
+                                    let p_base = g * 128;
+                                    let d_base = g * 256;
+                                    for j in 0..128 {
+                                        let byte = p[p_base + j];
+                                        let q0 = (byte & 0x0F) as f32;
+                                        let q1 = (byte >> 4) as f32;
+                                        dst[d_base + 2 * j] =
+                                            crate::cuda::f32_to_f16((q0 + off) * sc);
+                                        dst[d_base + 2 * j + 1] =
+                                            crate::cuda::f32_to_f16((q1 + off) * sc);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                out
             }
         }
     }
@@ -994,6 +1133,86 @@ impl RawLinearHost {
                 },
                 full_n,
             ));
+        }
+
+        // Fast path 0.5: Muse affine-int4-g256-v1 (`*.weight_packed` U8 + `*.weight_scale` F16 + `*.weight_offset` F16).
+        let packed_key = format!("{base_prefix}.weight_packed");
+        if !has_unquantized_weight
+            && let Some(real_packed) = archive.resolve_name(&packed_key)
+            && let Some(offset_key) = archive.resolve_name(&format!("{base_prefix}.weight_offset"))
+            && let Some(scale_key) = archive.resolve_name(&format!("{base_prefix}.weight_scale"))
+        {
+            let p_info = archive
+                .tensor_info(&real_packed)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{real_packed}') failed: {e}")))?;
+            let s_info = archive
+                .tensor_info(&scale_key)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{scale_key}') failed: {e}")))?;
+            let o_info = archive
+                .tensor_info(&offset_key)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{offset_key}') failed: {e}")))?;
+            if p_info.dtype == "U8"
+                && p_info.shape.len() == 2
+                && s_info.shape.len() == 2
+                && o_info.shape == s_info.shape
+            {
+                let full_n = p_info.shape[0];
+                let k = p_info.shape[1] * 2;
+                let groups = k / 256;
+                if !k.is_multiple_of(256) || s_info.shape[0] != full_n || s_info.shape[1] != groups
+                {
+                    return Err(loader_err_msg(format!(
+                        "invalid affine-int4-g256 shapes for '{base_prefix}': packed={:?} scale={:?} offset={:?}",
+                        p_info.shape, s_info.shape, o_info.shape
+                    )));
+                }
+                if row_end > full_n {
+                    return Err(loader_err_msg(format!(
+                        "affine-int4-g256 row shard [{row_start}..{row_end}) exceeds N={full_n} on '{real_packed}'"
+                    )));
+                }
+                let out_n = row_end - row_start;
+                let packed_len = out_n * (k / 2);
+                let scale_len = out_n * groups;
+                let packed = archive
+                    .read_u8_subslice(&real_packed, row_start * (k / 2), packed_len)
+                    .map_err(|e| {
+                        loader_err_msg(format!("read_u8_subslice('{real_packed}') failed: {e}"))
+                    })?;
+                let scales = archive
+                    .read_f16_bits_subslice(&scale_key, row_start * groups, scale_len)
+                    .map_err(|e| {
+                        loader_err_msg(format!("read_f16_bits_subslice('{scale_key}') failed: {e}"))
+                    })?;
+                let offsets = archive
+                    .read_f16_bits_subslice(&offset_key, row_start * groups, scale_len)
+                    .map_err(|e| {
+                        loader_err_msg(format!(
+                            "read_f16_bits_subslice('{offset_key}') failed: {e}"
+                        ))
+                    })?;
+                if packed.len() != packed_len
+                    || scales.len() != scale_len
+                    || offsets.len() != scale_len
+                {
+                    return Err(loader_err_msg(format!(
+                        "affine-int4-g256 payload length mismatch on '{base_prefix}': packed={} (expected {packed_len}), scales={} offsets={} (expected {scale_len})",
+                        packed.len(),
+                        scales.len(),
+                        offsets.len()
+                    )));
+                }
+                return Ok((
+                    Self::AffineInt4G256 {
+                        packed,
+                        scales,
+                        offsets,
+                        n: out_n,
+                        k,
+                    },
+                    full_n,
+                ));
+            }
         }
 
         // Fast path A: compressed-tensors row-major `weight_packed` + `weight_scale` without g_idx.
@@ -1341,6 +1560,68 @@ impl RawLinearHost {
             let packed_gpu =
                 crate::loader::repack_5trit_n_major_to_gpu(&packed_bytes, &scales, n, k);
             return Ok(Self::Ternary5Trit { packed_gpu, n, k });
+        }
+
+        // 0.5. Muse affine-int4-g256-v1 (`*.weight_packed` U8 + `*.weight_scale` F16 + `*.weight_offset` F16).
+        let packed_key = format!("{base_prefix}.weight_packed");
+        if !has_unquantized_weight
+            && let Some(real_packed) = archive.resolve_name(&packed_key)
+            && let Some(offset_key) = archive.resolve_name(&format!("{base_prefix}.weight_offset"))
+            && let Some(scale_key) = archive.resolve_name(&format!("{base_prefix}.weight_scale"))
+        {
+            let p_info = archive
+                .tensor_info(&real_packed)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{real_packed}') failed: {e}")))?;
+            let s_info = archive
+                .tensor_info(&scale_key)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{scale_key}') failed: {e}")))?;
+            let o_info = archive
+                .tensor_info(&offset_key)
+                .map_err(|e| loader_err_msg(format!("tensor_info('{offset_key}') failed: {e}")))?;
+            if p_info.dtype == "U8"
+                && p_info.shape.len() == 2
+                && s_info.shape.len() == 2
+                && o_info.shape == s_info.shape
+            {
+                let n = p_info.shape[0];
+                let k = p_info.shape[1] * 2;
+                let groups = k / 256;
+                if !k.is_multiple_of(256) || s_info.shape[0] != n || s_info.shape[1] != groups {
+                    return Err(loader_err_msg(format!(
+                        "invalid affine-int4-g256 shapes for '{base_prefix}': packed={:?} scale={:?} offset={:?}",
+                        p_info.shape, s_info.shape, o_info.shape
+                    )));
+                }
+                let packed_len = n * (k / 2);
+                let scale_len = n * groups;
+                let packed = archive.read_bytes(&real_packed).map_err(|e| {
+                    loader_err_msg(format!("read_bytes('{real_packed}') failed: {e}"))
+                })?;
+                let scales = archive.read_f16_bits(&scale_key).map_err(|e| {
+                    loader_err_msg(format!("read_f16_bits('{scale_key}') failed: {e}"))
+                })?;
+                let offsets = archive.read_f16_bits(&offset_key).map_err(|e| {
+                    loader_err_msg(format!("read_f16_bits('{offset_key}') failed: {e}"))
+                })?;
+                if packed.len() != packed_len
+                    || scales.len() != scale_len
+                    || offsets.len() != scale_len
+                {
+                    return Err(loader_err_msg(format!(
+                        "affine-int4-g256 payload length mismatch on '{base_prefix}': packed={} (expected {packed_len}), scales={} offsets={} (expected {scale_len})",
+                        packed.len(),
+                        scales.len(),
+                        offsets.len()
+                    )));
+                }
+                return Ok(Self::AffineInt4G256 {
+                    packed,
+                    scales,
+                    offsets,
+                    n,
+                    k,
+                });
+            }
         }
 
         // 1. compressed-tensors pack-quantized (`*.weight_packed` + `*.weight_scale` [+ `*.weight_zero_point`])
@@ -1898,6 +2179,23 @@ impl RawLinearHost {
                 block_size: *block_size,
                 pre_signs: pre_signs.clone(),
             },
+            Self::AffineInt4G256 {
+                packed,
+                scales,
+                offsets,
+                k,
+                ..
+            } => {
+                let pr = k / 2;
+                let gr = k / 256;
+                Self::AffineInt4G256 {
+                    packed: packed[row_start * pr..row_end * pr].to_vec(),
+                    scales: scales[row_start * gr..row_end * gr].to_vec(),
+                    offsets: offsets[row_start * gr..row_end * gr].to_vec(),
+                    n: out_n,
+                    k: *k,
+                }
+            }
             Self::Ternary5Trit { packed_gpu, k, .. } => {
                 if row_start.is_multiple_of(8) && row_end.is_multiple_of(8) {
                     let groups = k / 128;
@@ -2039,6 +2337,18 @@ impl RawLinearHost {
                     .as_ref()
                     .map(|s| std::sync::Arc::from(&s[col_start..col_end])),
             },
+            Self::AffineInt4G256 { n, k, .. } => {
+                let dense = self.to_f16_vec();
+                let col_major: Vec<u16> = dense
+                    .chunks_exact(*k)
+                    .flat_map(|row| row[col_start..col_end].iter().copied())
+                    .collect();
+                Self::DenseF16 {
+                    weight: col_major,
+                    n: *n,
+                    k: out_k,
+                }
+            }
             Self::Ternary5Trit { packed_gpu, n, k } => {
                 if !col_start.is_multiple_of(128) || !out_k.is_multiple_of(128) {
                     let dense = self.to_f16_vec();
@@ -2793,6 +3103,60 @@ impl RawLinearHost {
                 stream,
                 staging,
             ),
+            Self::AffineInt4G256 {
+                packed,
+                scales,
+                offsets,
+                n,
+                k,
+            } => {
+                // Exact algebraic split: (q + offset) * scale = (q - 8) * scale + (offset + 8) * scale.
+                // Repack (q - 8) * scale into Marlin W4A16 (group_size=128, duplicating each
+                // g256 scale twice) for full Tensor Core throughput across all M, padding N up
+                // to a multiple of MARLIN_TILE_N (64) when TP sharding yields a non-64-aligned N
+                // (e.g. Muse Glimmer 202,048 / 2 = 101,024 -> 101,056), plus a coalesced
+                // `[k/256, n]` FP16 group-bias correction table.
+                let n_pad = (*n).div_ceil(MARLIN_TILE_N) * MARLIN_TILE_N;
+                let words_per_row = *k / 8;
+                let mut packed_u32 = Vec::with_capacity(n_pad * words_per_row);
+                packed_u32.extend(
+                    packed
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| u32::from_le_bytes(c)),
+                );
+                packed_u32.resize(n_pad * words_per_row, 0x8888_8888u32);
+                let groups256 = *k / 256;
+                let mut scales_g128 = Vec::with_capacity(n_pad * groups256 * 2);
+                for &s in scales {
+                    scales_g128.push(s);
+                    scales_g128.push(s);
+                }
+                scales_g128.resize(n_pad * groups256 * 2, 0u16);
+                let b_q_weight_ptr =
+                    Self::repack_with_staging(&packed_u32, n_pad, *k, 4, arena, stream, staging)?;
+                let perm_scales = marlin_permute_scales_from_n_major(&scales_g128, *k, n_pad, 128);
+                let b_scales_ptr = staging.upload_slice(arena, &perm_scales, stream)?;
+                let mut bias_t = vec![0u16; groups256 * *n];
+                for row in 0..*n {
+                    for g in 0..groups256 {
+                        let idx = row * groups256 + g;
+                        let s = crate::cuda::f16_to_f32(scales[idx]);
+                        let o = crate::cuda::f16_to_f32(offsets[idx]);
+                        bias_t[g * *n + row] = crate::cuda::f32_to_f16((o + 8.0) * s);
+                    }
+                }
+                let bias_t_ptr = staging.upload_slice(arena, &bias_t, stream)?;
+                Ok(LinearProj::AffineInt4G256 {
+                    b_q_weight_ptr,
+                    b_scales_ptr,
+                    bias_t_ptr,
+                    size_n: *n,
+                    size_n_pad: n_pad,
+                    size_k: *k,
+                })
+            }
             Self::Ternary5Trit { packed_gpu, n, k } => {
                 let packed_ptr = staging.upload_slice(arena, packed_gpu, stream)?;
                 Ok(LinearProj::Ternary5Trit {

@@ -158,6 +158,45 @@ fn shards_and_fused_rows_preserve_transform_contract() {
 }
 
 #[test]
+fn affine_int4_g256_dequant_and_row_slice_parity() {
+    let (an, ak) = (96usize, 512usize);
+    let ag = ak / 256;
+    let packed_a: Vec<u8> = (0..an * (ak / 2))
+        .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+        .collect();
+    let scales_a: Vec<u16> = (0..an * ag)
+        .map(|i| f32_to_f16(0.05 + ((i % 13) as f32) * 0.01))
+        .collect();
+    let offsets_a: Vec<u16> = (0..an * ag)
+        .map(|i| f32_to_f16(-7.5 + ((i % 5) as f32) * 0.25))
+        .collect();
+    let raw_affine = RawLinearHost::AffineInt4G256 {
+        packed: packed_a.clone(),
+        scales: scales_a.clone(),
+        offsets: offsets_a.clone(),
+        n: an,
+        k: ak,
+    };
+    let full_affine = raw_affine.to_f16_vec();
+    for r in 0..an {
+        for g in 0..ag {
+            let sc = crate::cuda::f16_to_f32(scales_a[r * ag + g]);
+            let off = crate::cuda::f16_to_f32(offsets_a[r * ag + g]);
+            for j in 0..128 {
+                let b = packed_a[r * (ak / 2) + g * 128 + j];
+                let e0 = f32_to_f16((((b & 0xF) as f32) + off) * sc);
+                let e1 = f32_to_f16((((b >> 4) as f32) + off) * sc);
+                assert_eq!(full_affine[r * ak + g * 256 + 2 * j], e0);
+                assert_eq!(full_affine[r * ak + g * 256 + 2 * j + 1], e1);
+            }
+        }
+    }
+    let sliced = raw_affine.slice_rows(16, 80);
+    assert_eq!(sliced.dims(), (64, ak));
+    assert_eq!(sliced.to_f16_vec(), &full_affine[16 * ak..80 * ak]);
+}
+
+#[test]
 fn load_with_transform_resolves_archive_names_and_rejects_mismatches() {
     let cfg_json = serde_json::json!({
         "model_type": "qwen3_5_text",

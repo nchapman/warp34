@@ -50,6 +50,7 @@ impl RawLinearHost {
                 n, k, group_size, ..
             } => (*n, *k, *group_size),
             Self::Ternary5Trit { n, k, .. } => (*n, *k, 128),
+            Self::AffineInt4G256 { n, k, .. } => (*n, *k, 256),
             _ => {
                 return Err(loader_err_msg(format!(
                     "HGPTQ requires symmetric packed W2/W4/5-Trit weights: {name}"
@@ -135,6 +136,7 @@ impl RawLinearHost {
             LinearProj::MarlinW2A16 { .. }
                 | LinearProj::MarlinW4A16 { .. }
                 | LinearProj::Ternary5Trit { .. }
+                | LinearProj::AffineInt4G256 { .. }
         ) {
             return Err(loader_err(
                 "HGPTQ must remain native W2/W4/5-Trit after upload",
@@ -339,6 +341,20 @@ impl LinearProj {
                     .checked_add(trit5_prefill_bytes(inner)?)
             }
             Self::Ternary5Trit { .. } => trit5_prefill_bytes(self),
+            Self::AffineInt4G256 {
+                size_n,
+                size_n_pad,
+                size_k,
+                ..
+            } => {
+                let sums = align_up_scratch(rows.checked_mul(*size_k / 256)?.checked_mul(4)?)?;
+                let pad_out = if *size_n_pad != *size_n {
+                    align_up_scratch(rows.checked_mul(*size_n_pad)?.checked_mul(2)?)?
+                } else {
+                    0
+                };
+                sums.checked_add(pad_out)
+            }
             _ => Some(0),
         }
     }

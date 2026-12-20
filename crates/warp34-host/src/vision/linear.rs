@@ -157,7 +157,9 @@ fn repack_bytes(raw: &RawLinearHost) -> Result<usize> {
             (*n, *k, 2)
         }
         RawLinearHost::U8B128NMajor { n, k, .. } => (*n, *k, 1),
-        RawLinearHost::DenseF16 { .. } | RawLinearHost::Ternary5Trit { .. } => return Ok(0),
+        RawLinearHost::DenseF16 { .. }
+        | RawLinearHost::Ternary5Trit { .. }
+        | RawLinearHost::AffineInt4G256 { .. } => return Ok(0),
     };
     n.checked_add(MARLIN_TILE_N - 1)
         .map(|v| v / MARLIN_TILE_N * MARLIN_TILE_N)

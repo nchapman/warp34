@@ -172,6 +172,130 @@ __global__ void gemma_rms_norm_vec8_f16_kernel(
     }
 }
 
+template <int VEC_ITERS>
+__global__ void fused_sandwich_add_rms_norm_vec8_f16_kernel(
+    const __half* __restrict__ x,
+    __half* __restrict__ residual,
+    const __half* __restrict__ post_weight,
+    const __half* __restrict__ next_weight,
+    __half* __restrict__ out,
+    __half* __restrict__ out_had64,
+    __nv_bfloat16* __restrict__ tap_dst_bf16,
+    const uint8_t* __restrict__ valid_token_mask,
+    int hidden_size,
+    float post_eps,
+    float next_eps,
+    float next_weight_bias,
+    int tap_row_stride,
+    int tap_col_offset) {
+    const int row = blockIdx.x;
+    const int vec_cols = hidden_size >> 3;
+    uint4* out_v = (out != nullptr)
+        ? reinterpret_cast<uint4*>(out + (size_t)row * hidden_size)
+        : nullptr;
+    uint4* out_had64_v = (out_had64 != nullptr)
+        ? reinterpret_cast<uint4*>(out_had64 + (size_t)row * hidden_size)
+        : nullptr;
+    if (valid_token_mask != nullptr && valid_token_mask[row] == 0) {
+        for (int vi = (int)threadIdx.x; vi < vec_cols; vi += (int)blockDim.x) {
+            if (out_v != nullptr) out_v[vi] = make_uint4(0u, 0u, 0u, 0u);
+            if (out_had64_v != nullptr) out_had64_v[vi] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+    const uint4* x_v = reinterpret_cast<const uint4*>(x + (size_t)row * hidden_size);
+    uint4* res_v = reinterpret_cast<uint4*>(residual + (size_t)row * hidden_size);
+    uint4* tap_v = (tap_dst_bf16 != nullptr)
+        ? reinterpret_cast<uint4*>(tap_dst_bf16 + (size_t)row * tap_row_stride + tap_col_offset)
+        : nullptr;
+    const uint4* pw_v = reinterpret_cast<const uint4*>(post_weight);
+    const uint4* nw_v = reinterpret_cast<const uint4*>(next_weight);
+
+    __shared__ float s_warp[32];
+    float reg_v8[VEC_ITERS][8];
+
+    // Pass 1: load x into registers and compute post-sublayer RMS.
+    float sum_sq_post = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VEC_ITERS; ++k) {
+        const int vi = (int)threadIdx.x + k * (int)blockDim.x;
+        if (vi < vec_cols) {
+            const uint4 xv = __ldg(&x_v[vi]);
+            const __half* xh = reinterpret_cast<const __half*>(&xv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float xf = __half2float(xh[j]);
+                reg_v8[k][j] = xf;
+                sum_sq_post += xf * xf;
+            }
+        }
+    }
+    sum_sq_post = block_reduce_sum(sum_sq_post, s_warp);
+    const float inv_rms_post = rsqrtf(sum_sq_post / (float)hidden_size + post_eps);
+
+    // Pass 2: apply Gemma post-norm (rounding to FP16 to match unfused), add into residual,
+    // export optional BF16 tap, and accumulate pre-norm RMS of the updated residual.
+    float sum_sq_next = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VEC_ITERS; ++k) {
+        const int vi = (int)threadIdx.x + k * (int)blockDim.x;
+        if (vi < vec_cols) {
+            const uint4 pwv = __ldg(&pw_v[vi]);
+            const uint4 rv = res_v[vi];
+            uint4 sv;
+            const __half* pwh = reinterpret_cast<const __half*>(&pwv);
+            const __half* rh = reinterpret_cast<const __half*>(&rv);
+            __half* sh = reinterpret_cast<__half*>(&sv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float pw = 1.0f + __half2float(pwh[j]);
+                const __half normed_post_h = __float2half((reg_v8[k][j] * inv_rms_post) * pw);
+                sh[j] = __hadd(normed_post_h, rh[j]);
+                const float vf = __half2float(normed_post_h) + __half2float(rh[j]);
+                reg_v8[k][j] = vf;
+                sum_sq_next += vf * vf;
+            }
+            res_v[vi] = sv;
+            if (tap_v != nullptr) {
+                uint4 tv;
+                __nv_bfloat16* tbh = reinterpret_cast<__nv_bfloat16*>(&tv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    tbh[j] = __float2bfloat16(reg_v8[k][j]);
+                }
+                tap_v[vi] = tv;
+            }
+        }
+    }
+    sum_sq_next = block_reduce_sum(sum_sq_next, s_warp);
+    const float inv_rms_next = rsqrtf(sum_sq_next / (float)hidden_size + next_eps);
+
+    // Pass 3: apply next pre-norm + optional H_64 Hadamard rotation.
+#pragma unroll
+    for (int k = 0; k < VEC_ITERS; ++k) {
+        const int vi = (int)threadIdx.x + k * (int)blockDim.x;
+        if (vi < vec_cols) {
+            const uint4 nwv = __ldg(&nw_v[vi]);
+            const __half* nwh = reinterpret_cast<const __half*>(&nwv);
+            uint4 ov;
+            __half* oh = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float nw = (next_weight_bias != 0.0f)
+                    ? (next_weight_bias + __half2float(nwh[j]))
+                    : __half2float(nwh[j]);
+                oh[j] = __float2half((reg_v8[k][j] * inv_rms_next) * nw);
+            }
+            if (out_v != nullptr) {
+                out_v[vi] = ov;
+            }
+            if (out_had64_v != nullptr) {
+                out_had64_v[vi] = hadamard64_vec8_f16(ov, (int)threadIdx.x);
+            }
+        }
+    }
+}
+
 template <int MAX_ITERS>
 __global__ void gemma_rms_norm_f16_kernel(
     const __half* __restrict__ x,
@@ -1443,6 +1567,62 @@ extern "C" int warp34_fused_add_rms_norm_f16(const warp34_exec* ex, const void* 
     return launch_fused_add_rms_norm_tap_hadamard_f16(
         ex, x, residual, weight, out, nullptr, nullptr, valid_token_mask,
         num_tokens, hidden_size, eps, 0, 0, 0.0f);
+}
+
+extern "C" int warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16(
+    const warp34_exec* ex,
+    const void* x,
+    void* residual,
+    const void* post_weight,
+    const void* next_weight,
+    void* out,
+    void* out_had64,
+    void* tap_dst_bf16,
+    const uint8_t* valid_token_mask,
+    int num_tokens,
+    int hidden_size,
+    float post_eps,
+    float next_eps,
+    float next_weight_bias,
+    int tap_row_stride,
+    int tap_col_offset) {
+    if (ex == nullptr || x == nullptr || residual == nullptr ||
+        post_weight == nullptr || next_weight == nullptr ||
+        (out == nullptr && out_had64 == nullptr)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens <= 0 || hidden_size <= 0) return 0;
+    if (hidden_size > 8192) return (int)cudaErrorInvalidValue;
+    if (out_had64 != nullptr && (hidden_size & 63) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (tap_dst_bf16 != nullptr && (tap_col_offset < 0 || tap_row_stride < tap_col_offset + hidden_size)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const bool vec8_ok =
+        ((hidden_size & 7) == 0) &&
+        ((tap_dst_bf16 == nullptr) || (((tap_row_stride | tap_col_offset) & 7) == 0)) &&
+        ((((uintptr_t)x | (uintptr_t)residual | (uintptr_t)tap_dst_bf16 |
+           (uintptr_t)post_weight | (uintptr_t)next_weight |
+           (uintptr_t)out | (uintptr_t)out_had64) & 15u) == 0u);
+    if (!vec8_ok) return (int)cudaErrorInvalidValue;
+    if (hidden_size <= 2048) {
+        warp34::fused_sandwich_add_rms_norm_vec8_f16_kernel<1><<<num_tokens, 256, 0, (cudaStream_t)ex->stream>>>(
+            (const __half*)x, (__half*)residual, (const __half*)post_weight, (const __half*)next_weight,
+            (__half*)out, (__half*)out_had64, (__nv_bfloat16*)tap_dst_bf16, valid_token_mask,
+            hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    } else if (hidden_size <= 4096) {
+        warp34::fused_sandwich_add_rms_norm_vec8_f16_kernel<1><<<num_tokens, 512, 0, (cudaStream_t)ex->stream>>>(
+            (const __half*)x, (__half*)residual, (const __half*)post_weight, (const __half*)next_weight,
+            (__half*)out, (__half*)out_had64, (__nv_bfloat16*)tap_dst_bf16, valid_token_mask,
+            hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    } else {
+        warp34::fused_sandwich_add_rms_norm_vec8_f16_kernel<2><<<num_tokens, 512, 0, (cudaStream_t)ex->stream>>>(
+            (const __half*)x, (__half*)residual, (const __half*)post_weight, (const __half*)next_weight,
+            (__half*)out, (__half*)out_had64, (__nv_bfloat16*)tap_dst_bf16, valid_token_mask,
+            hidden_size, post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+    return (int)cudaGetLastError();
 }
 
 extern "C" int warp34_rms_norm_gated_silu_strided_f16(

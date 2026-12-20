@@ -3469,18 +3469,34 @@ impl DFlash2Rank {
             },
             "DFlash shared head cast",
         )?;
-        t.lm_head
+        let lm_head = t
+            .lm_head
             .as_ref()
-            .ok_or_else(|| loader_err("target checkpoint has no lm_head"))?
-            .forward(
-                &ex,
-                &t.cublas,
-                t.marlin_ws.addr(),
-                t.marlin_ws.len_bytes / 4,
-                head_input,
-                logits,
-                m - 1,
-            )?;
+            .ok_or_else(|| loader_err("target checkpoint has no lm_head"))?;
+        let lm_scratch_bytes = lm_head
+            .input_transform_workspace_bytes(m - 1)
+            .ok_or_else(|| loader_err("DFlash lm_head scratch byte calculation overflow"))?;
+        let (t_ws_ptr, t_ws_bytes) = t.scratch_arena.remaining_workspace();
+        let lm_ex = if lm_scratch_bytes == 0 {
+            ex
+        } else if t_ws_ptr != 0 && lm_scratch_bytes <= t_ws_bytes {
+            t.stream.exec(t_ws_ptr, t_ws_bytes)
+        } else {
+            let lm_scratch = self
+                .graph_io
+                .forward_arena
+                .alloc_aligned(lm_scratch_bytes)?;
+            t.stream.exec(lm_scratch, lm_scratch_bytes)
+        };
+        lm_head.forward(
+            &lm_ex,
+            &t.cublas,
+            t.marlin_ws.addr(),
+            t.marlin_ws.len_bytes / 4,
+            head_input,
+            logits,
+            m - 1,
+        )?;
         let topk_elems = (m - 1) * self.cfg.top_k;
         let num_splits = (256 / self.cfg.top_k).clamp(1, 16);
         let split_ids_ws = self
@@ -3644,6 +3660,19 @@ impl DFlash2Rank {
         } else {
             0
         };
+        let Some(lm_scratch_bytes) = t
+            .lm_head
+            .as_ref()
+            .map_or(Some(0), |lm| lm.input_transform_workspace_bytes(total_k))
+        else {
+            return false;
+        };
+        let (t_ws_ptr, t_ws_bytes) = t.scratch_arena.remaining_workspace();
+        let lm_arena_bytes = if t_ws_ptr != 0 && lm_scratch_bytes <= t_ws_bytes {
+            0
+        } else {
+            lm_scratch_bytes
+        };
         let est_bytes = total_m * h * 2 * 5
             + conv_coeff_bytes
             + total_m * (q + 2 * kv) * 2
@@ -3653,6 +3682,7 @@ impl DFlash2Rank {
             + total_m * h.max(q).max(i) * 2
             + total_k * h * 2 * 2
             + attn_split_ws_bytes
+            + lm_arena_bytes
             + topk_elems * num_splits * 8
             + 64 * 1024;
         est_bytes <= DFLASH2_FORWARD_GRAPH_ARENA_BYTES
@@ -4127,18 +4157,36 @@ impl DFlash2Rank {
             },
             "DFlash batched shared head cast",
         )?;
-        t.lm_head
+        let lm_head = t
+            .lm_head
             .as_ref()
-            .ok_or_else(|| loader_err("target checkpoint has no lm_head"))?
-            .forward(
-                &ex,
-                &t.cublas,
-                t.marlin_ws.addr(),
-                t.marlin_ws.len_bytes / 4,
-                head_input,
-                logits,
-                total_k,
-            )?;
+            .ok_or_else(|| loader_err("target checkpoint has no lm_head"))?;
+        let lm_scratch_bytes = lm_head
+            .input_transform_workspace_bytes(total_k)
+            .ok_or_else(|| {
+                loader_err("DFlash batched lm_head scratch byte calculation overflow")
+            })?;
+        let (t_ws_ptr, t_ws_bytes) = t.scratch_arena.remaining_workspace();
+        let lm_ex = if lm_scratch_bytes == 0 {
+            ex
+        } else if t_ws_ptr != 0 && lm_scratch_bytes <= t_ws_bytes {
+            t.stream.exec(t_ws_ptr, t_ws_bytes)
+        } else {
+            let lm_scratch = self
+                .graph_io
+                .forward_arena
+                .alloc_aligned(lm_scratch_bytes)?;
+            t.stream.exec(lm_scratch, lm_scratch_bytes)
+        };
+        lm_head.forward(
+            &lm_ex,
+            &t.cublas,
+            t.marlin_ws.addr(),
+            t.marlin_ws.len_bytes / 4,
+            head_input,
+            logits,
+            total_k,
+        )?;
         let topk_elems = total_k * self.cfg.top_k;
         let num_splits = (256 / self.cfg.top_k).clamp(1, 16);
         let split_ids_ws = self

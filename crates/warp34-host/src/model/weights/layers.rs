@@ -768,6 +768,62 @@ impl LayerResidual {
                 post_norm_eps,
                 ..
             } => {
+                let can_fuse_sandwich = (had_block == 0 || had_block == 64 || norm_had64 == 0)
+                    && ctx.h_dim <= 8192
+                    && ctx.h_dim.is_multiple_of(8);
+                if can_fuse_sandwich {
+                    if let Some(comm) = tp2 {
+                        let ar_out = if preserve_block_out_on_tp2 {
+                            block_out_buf
+                        } else {
+                            0
+                        };
+                        return comm.all_reduce_sandwich_rms_norm_hadamard_f16(
+                            ctx.ex,
+                            block_out_buf,
+                            ar_out,
+                            ctx.residual_buf,
+                            *post_attention_layernorm_ptr,
+                            *pre_feedforward_layernorm_ptr,
+                            norm_out,
+                            norm_had64,
+                            0,
+                            rank as i32,
+                            ctx.num_tokens as i32,
+                            ctx.h_dim as i32,
+                            *post_norm_eps,
+                            ctx.eps,
+                            1.0,
+                            0,
+                            0,
+                        );
+                    }
+                    return check_rc(
+                        // SAFETY: `block_out_buf`, `residual_buf`, `norm_out`, and `norm_had64` each
+                        // hold `num_tokens * h_dim` 16-byte-aligned FP16 elements.
+                        unsafe {
+                            ffi::warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16(
+                                ctx.ex,
+                                block_out_buf as *const c_void,
+                                ctx.residual_buf as *mut c_void,
+                                *post_attention_layernorm_ptr as *const c_void,
+                                *pre_feedforward_layernorm_ptr as *const c_void,
+                                norm_out as *mut c_void,
+                                norm_had64 as *mut c_void,
+                                core::ptr::null_mut(),
+                                core::ptr::null(),
+                                ctx.num_tokens as i32,
+                                ctx.h_dim as i32,
+                                *post_norm_eps,
+                                ctx.eps,
+                                1.0,
+                                0,
+                                0,
+                            )
+                        },
+                        "warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16 (post_attn)",
+                    );
+                }
                 if let Some(comm) = tp2 {
                     comm.all_reduce_chunked_f16(
                         ctx.ex,
@@ -993,6 +1049,68 @@ impl LayerResidual {
                 post_norm_eps,
                 ..
             } => {
+                let can_fuse_sandwich = next_norm_weight != 0
+                    && (next_had_block == 0 || next_had_block == 64 || next_norm_had64 == 0)
+                    && ctx.h_dim <= 8192
+                    && ctx.h_dim.is_multiple_of(8);
+                if can_fuse_sandwich {
+                    let next_bias = if next_norm_gemma_offset {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    let had64_dst = if next_norm_gemma_offset {
+                        next_norm_had64
+                    } else {
+                        0
+                    };
+                    if let Some(comm) = tp2 {
+                        return comm.all_reduce_sandwich_rms_norm_hadamard_f16(
+                            ctx.ex,
+                            mlp_out_buf,
+                            0,
+                            ctx.residual_buf,
+                            *post_feedforward_layernorm_ptr,
+                            next_norm_weight,
+                            next_norm_out,
+                            had64_dst,
+                            tap.dst,
+                            rank as i32,
+                            ctx.num_tokens as i32,
+                            ctx.h_dim as i32,
+                            *post_norm_eps,
+                            ctx.eps,
+                            next_bias,
+                            tap.stride,
+                            tap.offset,
+                        );
+                    }
+                    return check_rc(
+                        // SAFETY: `mlp_out_buf`, `residual_buf`, `next_norm_out`, and `had64_dst`
+                        // hold `num_tokens * h_dim` 16-byte-aligned FP16 elements; `tap.dst` is 0 or valid.
+                        unsafe {
+                            ffi::warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16(
+                                ctx.ex,
+                                mlp_out_buf as *const c_void,
+                                ctx.residual_buf as *mut c_void,
+                                *post_feedforward_layernorm_ptr as *const c_void,
+                                next_norm_weight as *const c_void,
+                                next_norm_out as *mut c_void,
+                                had64_dst as *mut c_void,
+                                tap.dst as *mut c_void,
+                                core::ptr::null(),
+                                ctx.num_tokens as i32,
+                                ctx.h_dim as i32,
+                                *post_norm_eps,
+                                ctx.eps,
+                                next_bias,
+                                tap.stride,
+                                tap.offset,
+                            )
+                        },
+                        "warp34_fused_sandwich_add_rms_norm_tap_hadamard_f16 (post_mlp)",
+                    );
+                }
                 if let Some(comm) = tp2 {
                     comm.all_reduce_chunked_f16(
                         ctx.ex,

@@ -65,7 +65,7 @@ fn find_next_header(text: &str, from: usize) -> Option<(usize, usize, Option<&st
         }
         if rcpt_start < msg_pos
             && rcpt_start >= from + 3
-            && &text[rcpt_start - 3..rcpt_start] == "to="
+            && &bytes[rcpt_start - 3..rcpt_start] == b"to="
         {
             rcpt = Some(&text[rcpt_start..msg_pos]);
             cursor = rcpt_start - 3;
@@ -80,13 +80,14 @@ fn find_next_header(text: &str, from: usize) -> Option<(usize, usize, Option<&st
         // Optional `<|start|>\s*assistant` before horizontal whitespace.
         let mut hdr_start = ws_start;
         if ws_start >= from + "assistant".len()
-            && &text[ws_start - "assistant".len()..ws_start] == "assistant"
+            && &bytes[ws_start - "assistant".len()..ws_start] == b"assistant"
         {
             let mut s_pos = ws_start - "assistant".len();
             while s_pos > from && bytes[s_pos - 1].is_ascii_whitespace() {
                 s_pos -= 1;
             }
-            if s_pos >= from + START_TOK.len() && &text[s_pos - START_TOK.len()..s_pos] == START_TOK
+            if s_pos >= from + START_TOK.len()
+                && &bytes[s_pos - START_TOK.len()..s_pos] == START_TOK.as_bytes()
             {
                 hdr_start = s_pos - START_TOK.len();
             }
@@ -203,7 +204,7 @@ fn find_open_tail_header(s: &str) -> Option<usize> {
         i -= 1;
     }
     // Case A: ends with `to=<rcpt_prefix>` (possibly empty prefix right after `to=`).
-    if i >= 3 && &s[i - 3..i] == "to=" {
+    if i >= 3 && &bytes[i - 3..i] == b"to=" {
         let to_start = i - 3;
         if to_start == 0 {
             return Some(0);
@@ -217,8 +218,8 @@ fn find_open_tail_header(s: &str) -> Option<usize> {
         }
     }
     // Case B: ends with whitespace + `"t"` or `"to"` (or bare `"t"`/`"to"` at index 0).
-    let tail = &s[i..];
-    if matches!(tail, "t" | "to") {
+    let tail = &bytes[i..];
+    if matches!(tail, b"t" | b"to") {
         if i == 0 {
             return Some(0);
         }
@@ -747,5 +748,21 @@ mod tests {
         let (_, turn) = p.finish();
         assert!(turn.tool_calls.is_empty());
         assert_eq!(turn.content.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn multibyte_utf8_near_header_boundaries_never_panics() {
+        let mut p = MuseGlimmerParser::new(true);
+        let full = "to=self<|message|>Let Q ∈ ℝ^{N×d}, K ∈ ℝ^{N×d} — check 🚀中文<|eot|><|start|>assistant to=user<|message|>Q ∈ ℝ^{N×d} → done.";
+        for ch in full.chars() {
+            let mut buf = [0u8; 4];
+            let _ = p.push_str(ch.encode_utf8(&mut buf));
+        }
+        let (_, turn) = p.finish();
+        assert_eq!(
+            turn.reasoning_content.as_deref(),
+            Some("Let Q ∈ ℝ^{N×d}, K ∈ ℝ^{N×d} — check 🚀中文")
+        );
+        assert_eq!(turn.content.as_deref(), Some("Q ∈ ℝ^{N×d} → done."));
     }
 }
