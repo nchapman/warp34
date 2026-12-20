@@ -1577,17 +1577,33 @@ impl NativeProposer {
         let mut batch_confs: Vec<Vec<f32>> = Vec::with_capacity(batch_len);
         let draft_start = Instant::now();
         let propose_res: Result<()> = (|| {
+            let mut deferred_dflash_ingest = false;
             let batched_drafts = if k_cap == 0 {
                 if self.is_dflash() && items.len() >= 2 {
-                    let slots_vec: Vec<usize> = items.iter().map(|(s, _, _, _)| *s).collect();
-                    let ingests_vec: Vec<&[i32]> = items
-                        .iter()
-                        .map(|(_, _, pending, _)| pending.as_slice())
-                        .collect();
-                    if self.try_ingest_dflash_batch_only(engine, &slots_vec, &ingests_vec)? {
+                    let max_slot_rows = self.k + 1;
+                    let total_pending: usize =
+                        items.iter().map(|(_, _, pending, _)| pending.len()).sum();
+                    // Accumulate up to `k + 1` plain-fallback tap rows per slot (capped at the
+                    // 128-row batched ingest scratch limit) so `fc` + per-layer KV projection
+                    // runs once every ~16 steps instead of every step during `k_cap == 0`.
+                    let can_defer = total_pending + items.len() <= 128
+                        && items
+                            .iter()
+                            .all(|(_, _, pending, _)| pending.len() < max_slot_rows);
+                    if can_defer {
+                        deferred_dflash_ingest = true;
                         Some(vec![Vec::new(); items.len()])
                     } else {
-                        None
+                        let slots_vec: Vec<usize> = items.iter().map(|(s, _, _, _)| *s).collect();
+                        let ingests_vec: Vec<&[i32]> = items
+                            .iter()
+                            .map(|(_, _, pending, _)| pending.as_slice())
+                            .collect();
+                        if self.try_ingest_dflash_batch_only(engine, &slots_vec, &ingests_vec)? {
+                            Some(vec![Vec::new(); items.len()])
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1634,7 +1650,9 @@ impl NativeProposer {
                 let mut extras = std::mem::take(slot_extras);
                 let k_budget = extras.len();
                 let mut drafts = if let Some(it) = batched_iter.as_mut() {
-                    pending_ingest.clear();
+                    if !deferred_dflash_ingest {
+                        pending_ingest.clear();
+                    }
                     it.next().unwrap_or_default()
                 } else if k_budget == 0 {
                     if !pending_ingest.is_empty() {
@@ -1882,14 +1900,23 @@ impl NativeProposer {
             for (rank_idx, t) in engine.ranks.iter().enumerate() {
                 let final_h = captured_ptrs[rank_idx];
                 t.device.make_current()?;
-                for (prep, decision) in prepared.iter().zip(&decisions) {
+                for (((_, _, pending_ingest, _), prep), decision) in
+                    items.iter().zip(&prepared).zip(&decisions)
+                {
                     let processed = decision.processed_rows();
+                    let existing_rows = pending_ingest.len();
+                    if existing_rows + processed > self.k + 1 {
+                        return Err(loader_err(
+                            "deferred proposer verify hidden rows exceed slot staging capacity",
+                        ));
+                    }
                     let src = final_h + (prep.row_offset * h_bytes) as u64;
-                    let dst =
-                        self.mtp_batch_slots[prep.slot].captured_verify_hidden[rank_idx].addr();
+                    let dst = self.mtp_batch_slots[prep.slot].captured_verify_hidden[rank_idx]
+                        .addr()
+                        + (existing_rows * h_bytes) as u64;
                     check_rc(
                         // SAFETY: `captured_ptrs` holds all `row_offset <= max_rows` rows,
-                        // and `captured_verify_hidden` holds `(k + 1) * h_bytes >= processed * h_bytes`.
+                        // and `captured_verify_hidden` holds `(k + 1) * h_bytes >= (existing_rows + processed) * h_bytes`.
                         unsafe {
                             ffi::warp34_memcpy_d2d_async(
                                 dst as *mut _,
