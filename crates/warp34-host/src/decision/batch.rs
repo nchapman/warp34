@@ -144,14 +144,7 @@ pub fn parse_decision_images(
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
         crate::vision::validate_image_aspect_ratio(h, w)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
-        expected_tokens += crate::vision::expected_vision_tokens(
-            h,
-            w,
-            vcfg.patch_size,
-            vcfg.spatial_merge_size,
-            min_pixels,
-            max_pixels,
-        );
+        expected_tokens += crate::vision::expected_vision_tokens_with_config(h, w, &key_cfg);
         // Reject over-context requests incrementally, before fetching more images.
         if let Some(limit) = ctx.max_vision_tokens
             && expected_tokens > limit
@@ -167,15 +160,7 @@ pub fn parse_decision_images(
             fetched.push(DecisionIngressImage::Hit(cached));
             continue;
         }
-        let exp_bytes = crate::vision::expected_patch_bytes(
-            h,
-            w,
-            vcfg.patch_size,
-            vcfg.temporal_patch_size,
-            vcfg.spatial_merge_size,
-            min_pixels,
-            max_pixels,
-        );
+        let exp_bytes = crate::vision::expected_patch_bytes_with_config(h, w, &key_cfg);
         miss_bytes.push(exp_bytes);
         fetched.push(DecisionIngressImage::Miss {
             payload,
@@ -204,16 +189,7 @@ pub fn parse_decision_images(
         let guard = guards.next().expect("one pool share per cache miss");
         let (rgb, h, w) = crate::vision::decode_image_payload(payload)
             .map_err(|e| DecisionError::bad_request(format!("images[{idx}]: {e}")))?;
-        let mut prep = crate::vision::preprocess_rgb_image(
-            &rgb,
-            h,
-            w,
-            vcfg.patch_size,
-            vcfg.temporal_patch_size,
-            vcfg.spatial_merge_size,
-            min_pixels,
-            max_pixels,
-        );
+        let mut prep = crate::vision::preprocess_rgb_image_with_config(&rgb, h, w, &key_cfg);
         // Guard against header-sniff vs decode geometry drift (reservation sized in phase 1).
         debug_assert_eq!(crate::vision::vision_patch_bytes(&prep), recorded_bytes);
         let mut warm = prep.clone();
@@ -237,9 +213,13 @@ pub(super) fn build_media_prefix_tokens(
     }
     let mut prefix = Vec::new();
     for &n in counts {
-        prefix.push(mtoks.vision_start_id);
+        if mtoks.vision_start_id >= 0 {
+            prefix.push(mtoks.vision_start_id);
+        }
         prefix.resize(prefix.len() + n, mtoks.image_pad_id);
-        prefix.push(mtoks.vision_end_id);
+        if mtoks.vision_end_id >= 0 {
+            prefix.push(mtoks.vision_end_id);
+        }
     }
     let nl = tokenizer
         .encode("\n", false)
@@ -751,5 +731,56 @@ mod tests {
             parse_decision_images(&body, &profile, &ctx).unwrap().len(),
             5
         );
+    }
+
+    #[test]
+    fn muse_glimmer_decision_media_omits_negative_wrappers_and_uses_glimmer_preprocess() {
+        let profile = crate::decision::DecisionModelProfile::CausalLm { temperature: 1.0 };
+        let mut vcfg: crate::vision::VisionConfig =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        vcfg.is_muse_glimmer = true;
+        vcfg.patch_size = 14;
+        vcfg.temporal_patch_size = 1;
+        vcfg.spatial_merge_size = 2;
+        vcfg.image_token_id = 200_092;
+        vcfg.vision_start_token_id = -1;
+        vcfg.vision_end_token_id = -1;
+        let ctx = DecisionVisionContext {
+            vision_config: Some(vcfg.clone()),
+            has_vision_weights: true,
+            allow_remote_images: false,
+            max_vision_tokens: Some(4096),
+        };
+        let body = serde_json::json!({
+            "images": ["rgb://muse_glimmer_test"]
+        });
+        let imgs = parse_decision_images(&body, &profile, &ctx).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].grid_thw[0], 1);
+
+        let tok = Tokenizer::from_bytes(
+            serde_json::json!({
+                "version": "1.0",
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": { "\n": 10, "<unk>": 0 },
+                    "unk_token": "<unk>"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mtoks = DecisionMediaTokens {
+            vision_start_id: vcfg.vision_start_token_id,
+            image_pad_id: vcfg.image_token_id,
+            vision_end_id: vcfg.vision_end_token_id,
+        };
+        let prefix = build_media_prefix_tokens(&tok, Some((mtoks, &[4]))).unwrap();
+        assert!(
+            prefix.iter().all(|&id| id >= 0),
+            "negative sentinel wrapper IDs must not leak into decision prompts: {prefix:?}"
+        );
+        assert_eq!(prefix, vec![200_092, 200_092, 200_092, 200_092, 10]);
     }
 }

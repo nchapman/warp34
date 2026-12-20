@@ -468,6 +468,47 @@ impl Tp2Collectives {
             "all_reduce_sandwich_rms_norm_hadamard_f16 exceeds max_stage_bytes_per_epoch"
         );
         if self.tp_size == 2 {
+            if !self.p2p_vram
+                && self.dma_pipes.len() == 2
+                && (rank == 0 || rank == 1)
+                && num_elems.saturating_mul(2) >= TP2_DMA_PIPELINE_MIN_BYTES
+            {
+                let pipe = &self.dma_pipes[rank as usize];
+                return check_rc(
+                    // SAFETY: staging capacity is asserted above; `stages[0..2]`, `sigs[0..2]`, and `pipe`
+                    // belong to `self` on device `rank`, and caller guarantees valid device pointers.
+                    unsafe {
+                        ffi::warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_pipelined_f16(
+                            ex,
+                            local_in_ptr as *const c_void,
+                            ar_out_ptr as *mut c_void,
+                            residual_ptr as *mut c_void,
+                            post_weight_ptr as *const c_void,
+                            next_weight_ptr as *const c_void,
+                            out_ptr as *mut c_void,
+                            out_had64_ptr as *mut c_void,
+                            tap_dst_bf16_ptr as *mut c_void,
+                            self.stages[0].dev_ptr(),
+                            self.stages[1].dev_ptr(),
+                            self.sigs[0].dev_ptr(),
+                            self.sigs[1].dev_ptr(),
+                            rank,
+                            num_tokens,
+                            hidden_size,
+                            post_eps,
+                            next_eps,
+                            next_weight_bias,
+                            tap_row_stride,
+                            tap_col_offset,
+                            pipe.stream.handle,
+                            pipe.ev_ready.handle,
+                            pipe.ev_tx_handles.as_ptr(),
+                            8,
+                        )
+                    },
+                    "warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_pipelined_f16",
+                );
+            }
             return check_rc(
                 // SAFETY: staging capacity is asserted above; `stages[0..2]` and `sigs[0..2]` are live
                 // buffers owned by `self`, and caller guarantees valid device pointers for `[num_tokens, hidden_size]`.

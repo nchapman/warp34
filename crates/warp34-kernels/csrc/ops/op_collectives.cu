@@ -2407,6 +2407,165 @@ extern "C" int warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
     return (int)cudaGetLastError();
 }
 
+extern "C" int warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_pipelined_f16(
+    const warp34_exec* ex, const void* local_in, void* ar_out, void* residual,
+    const void* post_weight, const void* next_weight, void* out, void* out_had64,
+    void* tap_dst_bf16, void* stage0, void* stage1, void* sig0, void* sig1,
+    int rank, int num_tokens, int hidden_size, float post_eps, float next_eps,
+    float next_weight_bias, int tap_row_stride, int tap_col_offset,
+    uintptr_t dma_stream, uintptr_t ev_ready, const uintptr_t* ev_tx_done, int max_chunks) {
+    if (ex == nullptr || local_in == nullptr || residual == nullptr ||
+        post_weight == nullptr || next_weight == nullptr ||
+        (out == nullptr && out_had64 == nullptr) ||
+        stage0 == nullptr || stage1 == nullptr || sig0 == nullptr || sig1 == nullptr ||
+        (rank != 0 && rank != 1) || num_tokens < 0 || hidden_size <= 0 ||
+        hidden_size > 8192 || (hidden_size & 7) != 0 ||
+        (int64_t)num_tokens * hidden_size > INT32_MAX) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((((uintptr_t)local_in | (uintptr_t)stage0 | (uintptr_t)stage1 |
+          (uintptr_t)residual | (uintptr_t)post_weight | (uintptr_t)next_weight |
+          (uintptr_t)out | (uintptr_t)out_had64 | (uintptr_t)ar_out) & 15u) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (out_had64 != nullptr && (hidden_size & 63) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (tap_dst_bf16 != nullptr &&
+        (tap_col_offset < 0 || tap_row_stride < hidden_size ||
+         tap_col_offset > tap_row_stride - hidden_size)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (num_tokens == 0) return 0;
+
+    const size_t num_bytes = (size_t)num_tokens * (size_t)hidden_size * sizeof(__half);
+    if (dma_stream == 0 || ev_ready == 0 || ev_tx_done == nullptr ||
+        max_chunks <= 1 || num_bytes < 512 * 1024) {
+        return warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+            ex, local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+            tap_dst_bf16, stage0, stage1, sig0, sig1, rank, num_tokens, hidden_size,
+            post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+
+    int cur_dev = -1;
+    cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) return (int)dev_err;
+    if (cur_dev != rank) {
+        return warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+            ex, local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+            tap_dst_bf16, stage0, stage1, sig0, sig1, rank, num_tokens, hidden_size,
+            post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+
+    bool is_p2p = false;
+    cudaError_t p2p_err = warp34_comm::query_p2p_device_stage(stage0, &is_p2p);
+    if (p2p_err != cudaSuccess) return (int)p2p_err;
+    if (is_p2p) {
+        return warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+            ex, local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+            tap_dst_bf16, stage0, stage1, sig0, sig1, rank, num_tokens, hidden_size,
+            post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+
+    const int cap_blocks = warp34_comm::tp2_pcie_block_cap();
+    int min_chunk_rows = (131072 + hidden_size - 1) / hidden_size;
+    if (min_chunk_rows < cap_blocks) min_chunk_rows = cap_blocks;
+    int k = (max_chunks > 8) ? 8 : max_chunks;
+    while (k > 1 && (num_tokens / k) < min_chunk_rows) {
+        k >>= 1;
+    }
+    if (k <= 1) {
+        return warp34_tp2_all_reduce_sandwich_rms_norm_hadamard_f16(
+            ex, local_in, ar_out, residual, post_weight, next_weight, out, out_had64,
+            tap_dst_bf16, stage0, stage1, sig0, sig1, rank, num_tokens, hidden_size,
+            post_eps, next_eps, next_weight_bias, tap_row_stride, tap_col_offset);
+    }
+
+    const int base_rows = num_tokens / k;
+    cudaStream_t main_s = (cudaStream_t)ex->stream;
+    cudaStream_t dma_s = (cudaStream_t)dma_stream;
+    const __half* in_h = (const __half*)local_in;
+    __half* ar_h = (__half*)ar_out;
+    __half* res_h = (__half*)residual;
+    const __half* pw_h = (const __half*)post_weight;
+    const __half* nw_h = (const __half*)next_weight;
+    __half* out_h = (__half*)out;
+    __half* out_had64_h = (__half*)out_had64;
+    __nv_bfloat16* tap_h = (__nv_bfloat16*)tap_dst_bf16;
+    __half* s0_h = (__half*)stage0;
+    __half* s1_h = (__half*)stage1;
+    __half* my_stage = (rank == 0) ? s0_h : s1_h;
+
+    cudaError_t err = cudaEventRecord((cudaEvent_t)ev_ready, main_s);
+    if (err != cudaSuccess) return (int)err;
+    err = cudaStreamWaitEvent(dma_s, (cudaEvent_t)ev_ready, 0);
+    if (err != cudaSuccess) return (int)err;
+
+    for (int c = 0; c < k; ++c) {
+        const int row_off = c * base_rows;
+        const int chunk_rows = (c == k - 1) ? (num_tokens - row_off) : base_rows;
+        const size_t elem_off = (size_t)row_off * (size_t)hidden_size;
+        const size_t chunk_bytes = (size_t)chunk_rows * (size_t)hidden_size * sizeof(__half);
+        err = cudaMemcpyAsync(
+            my_stage + elem_off,
+            in_h + elem_off,
+            chunk_bytes,
+            cudaMemcpyDefault,
+            dma_s);
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(dma_s);
+            return (int)err;
+        }
+        err = cudaEventRecord((cudaEvent_t)ev_tx_done[c], dma_s);
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(dma_s);
+            return (int)err;
+        }
+    }
+
+    for (int c = 0; c < k; ++c) {
+        const int row_off = c * base_rows;
+        const int chunk_rows = (c == k - 1) ? (num_tokens - row_off) : base_rows;
+        const size_t elem_off = (size_t)row_off * (size_t)hidden_size;
+        err = cudaStreamWaitEvent(main_s, (cudaEvent_t)ev_tx_done[c], 0);
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(dma_s);
+            return (int)err;
+        }
+        const int flags = rank | warp34_comm::kRankForceDmaTxFlag |
+                          ((c + 1 < k) ? warp34_comm::kRankSkipTrailingBarrierFlag : 0);
+        warp34_comm::launch_tp2_all_reduce_sandwich_rms_norm_f16(
+            main_s,
+            cap_blocks,
+            in_h + elem_off,
+            ar_h ? (ar_h + elem_off) : nullptr,
+            res_h + elem_off,
+            pw_h,
+            nw_h,
+            out_h ? (out_h + elem_off) : nullptr,
+            out_had64_h ? (out_had64_h + elem_off) : nullptr,
+            tap_h ? (tap_h + (size_t)row_off * (size_t)tap_row_stride) : nullptr,
+            s0_h + elem_off,
+            s1_h + elem_off,
+            (warp34_comm::Signal*)sig0,
+            (warp34_comm::Signal*)sig1,
+            flags,
+            chunk_rows,
+            hidden_size,
+            post_eps,
+            next_eps,
+            next_weight_bias,
+            tap_row_stride,
+            tap_col_offset);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(dma_s);
+            return (int)err;
+        }
+    }
+    return 0;
+}
+
 extern "C" int warp34_tp2_all_reduce_residual_gemma_rms_norm_hadamard_pipelined_f16(
     const warp34_exec* ex, const void* local_in, void* ar_out, void* residual,
     const void* weight, void* out, void* out_had64, void* tap_dst_bf16,
