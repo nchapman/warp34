@@ -1168,9 +1168,20 @@ impl Qwen3_5ModelRank {
             };
             let allow_h512_norm =
                 tp2.is_none() && layer.residual.single_stream_input_norm_ptr().is_some();
-            let (mut pre_attn_targets, pre_attn_had_block) = layer
-                .block
-                .pre_attn_norm_targets_with_block(s.normed, ex, rows, h, allow_h512_norm);
+            let norm_had_max_h = if layer.residual.is_sandwich_stream() {
+                PRODUCER_FUSED_H64_SANDWICH_MAX_HIDDEN_SIZE
+            } else {
+                PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
+            };
+            let (mut pre_attn_targets, pre_attn_had_block) =
+                layer.block.pre_attn_norm_targets_with_block_max_h(
+                    s.normed,
+                    ex,
+                    rows,
+                    h,
+                    allow_h512_norm,
+                    norm_had_max_h,
+                );
             let prev_attn_mix_tap = if self.hc_tap_next_attn_mix
                 && exec_idx > 0
                 && active_midloop
@@ -1220,14 +1231,16 @@ impl Qwen3_5ModelRank {
                 s,
                 pre_attn_targets,
             )?;
-            let (pre_mlp_targets, pre_mlp_had_block) = layer.ffn.pre_mlp_norm_targets_with_block(
-                s.normed,
-                s.mlp,
-                ex,
-                rows,
-                h,
-                allow_h512_norm,
-            );
+            let (pre_mlp_targets, pre_mlp_had_block) =
+                layer.ffn.pre_mlp_norm_targets_with_block_max_h(
+                    s.normed,
+                    s.mlp,
+                    ex,
+                    rows,
+                    h,
+                    allow_h512_norm,
+                    norm_had_max_h,
+                );
             layer.residual.post_attn_pre_mlp_with_targets_block(
                 &hc_ctx,
                 tp2,
@@ -1281,12 +1294,18 @@ impl Qwen3_5ModelRank {
                         let ([no, nh], hb) = if next.ple.is_some() || next.mhc.is_some() {
                             ([s.normed, 0], 0)
                         } else {
-                            next.block.pre_attn_norm_targets_with_block(
+                            let next_had_max_h = if next.residual.is_sandwich_stream() {
+                                PRODUCER_FUSED_H64_SANDWICH_MAX_HIDDEN_SIZE
+                            } else {
+                                PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
+                            };
+                            next.block.pre_attn_norm_targets_with_block_max_h(
                                 s.normed,
                                 ex,
                                 rows,
                                 h,
                                 allow_h512_norm,
+                                next_had_max_h,
                             )
                         };
                         ([w, no, nh], hb)

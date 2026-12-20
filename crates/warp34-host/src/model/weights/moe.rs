@@ -91,7 +91,29 @@ impl FfnBlockWeights {
         h_dim: usize,
         allow_h512: bool,
     ) -> ([u64; 2], usize) {
-        if h_dim > PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE || !h_dim.is_multiple_of(HADAMARD_BLOCK_64) {
+        self.pre_mlp_norm_targets_with_block_max_h(
+            normed_buf,
+            mlp_out_buf,
+            ex,
+            rows,
+            h_dim,
+            allow_h512,
+            PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pre_mlp_norm_targets_with_block_max_h(
+        &self,
+        normed_buf: u64,
+        mlp_out_buf: u64,
+        ex: &Warp34Exec,
+        rows: usize,
+        h_dim: usize,
+        allow_h512: bool,
+        max_h: usize,
+    ) -> ([u64; 2], usize) {
+        if h_dim > max_h || !h_dim.is_multiple_of(HADAMARD_BLOCK_64) {
             return ([normed_buf, 0], 0);
         }
         match self {
@@ -99,11 +121,13 @@ impl FfnBlockWeights {
                 if gate_up_proj.can_fuse_h64_from_producer() {
                     ([0, normed_buf], HADAMARD_BLOCK_64)
                 } else if allow_h512
+                    && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
                     && h_dim.is_multiple_of(512)
                     && gate_up_proj.can_fuse_h512_from_producer()
                 {
                     ([0, normed_buf], 512)
                 } else if allow_h512
+                    && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
                     && h_dim.is_multiple_of(1024)
                     && gate_up_proj.can_fuse_h1024_from_producer()
                 {
@@ -121,6 +145,7 @@ impl FfnBlockWeights {
                 {
                     HADAMARD_BLOCK_64
                 } else if allow_h512
+                    && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
                     && moe.routed_input_hadamard == 512
                     && h_dim.is_multiple_of(512)
                     && moe
@@ -130,6 +155,7 @@ impl FfnBlockWeights {
                 {
                     512
                 } else if allow_h512
+                    && h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
                     && moe.routed_input_hadamard == 1024
                     && h_dim.is_multiple_of(1024)
                     && moe

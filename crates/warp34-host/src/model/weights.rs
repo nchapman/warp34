@@ -9,6 +9,7 @@ pub use crate::loader::{
 pub const FP16_ELEM_BYTES: usize = 2;
 pub const HADAMARD_WORKSPACE_ALIGN_BYTES: usize = 16;
 pub const PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE: usize = 6144;
+pub const PRODUCER_FUSED_H64_SANDWICH_MAX_HIDDEN_SIZE: usize = 8192;
 pub const MARLIN_TILE_N: usize = 64;
 pub const MARLIN_TILE_K_W4: usize = 128;
 pub const MARLIN_GROUP_BLOCK_K: usize = 16;

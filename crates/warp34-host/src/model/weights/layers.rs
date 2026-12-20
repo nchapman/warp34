@@ -47,6 +47,26 @@ impl FullAttentionLayerWeights {
         h_dim: usize,
         allow_h512: bool,
     ) -> ([u64; 2], usize) {
+        self.pre_attn_norm_targets_with_block_max_h(
+            normed_buf,
+            ex,
+            rows,
+            h_dim,
+            allow_h512,
+            PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE,
+        )
+    }
+
+    #[inline]
+    pub fn pre_attn_norm_targets_with_block_max_h(
+        &self,
+        normed_buf: u64,
+        ex: &Warp34Exec,
+        rows: usize,
+        h_dim: usize,
+        allow_h512: bool,
+        max_h: usize,
+    ) -> ([u64; 2], usize) {
         let gate_matches_h64 = self
             .output_gate_proj
             .as_ref()
@@ -59,7 +79,7 @@ impl FullAttentionLayerWeights {
             .output_gate_proj
             .as_ref()
             .is_none_or(LinearProj::can_fuse_h1024_from_producer);
-        let had_block = if h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
+        let had_block = if h_dim <= max_h
             && h_dim.is_multiple_of(HADAMARD_BLOCK_64)
             && self.qkv_proj.can_fuse_h64_from_producer()
             && gate_matches_h64
@@ -527,6 +547,11 @@ pub enum LayerResidual {
 
 #[cfg(feature = "cuda")]
 impl LayerResidual {
+    #[inline]
+    pub fn is_sandwich_stream(&self) -> bool {
+        matches!(self, Self::SandwichStream { .. })
+    }
+
     pub fn single_stream_input_norm_ptr(&self) -> Option<u64> {
         match self {
             Self::SingleStream {
@@ -1649,10 +1674,29 @@ impl LayerBlockWeights {
         h_dim: usize,
         allow_h512: bool,
     ) -> ([u64; 2], usize) {
+        self.pre_attn_norm_targets_with_block_max_h(
+            normed_buf,
+            ex,
+            rows,
+            h_dim,
+            allow_h512,
+            PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE,
+        )
+    }
+
+    pub fn pre_attn_norm_targets_with_block_max_h(
+        &self,
+        normed_buf: u64,
+        ex: &Warp34Exec,
+        rows: usize,
+        h_dim: usize,
+        allow_h512: bool,
+        max_h: usize,
+    ) -> ([u64; 2], usize) {
         match self {
-            Self::FullAttention(fa) => {
-                fa.pre_attn_norm_targets_with_block(normed_buf, ex, rows, h_dim, allow_h512)
-            }
+            Self::FullAttention(fa) => fa.pre_attn_norm_targets_with_block_max_h(
+                normed_buf, ex, rows, h_dim, allow_h512, max_h,
+            ),
             Self::LinearAttention(gdn) => {
                 let had_block = if h_dim <= PRODUCER_FUSED_H64_MAX_HIDDEN_SIZE
                     && h_dim.is_multiple_of(HADAMARD_BLOCK_64)

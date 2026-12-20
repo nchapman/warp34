@@ -83,6 +83,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "kv_format": "tq4",
         "kv_pages": 4096,
     },
+    "muse-glimmer-30b": {
+        "model": "nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ",
+        "draft_model": "nchapman/Muse-Glimmer-1.5-30B-DFlash2-W4A16-HGPTQ",
+        "modes": ["plain", "dflash2", "dflash2-adaptive"],
+        "tp": 2,
+        "kv_format": "tq4",
+        "kv_pages": 4096,
+    },
     "qwen35-4b": {
         "model": "Qwen/Qwen3.5-4B",
         "draft_model": None,
