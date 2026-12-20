@@ -173,7 +173,7 @@ description = "Run all eight 1-GPU 27B TQ4/TQ4-all 32k-262k needle gates (set CU
 run = "python3 tools/oracle/needle_matrix.py"
 
 [tasks."oracle-dump"]
-description = "Run warp34 dump-diff TP=1 vs TP=2 parity across plain, Vision, MTP, and Qwen4-35B-A3B MoE"
+description = "Run warp34 dump-diff TP=1 vs TP=2 parity across plain, Vision, MTP, Qwen4-35B-A3B MoE, and Muse Glimmer 1.5"
 depends = ["build"]
 run = """
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --compare-tp2
@@ -181,6 +181,8 @@ run = """
 ./target/release/warp34 dump-diff --offline --model Qwen/Qwen3.5-4B --kv-format tq4 --speculative mtp --mtp-k 3 --compare-tp2
 ./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --compare-tp2
 ./target/release/warp34 dump-diff --offline --model nchapman/Qwen4-35B-A3B-W4A16-HGPTQ --kv-format tq4 --kv-pages 64 --speculative mtp --mtp-k 3 --compare-tp2
+./target/release/warp34 dump-diff --offline --model nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ --kv-format fp16 --kv-pages 64 --compare-tp2
+./target/release/warp34 dump-diff --offline --model nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ --kv-format fp16 --kv-pages 64 --image rgb://https://warp34.test/sample.ppm --compare-tp2
 """
 
 [tasks."oracle-greedy"]

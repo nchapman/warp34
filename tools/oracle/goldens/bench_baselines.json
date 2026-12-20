@@ -1457,6 +1457,101 @@
       "profiles": [
         "rtx_3090_ti"
       ]
+    },
+    "muse_glimmer_30b_tp1_dflash2_synth": {
+      "label": "Muse-Glimmer-1.5-30B (W4A16-HGPTQ v2, TP=1, DFlash2 synthetic)",
+      "model": "nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ",
+      "tp": 1,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "dflash2",
+      "draft_model": "nchapman/Muse-Glimmer-1.5-30B-DFlash2-W4A16-HGPTQ",
+      "extra_args": [
+        "--kv-pages",
+        "512"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "1x NVIDIA GeForce RTX 3090 (350W)",
+          "decode_tok_per_s": 480.1,
+          "prefill_tok_per_s": 2396.8,
+          "mean_accepted_drafts": 11.7
+        }
+      },
+      "adaptive_draft": true,
+      "profiles": [
+        "rtx_3090"
+      ],
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 1.0
+      }
+    },
+    "muse_glimmer_30b_tp2_plain": {
+      "label": "Muse-Glimmer-1.5-30B (W4A16-HGPTQ v2, TP=2)",
+      "model": "nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ",
+      "tp": 2,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": null,
+      "extra_args": [
+        "--kv-pages",
+        "512"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W, PCIe x8)",
+          "decode_tok_per_s": 82.1,
+          "prefill_tok_per_s": 1527.4
+        }
+      },
+      "profiles": [
+        "rtx_3090"
+      ]
+    },
+    "muse_glimmer_30b_tp2_dflash2_synth": {
+      "label": "Muse-Glimmer-1.5-30B (W4A16-HGPTQ v2, TP=2, DFlash2 synthetic)",
+      "model": "nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ",
+      "tp": 2,
+      "kv_format": "tq4",
+      "stage": "decode",
+      "prompt_source": "synthetic",
+      "prompt_len": 128,
+      "gen_len": 128,
+      "batch_size": 8,
+      "speculative": "dflash2",
+      "draft_model": "nchapman/Muse-Glimmer-1.5-30B-DFlash2-W4A16-HGPTQ",
+      "extra_args": [
+        "--kv-pages",
+        "512"
+      ],
+      "competitors": {},
+      "hardware": {
+        "rtx_3090": {
+          "gpu_label": "2x NVIDIA GeForce RTX 3090 (350W, PCIe x8)",
+          "decode_tok_per_s": 569.3,
+          "prefill_tok_per_s": 1504.7,
+          "mean_accepted_drafts": 13.11
+        }
+      },
+      "adaptive_draft": true,
+      "profiles": [
+        "rtx_3090"
+      ],
+      "tolerance": {
+        "max_regression_pct": 20.0,
+        "acceptance_tolerance": 1.0
+      }
     }
   }
 }

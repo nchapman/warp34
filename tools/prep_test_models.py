@@ -104,6 +104,16 @@ FULL_SUITE_MODELS: tuple[ModelSpec, ...] = (
         revision="2da8ee5f4fb361dd3acd87ee441289a713dbd85c",
         required_files=("model_index.json", "transformer/config.json", "vae/config.json"),
     ),
+    ModelSpec(
+        repo_id="nchapman/Muse-Glimmer-1.5-30B-W4A16-HGPTQ",
+        revision="d1c3648d3f0e8cf9b124f37c1511ed900377bd76",
+        required_files=("config.json", "model.safetensors.index.json", "tokenizer.json"),
+    ),
+    ModelSpec(
+        repo_id="nchapman/Muse-Glimmer-1.5-30B-DFlash2-W4A16-HGPTQ",
+        revision="5d3903d44e132335de602e53be022ca37e27a3c3",
+        required_files=("config.json", "model.safetensors"),
+    ),
 )
 
 REPO_ORACLE_FIXTURES: tuple[str, ...] = (

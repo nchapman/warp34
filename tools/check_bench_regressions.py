@@ -76,6 +76,9 @@ FULL_SUITE_CASES: tuple[str, ...] = (
     "qwen4_35b_tp1_offload_8g_dflash2",
     "flash_next_tp2_mtp_synth",
     "flash_next_tp2_mtp_synth_fixed",
+    "muse_glimmer_30b_tp1_dflash2_synth",
+    "muse_glimmer_30b_tp2_plain",
+    "muse_glimmer_30b_tp2_dflash2_synth",
 )
 
 
