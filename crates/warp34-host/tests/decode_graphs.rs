@@ -359,13 +359,8 @@ fn batched_spec_verify_graphs_match_eager_uniform_and_nonuniform() {
         }
         assert_eq!(
             engine.captured_batched_spec_verify_graph_shapes(),
-            vec![
-                (2, 6, 3, false),
-                (2, 6, 4, false),
-                (3, 7, 3, false),
-                (8, 24, 3, false),
-            ],
-            "expected batched spec_verify graph shapes captured with MTP attached on tp={tp}"
+            vec![(2, 6, 4, false), (3, 7, 4, false), (8, 24, 4, false)],
+            "expected power-of-two max_q bucketed batched spec_verify graph shapes captured with MTP attached on tp={tp}"
         );
     }
 }
