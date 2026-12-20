@@ -421,14 +421,14 @@ impl SpecVerifyGraphIo {
 }
 
 pub const MAX_BATCHED_SPEC_REQS: usize = 8;
-pub const MAX_BATCHED_SPEC_TOKENS: usize = 64;
+pub const MAX_BATCHED_SPEC_TOKENS: usize = 128;
 const BATCHED_SPEC_META_I32_LEN: usize = 4 * MAX_BATCHED_SPEC_TOKENS
     + MAX_BATCHED_SPEC_REQS * MAX_SPEC_VERIFY_TOKENS
     + 2 * MAX_BATCHED_SPEC_REQS * MAX_SPEC_VERIFY_CHECKPOINTS
     + (MAX_BATCHED_SPEC_REQS + 1)
     + 4 * MAX_BATCHED_SPEC_REQS;
 
-/// Multi-request (`B in 2..=8`, `total_tokens <= 64`) speculative verification CUDA Graph I/O.
+/// Multi-request (`B in 2..=8`, `total_tokens <= 128`) speculative verification CUDA Graph I/O.
 /// Reuses `BatchedDecodeGraphIo::block_tables` so zero extra KV block-table VRAM is needed.
 #[cfg(feature = "cuda")]
 pub struct BatchedSpecVerifyGraphIo {
@@ -1387,28 +1387,32 @@ mod tests {
 
     #[test]
     fn batched_spec_verify_pack_meta_supports_64_tokens_and_rejects_65() {
-        let tokens8 = [10i32; 8];
-        let spec8 = [8i32, 9, 10, 11, 12, 13, 14, 15];
-        let items_64: Vec<EngineBatchSlice<'_>> = (0..8)
+        let tokens16 = [10i32; 16];
+        let spec16 = [
+            8i32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+        ];
+        let items_128: Vec<EngineBatchSlice<'_>> = (0..8)
             .map(|_| {
-                let mut s = slice(&tokens8);
-                s.spec_slots = &spec8;
+                let mut s = slice(&tokens16);
+                s.spec_slots = &spec16;
                 s
             })
             .collect();
-        let meta = BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_64, 8, None, -1)
-            .expect("8 reqs x 8 tokens = 64 should fit MAX_BATCHED_SPEC_TOKENS");
+        let meta = BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_128, 16, None, -1)
+            .expect("8 reqs x 16 tokens = 128 should fit MAX_BATCHED_SPEC_TOKENS");
         assert_eq!(meta.len(), BATCHED_SPEC_META_I32_LEN);
-        assert_eq!(meta[0..MAX_BATCHED_SPEC_TOKENS], [10i32; 64]);
+        assert_eq!(meta[0..MAX_BATCHED_SPEC_TOKENS], [10i32; 128]);
 
-        let tokens9 = [10i32; 9];
-        let spec9 = [8i32, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mut items_65 = items_64;
-        items_65[0].tokens = &tokens9;
-        items_65[0].spec_slots = &spec9;
+        let tokens17 = [10i32; 17];
+        let spec17 = [
+            8i32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ];
+        let mut items_129 = items_128;
+        items_129[0].tokens = &tokens17;
+        items_129[0].spec_slots = &spec17;
         assert!(
-            BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_65, 9, None, -1).is_err(),
-            "65 tokens must be rejected"
+            BatchedSpecVerifyGraphIo::pack_meta_with_lora(&items_129, 16, None, -1).is_err(),
+            "129 tokens must be rejected"
         );
     }
 }

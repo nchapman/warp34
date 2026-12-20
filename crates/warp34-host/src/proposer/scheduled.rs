@@ -1578,7 +1578,20 @@ impl NativeProposer {
         let draft_start = Instant::now();
         let propose_res: Result<()> = (|| {
             let batched_drafts = if k_cap == 0 {
-                None
+                if self.is_dflash() && items.len() >= 2 {
+                    let slots_vec: Vec<usize> = items.iter().map(|(s, _, _, _)| *s).collect();
+                    let ingests_vec: Vec<&[i32]> = items
+                        .iter()
+                        .map(|(_, _, pending, _)| pending.as_slice())
+                        .collect();
+                    if self.try_ingest_dflash_batch_only(engine, &slots_vec, &ingests_vec)? {
+                        Some(vec![Vec::new(); items.len()])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 let slots_vec: Vec<usize> = items.iter().map(|(s, _, _, _)| *s).collect();
                 let ingests_vec: Vec<&[i32]> = items

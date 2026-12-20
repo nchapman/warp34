@@ -3920,38 +3920,71 @@ impl NativeProposer {
         let mut staged_memos: Vec<Option<(usize, usize, usize)>> = vec![None; b_reqs];
         let mut pinned_cursor = 0usize;
 
-        // Enqueue all slot ingests asynchronously on every rank (and stage rank 0 projected ctx D2H).
+        // Enqueue all slot ingests asynchronously on every rank (using a single batched
+        // `fc` + per-layer `kv` GEMM when total rows fit scratch) and stage rank 0 projected
+        // ctx D2H.
+        let h_bytes = engine.cfg.hidden_size * 2;
         let ingest_res: Result<()> = (|| {
             for rank in 0..num_ranks {
                 let t = &engine.ranks[rank];
                 t.device.make_current()?;
-                for (b, (&slot, &toks)) in slots.iter().zip(pending_ingests).enumerate() {
-                    if toks.is_empty() {
-                        continue;
-                    }
-                    let ctx_ptr = {
-                        let Ranks::DFlash(rs) = &mut self.ranks else {
-                            unreachable!()
-                        };
-                        let r = &mut rs[rank];
-                        r.select_batch_slot(slot)?;
-                        r.ingest_no_sync(t, captured_ptrs[rank][b], toks.len())?;
-                        r.last_ctx_ptr()
+                let batch_items: Vec<(usize, u64, usize)> = slots
+                    .iter()
+                    .zip(pending_ingests)
+                    .enumerate()
+                    .map(|(b, (&slot, &toks))| (slot, captured_ptrs[rank][b], toks.len()))
+                    .collect();
+                let batched_ctx = {
+                    let Ranks::DFlash(rs) = &mut self.ranks else {
+                        unreachable!()
                     };
-                    if rank == 0 {
-                        staged_memos[b] = self.stage_dflash_slot_ctx_d2h(
-                            t,
-                            slot,
-                            toks,
-                            ctx_ptr,
-                            &mut pinned_cursor,
-                        )?;
-                    }
-                }
-                let Ranks::DFlash(rs) = &mut self.ranks else {
-                    unreachable!()
+                    rs[rank].ingest_batched_no_sync(t, &batch_items)?
                 };
-                rs[rank].select_batch_slot(prev_active_slot)?;
+                if let Some((ctx_base, row_offsets)) = batched_ctx {
+                    if rank == 0 && ctx_base != 0 {
+                        for (b, (&slot, &toks)) in slots.iter().zip(pending_ingests).enumerate() {
+                            if toks.is_empty() {
+                                continue;
+                            }
+                            let ctx_ptr = ctx_base + (row_offsets[b] * h_bytes) as u64;
+                            staged_memos[b] = self.stage_dflash_slot_ctx_d2h(
+                                t,
+                                slot,
+                                toks,
+                                ctx_ptr,
+                                &mut pinned_cursor,
+                            )?;
+                        }
+                    }
+                } else {
+                    for (b, (&slot, &toks)) in slots.iter().zip(pending_ingests).enumerate() {
+                        if toks.is_empty() {
+                            continue;
+                        }
+                        let ctx_ptr = {
+                            let Ranks::DFlash(rs) = &mut self.ranks else {
+                                unreachable!()
+                            };
+                            let r = &mut rs[rank];
+                            r.select_batch_slot(slot)?;
+                            r.ingest_no_sync(t, captured_ptrs[rank][b], toks.len())?;
+                            r.last_ctx_ptr()
+                        };
+                        if rank == 0 {
+                            staged_memos[b] = self.stage_dflash_slot_ctx_d2h(
+                                t,
+                                slot,
+                                toks,
+                                ctx_ptr,
+                                &mut pinned_cursor,
+                            )?;
+                        }
+                    }
+                    let Ranks::DFlash(rs) = &mut self.ranks else {
+                        unreachable!()
+                    };
+                    rs[rank].select_batch_slot(prev_active_slot)?;
+                }
             }
             Ok(())
         })();
@@ -4057,6 +4090,117 @@ impl NativeProposer {
             d.truncate(kb);
         }
         Ok(Some(drafts))
+    }
+
+    /// Batched DFlash2 tap ingestion without running the drafter forward pass (used when
+    /// `k_cap == 0`, e.g. high-concurrency adaptive plain fallback). Projects all active
+    /// slots' committed taps in a single `fc` + per-layer `kv` GEMM instead of `B` sequential
+    /// single-row `ingest` calls.
+    pub(crate) fn try_ingest_dflash_batch_only(
+        &mut self,
+        engine: &Qwen3_5Engine,
+        slots: &[usize],
+        pending_ingests: &[&[i32]],
+    ) -> Result<bool> {
+        let b_reqs = slots.len();
+        if !matches!(self.ranks, Ranks::DFlash(_))
+            || b_reqs < 2
+            || pending_ingests.len() != b_reqs
+            || slots.iter().any(|&s| s >= self.mtp_batch_slots.len())
+        {
+            return Ok(false);
+        }
+        if pending_ingests.iter().all(|toks| toks.is_empty()) {
+            return Ok(true);
+        }
+        let num_ranks = engine.ranks.len();
+        let prev_active_slot = self.mtp_batch_active_slot;
+        let prev_slot_committed: Vec<usize> = {
+            let Ranks::DFlash(rs) = &self.ranks else {
+                unreachable!()
+            };
+            slots.iter().map(|&s| rs[0].slot_committed(s)).collect()
+        };
+        let captured_ptrs: Vec<Vec<u64>> = (0..num_ranks)
+            .map(|ri| {
+                slots
+                    .iter()
+                    .map(|&s| self.mtp_batch_slots[s].captured_verify_hidden[ri].addr())
+                    .collect()
+            })
+            .collect();
+        let h_bytes = engine.cfg.hidden_size * 2;
+        let mut staged_memos: Vec<Option<(usize, usize, usize)>> = vec![None; b_reqs];
+        let mut pinned_cursor = 0usize;
+        let ingest_res: Result<bool> = (|| {
+            for rank in 0..num_ranks {
+                let t = &engine.ranks[rank];
+                t.device.make_current()?;
+                let batch_items: Vec<(usize, u64, usize)> = slots
+                    .iter()
+                    .zip(pending_ingests)
+                    .enumerate()
+                    .map(|(b, (&slot, &toks))| (slot, captured_ptrs[rank][b], toks.len()))
+                    .collect();
+                let batched_ctx = {
+                    let Ranks::DFlash(rs) = &mut self.ranks else {
+                        unreachable!()
+                    };
+                    rs[rank].ingest_batched_no_sync(t, &batch_items)?
+                };
+                let Some((ctx_base, row_offsets)) = batched_ctx else {
+                    return Ok(false);
+                };
+                if rank == 0 && ctx_base != 0 {
+                    for (b, (&slot, &toks)) in slots.iter().zip(pending_ingests).enumerate() {
+                        if toks.is_empty() {
+                            continue;
+                        }
+                        let ctx_ptr = ctx_base + (row_offsets[b] * h_bytes) as u64;
+                        staged_memos[b] = self.stage_dflash_slot_ctx_d2h(
+                            t,
+                            slot,
+                            toks,
+                            ctx_ptr,
+                            &mut pinned_cursor,
+                        )?;
+                    }
+                }
+            }
+            if staged_memos.iter().any(Option::is_some) {
+                engine.ranks[0].device.make_current()?;
+                engine.ranks[0].stream.synchronize()?;
+            }
+            Ok(true)
+        })();
+        match ingest_res {
+            Ok(true) => {
+                self.finish_batched_mtp_slot_commits(
+                    slots,
+                    pending_ingests,
+                    &staged_memos,
+                    Vec::new(),
+                );
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(e) => {
+                for t in &engine.ranks {
+                    let _ = t.device.make_current();
+                    let _ = t.stream.synchronize();
+                }
+                if let Ranks::DFlash(rs) = &mut self.ranks {
+                    for r in rs.iter_mut() {
+                        for (&slot, &prev_committed) in slots.iter().zip(&prev_slot_committed) {
+                            let _ = r.select_batch_slot(slot);
+                            let _ = r.set_committed(prev_committed);
+                        }
+                        let _ = r.select_batch_slot(prev_active_slot);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn try_ingest_and_propose_mtp_batch(

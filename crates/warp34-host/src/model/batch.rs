@@ -1867,10 +1867,14 @@ impl Qwen3_5Engine {
             DecodeGraphSampleMode::PlainGreedy
         };
         let lora_mode = self.batch_lora_mode(slices.len());
+        // Bucket `max_q` to powers of two (`1, 2, 4, 8, 16`) so adaptive per-request
+        // verification pruning (`choose_batch_verify_lens`) does not thrash
+        // `batched_spec_verify_graphs` across every intermediate `max_q` value.
+        let max_q_bucket = max_q.next_power_of_two().clamp(1, MAX_SPEC_VERIFY_TOKENS);
         let bspec_key = (
             slices.len(),
             total_q,
-            max_q,
+            max_q_bucket,
             long_ctx,
             sample_mode,
             lora_mode,
@@ -1897,7 +1901,7 @@ impl Qwen3_5Engine {
             r.find_batched_spec_verify_graph(
                 slices.len(),
                 total_q,
-                max_q,
+                max_q_bucket,
                 long_ctx,
                 sample_mode,
                 lora_mode,
@@ -1907,7 +1911,7 @@ impl Qwen3_5Engine {
         match self.step_batched_spec_verify_graph(
             slices,
             total_q,
-            max_q,
+            max_q_bucket,
             long_ctx,
             skip_host_greedy,
         ) {

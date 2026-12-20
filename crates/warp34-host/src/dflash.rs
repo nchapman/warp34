@@ -3165,6 +3165,146 @@ impl DFlash2Rank {
         Ok(())
     }
 
+    /// Batched multi-slot tap ingestion: concatenates `items` (`(slot, tap_bf16, rows)`)
+    /// into a single `fc` + `hidden_norm` + per-layer `kv` GEMM and writes each slot's rows
+    /// directly into its own physical KV ring pages. Returns the base device pointer of the
+    /// concatenated projected `ctx` (`[total_rows, H]` BF16) along with each item's row offset
+    /// in `ctx`, or `Ok(None)` when `total_rows` exceeds scratch capacity (`128` rows) so the
+    /// caller can fall back to per-slot `ingest_no_sync`.
+    pub fn ingest_batched_no_sync(
+        &mut self,
+        t: &Qwen3_5ModelRank,
+        items: &[(usize, u64, usize)],
+    ) -> Result<Option<(u64, Vec<usize>)>> {
+        self.validate_target(t)?;
+        let total_rows: usize = items.iter().map(|&(_, _, r)| r).sum();
+        if total_rows == 0 {
+            return Ok(Some((0, vec![0; items.len()])));
+        }
+        // `dflash_scratch_bytes` is sized for 256 rows of `(feature_count + 2) * H`;
+        // `tap_concat` + `had_scratch` uses `2 * feature_count * H`, so `<= 128` rows
+        // always fits comfortably in `self.scratch`.
+        if total_rows > 128.min(self.max_rows) {
+            return Ok(None);
+        }
+        let h = self.cfg.model.hidden_size;
+        let feat_elems = self.cfg.feature_count() * h;
+        let feat_bytes = feat_elems * 2;
+        let kv = self.cfg.model.num_key_value_heads * self.cfg.model.head_dim / self.tp;
+
+        // Validate every slot before mutating any state.
+        let prev_slot = self.active_slot;
+        let mut slot_offsets = Vec::with_capacity(items.len());
+        let mut pos_host = Vec::with_capacity(total_rows);
+        let mut write_slots_host = Vec::with_capacity(total_rows);
+        let mut sliding_slots_host = Vec::with_capacity(total_rows);
+        let mut row_cursor = 0usize;
+        for &(slot, tap_bf16, rows) in items {
+            slot_offsets.push(row_cursor);
+            if rows == 0 {
+                continue;
+            }
+            if slot >= self.active_batch_slots
+                || tap_bf16 == 0
+                || !tap_bf16.is_multiple_of(2)
+                || tap_bf16.checked_add((rows * feat_bytes) as u64).is_none()
+            {
+                self.select_batch_slot(prev_slot)?;
+                return Err(loader_err("invalid batched DFlash ingest"));
+            }
+            self.select_batch_slot(slot)?;
+            let before = self.committed;
+            let after = before
+                .checked_add(rows)
+                .ok_or_else(|| loader_err("DFlash batched ingest committed overflow"))?;
+            if after > self.capacity {
+                self.select_batch_slot(prev_slot)?;
+                return Err(loader_err("DFlash batched ingest exceeds slot capacity"));
+            }
+            for p in before..after {
+                pos_host.push(p as i32);
+                write_slots_host.push(self.active_phys_page(p / 16) * 16 + (p % 16) as i32);
+                if self.sliding_kv.is_some() {
+                    sliding_slots_host
+                        .push(self.active_sliding_phys_page(p / 16) * 16 + (p % 16) as i32);
+                } else {
+                    sliding_slots_host.push(0);
+                }
+            }
+            row_cursor += rows;
+        }
+        self.select_batch_slot(prev_slot)?;
+
+        self.proposal_anchor = None;
+        self.scratch.reset();
+        let tap_concat = self.scratch.alloc_aligned(total_rows * feat_bytes)?;
+        let projected = self.scratch.alloc_aligned(total_rows * h * 2)?;
+        let ctx = self.scratch.alloc_aligned(total_rows * h * 2)?;
+        let had_scratch = self.scratch.alloc_aligned(total_rows * feat_bytes)?;
+        let packed = self.scratch.alloc_aligned(total_rows * 2 * kv * 2)?;
+        let mut meta = Vec::with_capacity(3 * total_rows);
+        meta.extend_from_slice(&pos_host);
+        meta.extend_from_slice(&write_slots_host);
+        meta.extend_from_slice(&sliding_slots_host);
+        let meta_base = self.scratch.upload_slice(&meta, &t.stream)?;
+        let pos_ptr = meta_base;
+        let slots_ptr = (meta_base + (total_rows * 4) as u64) as *const i32;
+        let sliding_ptr = (meta_base + (2 * total_rows * 4) as u64) as *const i32;
+
+        for (&(_, tap_bf16, rows), &row_off) in items.iter().zip(&slot_offsets) {
+            if rows == 0 {
+                continue;
+            }
+            let dst = tap_concat + (row_off * feat_bytes) as u64;
+            check_rc(
+                // SAFETY: tap_bf16 and dst hold `rows * feat_bytes` valid BF16 bytes on t.stream.
+                unsafe {
+                    ffi::warp34_memcpy_d2d_async(
+                        dst as *mut c_void,
+                        tap_bf16 as *const c_void,
+                        rows * feat_bytes,
+                        t.stream.handle,
+                    )
+                },
+                "DFlash batched ingest tap gather",
+            )?;
+        }
+
+        self.fc
+            .run(t, tap_concat, projected, total_rows, had_scratch)?;
+        self.norm(t, projected, 0, self.hidden_norm, ctx, total_rows)?;
+        self.last_ctx_ptr = ctx;
+        for (l, layer) in self.layers.iter().enumerate() {
+            let write_slots = if self.layer_uses_sliding_pool(l) {
+                sliding_ptr
+            } else {
+                slots_ptr
+            };
+            layer.kv.run(t, ctx, packed, total_rows, had_scratch)?;
+            self.rope_kv_write(
+                t,
+                packed,
+                0,
+                pos_ptr,
+                0,
+                layer,
+                self.layer_kv_layout(l),
+                write_slots,
+                total_rows,
+            )?;
+        }
+
+        for &(slot, _, rows) in items {
+            if rows == 0 {
+                continue;
+            }
+            self.slot_committed[slot] += rows;
+        }
+        self.committed = self.slot_committed[self.active_slot];
+        Ok(Some((ctx, slot_offsets)))
+    }
+
+    /// Synchronous wrapper around [`Self::ingest_no_sync`] for single-stream callers.
     /// `tap_bf16` is a live device span [rows, 5*H] of committed target taps in BF16.
     /// No unverified rows may be passed here. This advances committed context.
     pub fn ingest(&mut self, t: &Qwen3_5ModelRank, tap_bf16: u64, rows: usize) -> Result<()> {

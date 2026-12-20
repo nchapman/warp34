@@ -135,8 +135,8 @@ impl AdaptiveBatchSlot {
         }
 
         // Throughput safety override: if speculation is measurably slower than plain decode
-        // and acceptance is very low, drop directly toward 0.
-        if spec_slower_than_plain && self.ema_accept_len < 0.45 && idx > 0 {
+        // (smoothed spec tok/s < 95% of measured plain tok/s), step down toward 0.
+        if spec_slower_than_plain && idx > 0 {
             idx -= 1;
             self.current_steps = self.candidate_steps[idx];
             return;
@@ -240,20 +240,28 @@ impl AdaptiveDraftController {
                 0.0,
             ),
             // B = 5..=8: tighter cap under medium concurrency
-            AdaptiveBatchSlot::new(
-                make_candidates(if kind == SpeculativeKind::DFlash2 {
-                    max_k.min(4)
-                } else {
-                    max_k.min(3)
-                }),
+            {
+                let mut slot = AdaptiveBatchSlot::new(
+                    make_candidates(if kind == SpeculativeKind::DFlash2 {
+                        max_k.min(4)
+                    } else {
+                        max_k.min(3)
+                    }),
+                    if kind == SpeculativeKind::DFlash2 {
+                        max_k.min(4)
+                    } else {
+                        max_k.min(3)
+                    },
+                    0.0,
+                    0.0,
+                );
                 if kind == SpeculativeKind::DFlash2 {
-                    max_k.min(4)
-                } else {
-                    max_k.min(3)
-                },
-                0.0,
-                0.0,
-            ),
+                    // Probing a full parallel DFlash2 batch pass every 16 plain rounds (~0.3s)
+                    // wastes ~15% of throughput; space probes to 64 rounds (~1.1s).
+                    slot.zero_probe_interval = 64;
+                }
+                slot
+            },
             // B >= 9: conservative cap under high concurrency
             AdaptiveBatchSlot::new(make_candidates(max_k.min(2)), max_k.min(2), 0.0, 0.1),
         ];
@@ -305,6 +313,18 @@ impl AdaptiveDraftController {
             return k_cap;
         }
         let slot = &self.slots[Self::bucket_index(batch_size)];
+        // At high concurrency (`B >= 5`), DFlash2 runs a full parallel drafter pass
+        // before verification and can be slower than plain batched decode on low-acceptance
+        // bursts. Run 2 plain calibration rounds after the first 2 speculative rounds so
+        // `verify_ms[batch_size]` captures the true steady-state plain CUDA Graph latency
+        // instead of leaving `spec_slower_than_plain` permanently blind.
+        if self.kind == SpeculativeKind::DFlash2
+            && (5..=MAX_TRACKED_VERIFY_TOKENS).contains(&batch_size)
+            && slot.batch_count >= 2
+            && self.verify_seen[batch_size] < 2
+        {
+            return 0;
+        }
         let budget = slot.draft_budget();
         if budget == 0 {
             return 0;
@@ -629,17 +649,39 @@ impl AdaptiveDraftController {
         } else {
             accepted_per_req.iter().sum::<usize>() as f64 / accepted_per_req.len() as f64
         };
+        let bucket_idx = Self::bucket_index(batch_size);
         let plain_verify = self.verify_ms.get(batch_size).copied().unwrap_or(0.0);
+        let b_clamped = batch_size.clamp(1, MAX_TRACKED_BATCH_SIZE);
+        let ema_draft = self.draft_ms[b_clamped];
+        let ema_verify = self
+            .verify_ms
+            .get(total_verify_tokens)
+            .copied()
+            .unwrap_or(0.0);
         let spec_slower_than_plain = if plain_verify > 0.0 && total_drafted > 0 {
             let plain_tps = batch_size as f64 / plain_verify;
-            let spec_tps =
-                (batch_size as f64 * (1.0 + accepted_avg)) / (draft_ms + verify_ms).max(1e-6);
+            // Prefer smoothed EMAs when available so a single noisy round cannot flip the gate;
+            // fall back to current-round observations while probing out of `k = 0`.
+            let use_ema =
+                self.slots[bucket_idx].current_steps > 0 && ema_draft > 0.0 && ema_verify > 0.0;
+            let eff_accept = if use_ema && self.slots[bucket_idx].ema_accept_len >= 0.0 {
+                (1.0 - ACCEPT_EMA_ALPHA) * self.slots[bucket_idx].ema_accept_len
+                    + ACCEPT_EMA_ALPHA * accepted_avg
+            } else {
+                accepted_avg
+            };
+            let eff_round_ms = if use_ema {
+                ema_draft + ema_verify
+            } else {
+                draft_ms + verify_ms
+            };
+            let spec_tps = (batch_size as f64 * (1.0 + eff_accept)) / eff_round_ms.max(1e-6);
             spec_tps < plain_tps * 0.95
         } else {
             false
         };
 
-        let bucket = &mut self.slots[Self::bucket_index(batch_size)];
+        let bucket = &mut self.slots[bucket_idx];
         bucket.observe(total_drafted, accepted_avg, spec_slower_than_plain);
     }
 
@@ -912,5 +954,48 @@ mod tests {
         // Pruning treats NaN as 0.0 survival, cutting off the suffix cleanly.
         let keep = ctrl.choose_single_verify_len(&bad_row);
         assert!(keep <= 1, "expected NaN suffix pruned, got keep={keep}");
+    }
+
+    #[test]
+    fn dflash2_high_concurrency_calibrates_plain_and_drops_to_zero_when_slower() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 15, false);
+        // First 2 spec rounds run normally at B=8 (acceptance 1.9, round = 30ms draft + 35ms verify).
+        for _ in 0..2 {
+            assert_eq!(ctrl.draft_budget_for_batch(8, 15), 15);
+            ctrl.observe_round(8, 120, 40, 30.0, 35.0, &[2, 2, 2, 2, 2, 2, 2, 1], &[]);
+        }
+        // Next 2 rounds calibrate plain B=8 latency (18ms -> 444 tok/s > 353 tok/s spec).
+        for _ in 0..2 {
+            assert_eq!(ctrl.draft_budget_for_batch(8, 15), 0);
+            ctrl.observe_round(8, 0, 8, 0.0, 18.0, &[0; 8], &[]);
+        }
+        assert!((ctrl.verify_ms[8] - 18.0).abs() < 1e-6);
+
+        // Continued low-acceptance B=8 spec rounds (353 tok/s < 444 tok/s) must step down to 0
+        // even though ema_accept_len (~1.9) is well above 0.45.
+        for _ in 0..8 {
+            let k = ctrl.draft_budget_for_batch(8, 15);
+            if k > 0 {
+                ctrl.observe_round(8, k * 8, 40, 30.0, 35.0, &[2, 2, 2, 2, 2, 2, 2, 1], &[]);
+            }
+        }
+        assert_eq!(ctrl.current_steps_for_batch(8), 0);
+        assert_eq!(ctrl.draft_budget_for_batch(8, 15), 0);
+    }
+
+    #[test]
+    fn dflash2_high_concurrency_stays_enabled_when_faster_than_plain() {
+        let mut ctrl = AdaptiveDraftController::new(true, SpeculativeKind::DFlash2, 15, false);
+        // High-acceptance B=8 workload (6 accepted/req -> 56 tok / 65ms = 861 tok/s >> 444 tok/s).
+        for _ in 0..16 {
+            let k = ctrl.draft_budget_for_batch(8, 15);
+            if k == 0 {
+                ctrl.observe_round(8, 0, 8, 0.0, 18.0, &[0; 8], &[]);
+            } else {
+                ctrl.observe_round(8, k * 8, 64, 30.0, 35.0, &[6; 8], &[]);
+            }
+        }
+        assert!(ctrl.current_steps_for_batch(8) > 0);
+        assert_eq!(ctrl.draft_budget_for_batch(8, 15), 15);
     }
 }
