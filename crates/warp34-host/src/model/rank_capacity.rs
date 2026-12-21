@@ -805,6 +805,9 @@ pub(super) fn has_vision_weights(cfg: &ModelConfig, archive: &SafetensorsArchive
             .is_some()
             || archive
                 .resolve_name("visual.patch_embed.proj.weight")
+                .is_some()
+            || archive
+                .resolve_name("model.vision_tower.patch_embedder.patch_embedding.weight")
                 .is_some())
 }
 

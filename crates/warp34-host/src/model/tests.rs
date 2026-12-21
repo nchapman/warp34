@@ -2719,4 +2719,58 @@ mod serving_capacity_tests {
             "k_hot={k_hot} overcommitted {free}B"
         );
     }
+
+    #[test]
+    fn has_vision_weights_detects_muse_glimmer_vit_tower() {
+        use super::rank_capacity::has_vision_weights;
+        use std::io::Write as _;
+
+        let mut cfg = sample_qwen4_exp_config();
+        cfg.vision_config = Some(serde_json::from_str("{}").unwrap());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "warp34_muse_vision_detect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let write_safetensors = |path: &std::path::Path, tensor_name: &str| {
+            let hdr = format!(
+                r#"{{"{tensor_name}":{{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}}}"#
+            );
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hdr.as_bytes()).unwrap();
+            f.write_all(&[0u8; 4]).unwrap();
+        };
+
+        let muse_dir = tmp_dir.join("muse");
+        std::fs::create_dir_all(&muse_dir).unwrap();
+        write_safetensors(
+            &muse_dir.join("model.safetensors"),
+            "model.vision_tower.patch_embedder.patch_embedding.weight",
+        );
+        let muse_archive = crate::loader::SafetensorsArchive::open(&muse_dir).unwrap();
+        assert!(
+            has_vision_weights(&cfg, &muse_archive),
+            "Muse Glimmer ViT-G/14 vision weights must be detected so rank_capacity reserves lazy vision VRAM"
+        );
+
+        let text_dir = tmp_dir.join("text_only");
+        std::fs::create_dir_all(&text_dir).unwrap();
+        write_safetensors(
+            &text_dir.join("model.safetensors"),
+            "model.embed_tokens.weight",
+        );
+        let text_archive = crate::loader::SafetensorsArchive::open(&text_dir).unwrap();
+        assert!(
+            !has_vision_weights(&cfg, &text_archive),
+            "text-only archive must not report vision weights"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
