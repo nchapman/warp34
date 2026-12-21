@@ -88,10 +88,11 @@ pub const LARGE_MODEL_WEIGHT_THRESHOLD_BYTES: usize = 15 * 1024 * 1024 * 1024;
 #[cfg(any(test, feature = "cuda"))]
 pub(super) const VISION_ENCODER_LAZY_RESERVE_BYTES: usize = 1536 * 1024 * 1024;
 
-/// Dedicated VRAM reserve (`2.0 GiB`) for lazy Muse Glimmer ViT-G/14 vision loading
-/// (~980 MiB raw 50-layer weights + Marlin repack/FP32 activation workspace for multi-image turns).
+/// Dedicated VRAM reserve (`2.25 GiB`) for lazy Muse Glimmer ViT-G/14 vision loading
+/// (~1.05 GiB exact-sized 50-layer weight arena + ~0.55 GiB peak chunked FP32/FP16 activations
+/// for 4096-token / 16M-pixel screenshots + headroom for concurrent DFlash tap growth).
 #[cfg(any(test, feature = "cuda"))]
-pub(super) const MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES: usize = 2048 * 1024 * 1024;
+pub(super) const MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES: usize = 2304 * 1024 * 1024;
 
 /// Lazy `Qwen3VisionEncoder` reserve (`320 MiB`) for single-GPU tiered-MoE checkpoints (`qwen4_exp`),
 /// covering `Qwen3VisionEncoder::try_load` peak arena + repack staging (~262 MiB on HGPTQ, ~294 MiB

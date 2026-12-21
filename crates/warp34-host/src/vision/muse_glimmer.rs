@@ -187,6 +187,72 @@ pub struct MuseGlimmerVisionEncoder {
 }
 
 #[cfg(feature = "cuda")]
+const VISION_LINEAR_CHUNK_ROWS: usize = 2048;
+
+#[cfg(feature = "cuda")]
+fn is_muse_glimmer_vision_tensor(name: &str) -> bool {
+    name.starts_with("model.vision_tower.")
+        || name.starts_with("vision_tower.")
+        || name.starts_with("model.vision_adapter.")
+        || name.starts_with("vision_adapter.")
+        || name.starts_with("model.vision_projection.")
+        || name.starts_with("vision_projection.")
+}
+
+/// Sizes the persistent GPU weight arena from the actual safetensors header bytes of
+/// `model.vision_{tower,adapter,projection}.*` rather than a coarse `bytes_per_elem` guess.
+/// For W4A16-HGPTQ ViT-G/14 (~980 MiB raw), this avoids ~550+ MiB of dead arena over-allocation.
+#[cfg(feature = "cuda")]
+fn estimate_muse_glimmer_vision_arena_bytes(
+    archive: &SafetensorsArchive,
+    cfg: &VisionConfig,
+    text_hidden_size: usize,
+    quant: &QuantScheme,
+) -> usize {
+    let mut tensor_bytes = 0usize;
+    let mut matched = 0usize;
+    for (name, info) in archive.iter_entries() {
+        if !is_muse_glimmer_vision_tensor(name)
+            || name.ends_with(".pos_emb")
+            || name.ends_with(".g_idx")
+            || name.ends_with(".weight_g_idx")
+            || name.ends_with(".weight_shape")
+            || (name.ends_with(".qzeros") && !quant.expects_zero_points())
+        {
+            continue;
+        }
+        // Unquantized / norm / bias tensors are uploaded as FP16 (2 B/elem); packed W4/W8
+        // tensors keep their archive byte size (with minor Marlin tile padding covered below).
+        let raw_bytes = match info.dtype.as_str() {
+            "F16" | "BF16" | "F32" => info.num_elems().saturating_mul(2),
+            _ => usize::try_from(info.len_bytes).unwrap_or(usize::MAX),
+        };
+        let aligned = raw_bytes.saturating_add(255) & !255;
+        tensor_bytes = tensor_bytes.saturating_add(aligned);
+        matched += 1;
+    }
+    if matched > 0 {
+        // 6% slack covers Marlin tile padding + fused QKV/Hadamard repack alignment.
+        return ((tensor_bytes as f64) * 1.06) as usize + 16 * 1024 * 1024;
+    }
+
+    let h = cfg.hidden_size;
+    let interm = cfg.intermediate_size;
+    let out_h = cfg.out_hidden_size;
+    let proj_h = cfg.projector_hidden_size;
+    let patch_dim = cfg.patch_input_dim();
+    let bytes_per_elem: f64 = match quant {
+        QuantScheme::Unquantized => 2.1,
+        _ => 0.62,
+    };
+    let block_elems = 3 * h * h + h * h + 2 * h * interm;
+    let proj_elems = out_h * proj_h + proj_h * proj_h + proj_h * text_hidden_size;
+    (((cfg.depth * block_elems + proj_elems) as f64) * bytes_per_elem) as usize
+        + patch_dim * h * 2
+        + 32 * 1024 * 1024
+}
+
+#[cfg(feature = "cuda")]
 impl MuseGlimmerVisionEncoder {
     /// Attempts to load `model.vision_tower.*`, `model.vision_adapter.*`, and
     /// `model.vision_projection.*` from `archive`. Returns `Ok(None)` if the checkpoint
@@ -211,15 +277,8 @@ impl MuseGlimmerVisionEncoder {
         let proj_h = cfg.projector_hidden_size;
         let patch_dim = cfg.patch_input_dim();
 
-        let bytes_per_elem: f64 = match quant {
-            QuantScheme::Unquantized => 2.1,
-            _ => 0.85,
-        };
-        let block_elems = 3 * h * h + h * h + 2 * h * interm;
-        let proj_elems = out_h * proj_h + proj_h * proj_h + proj_h * text_hidden_size;
-        let est_bytes = (((cfg.depth * block_elems + proj_elems) as f64) * bytes_per_elem) as usize
-            + patch_dim * h * 2
-            + 64 * 1024 * 1024;
+        let est_bytes =
+            estimate_muse_glimmer_vision_arena_bytes(archive, cfg, text_hidden_size, quant);
         let mut arena = DeviceArena::new(device_id, est_bytes)?;
         let mut staging: Option<DeviceBuffer> = None;
 
@@ -538,12 +597,17 @@ impl MuseGlimmerVisionEncoder {
             (Vec::new(), pos_wh)
         };
 
-        // Workspace buffers on GPU 0.
+        // Workspace buffers on GPU 0. Chunk token-wise projections over VISION_LINEAR_CHUNK_ROWS
+        // so high-resolution screenshots (up to 4096 merged tokens / 16384 patches) never allocate
+        // ~1.3 GiB of simultaneous scratch + MLP + dead permute buffers.
+        let chunk_rows = total_patches.clamp(1, VISION_LINEAR_CHUNK_ROWS);
+        let merged_chunk_rows = total_merged.clamp(1, VISION_LINEAR_CHUNK_ROWS);
         let max_proj_width = [h, 3 * h, interm, out_h, proj_h, text_h]
             .into_iter()
             .max()
             .unwrap();
-        let proj_scratch_bytes = projection_scratch_bytes(total_patches, max_proj_width)?;
+        let proj_scratch_bytes =
+            projection_scratch_bytes(chunk_rows.max(merged_chunk_rows), max_proj_width)?;
         let fa2_lse_bytes = total_patches * num_heads * std::mem::size_of::<f32>();
         let scratch_bytes = proj_scratch_bytes.max(fa2_lse_bytes).max(64 * 1024);
         let scratch = DeviceBuffer::alloc(self.device_id, scratch_bytes)?;
@@ -586,22 +650,22 @@ impl MuseGlimmerVisionEncoder {
         // Keep the 50-layer ViT-G/14 residual stream in FP32 so deep-layer residual
         // accumulation (layer 49 reaches ~2e5 before ln_post) never overflows FP16.
         let mut hidden_a_f32 = DeviceBuffer::alloc(self.device_id, hidden_f32_bytes)?;
-        let mut hidden_b_f32 = DeviceBuffer::alloc(self.device_id, hidden_f32_bytes)?;
         let norm_buf = DeviceBuffer::alloc(self.device_id, hidden_f16_bytes)?;
-        let qkv_buf = DeviceBuffer::alloc(self.device_id, total_patches * 3 * h * 2)?;
-        let attn_out = DeviceBuffer::alloc(self.device_id, hidden_f16_bytes)?;
-        let mlp_buf = DeviceBuffer::alloc(self.device_id, total_patches * interm * 2)?;
 
-        // 1. Patch embed + bilinear pos_emb + ln_pre -> FP32 residual stream
-        self.patch_embed.forward(
-            &ex,
-            cublas,
-            self.marlin_ws.addr(),
-            self.marlin_ws_ints,
-            patches_d.addr(),
-            norm_buf.addr(),
-            total_patches,
-        )?;
+        // 1. Patch embed (chunked) + bilinear pos_emb + ln_pre -> FP32 residual stream
+        let patch_dim = self.cfg.patch_input_dim();
+        for start in (0..total_patches).step_by(chunk_rows) {
+            let rows = (total_patches - start).min(chunk_rows);
+            self.patch_embed.forward(
+                &ex,
+                cublas,
+                self.marlin_ws.addr(),
+                self.marlin_ws_ints,
+                patches_d.addr() + (start * patch_dim * 2) as u64,
+                norm_buf.addr() + (start * h * 2) as u64,
+                rows,
+            )?;
+        }
         check_rc(
             // SAFETY: norm_buf and pos_d hold [total_patches, h] FP16.
             unsafe {
@@ -649,9 +713,14 @@ impl MuseGlimmerVisionEncoder {
             },
             "muse_glimmer vision init f32 residual",
         )?;
+        // patches_d and pos_d are dead after step 1; free before allocating permute/block buffers.
+        drop(patches_d);
+        drop(pos_d);
 
-        // 2. Permute into sparse window order (once before all blocks)
-        if let Some(ref win_d) = win_ord_d {
+        // 2. Permute into sparse window order (once before all blocks), then free hidden_b_f32
+        // so it does not stay resident alongside qkv_buf/attn_out/mlp_buf during the 50 blocks.
+        if let Some(win_d) = win_ord_d {
+            let mut hidden_b_f32 = DeviceBuffer::alloc(self.device_id, hidden_f32_bytes)?;
             check_rc(
                 // SAFETY: win_d maps 0..total_patches -> 0..total_patches; hidden_a/b_f32 are [total_patches, h] FP32.
                 unsafe {
@@ -667,7 +736,13 @@ impl MuseGlimmerVisionEncoder {
                 "muse_glimmer vision sparse permute",
             )?;
             std::mem::swap(&mut hidden_a_f32, &mut hidden_b_f32);
+            drop(hidden_b_f32);
+            drop(win_d);
         }
+
+        let qkv_buf = DeviceBuffer::alloc(self.device_id, total_patches * 3 * h * 2)?;
+        let attn_out = DeviceBuffer::alloc(self.device_id, hidden_f16_bytes)?;
+        let mlp_buf = DeviceBuffer::alloc(self.device_id, chunk_rows * interm * 2)?;
 
         let num_global_segs = (global_cu.len() - 1) as i32;
         let num_sparse_segs = sparse_cu.len().saturating_sub(1) as i32;
@@ -685,7 +760,7 @@ impl MuseGlimmerVisionEncoder {
                 _ => (global_cu_d.ptr as *const i32, num_global_segs),
             };
 
-            // norm1 (FP32 -> FP16) -> qkv -> 2D RoPE + FA2 -> proj + FP32 residual
+            // norm1 (FP32 -> FP16) -> chunked qkv -> 2D RoPE + FA2 -> chunked proj + FP32 residual
             check_rc(
                 // SAFETY: norm1 weights/biases are [h] FP16; hidden_a_f32 is FP32, norm_buf is FP16.
                 unsafe {
@@ -702,18 +777,22 @@ impl MuseGlimmerVisionEncoder {
                 },
                 "muse_glimmer vision norm1",
             )?;
-            let deferred_qkv_bias = forward_bias_maybe_defer(
-                &blk.qkv_proj,
-                &ex,
-                cublas,
-                self.marlin_ws.addr(),
-                self.marlin_ws_ints,
-                norm_buf.addr(),
-                blk.qkv_bias,
-                qkv_buf.addr(),
-                total_patches,
-                true,
-            )?;
+            let mut deferred_qkv_bias = std::ptr::null();
+            for start in (0..total_patches).step_by(chunk_rows) {
+                let rows = (total_patches - start).min(chunk_rows);
+                deferred_qkv_bias = forward_bias_maybe_defer(
+                    &blk.qkv_proj,
+                    &ex,
+                    cublas,
+                    self.marlin_ws.addr(),
+                    self.marlin_ws_ints,
+                    norm_buf.addr() + (start * h * 2) as u64,
+                    blk.qkv_bias,
+                    qkv_buf.addr() + (start * 3 * h * 2) as u64,
+                    rows,
+                    true,
+                )?;
+            }
             check_rc(
                 // SAFETY: qkv_buf is [total_patches, 3*h] FP16; attn_out is [total_patches, h] FP16; cu_ptr has num_segs+1 entries.
                 unsafe {
@@ -733,15 +812,18 @@ impl MuseGlimmerVisionEncoder {
                 },
                 "muse_glimmer vision attn",
             )?;
-            blk.attn_proj.forward(
-                &ex,
-                cublas,
-                self.marlin_ws.addr(),
-                self.marlin_ws_ints,
-                attn_out.addr(),
-                norm_buf.addr(),
-                total_patches,
-            )?;
+            for start in (0..total_patches).step_by(chunk_rows) {
+                let rows = (total_patches - start).min(chunk_rows);
+                blk.attn_proj.forward(
+                    &ex,
+                    cublas,
+                    self.marlin_ws.addr(),
+                    self.marlin_ws_ints,
+                    attn_out.addr() + (start * h * 2) as u64,
+                    norm_buf.addr() + (start * h * 2) as u64,
+                    rows,
+                )?;
+            }
             check_rc(
                 // SAFETY: norm_buf is [total_patches, h] FP16; hidden_a_f32 is [total_patches, h] FP32.
                 unsafe {
@@ -759,100 +841,114 @@ impl MuseGlimmerVisionEncoder {
                 "muse_glimmer vision attn residual",
             )?;
 
-            // norm2 (FP32 -> FP16) -> fc1 + exact GELU -> fc2 + FP32 residual
-            check_rc(
-                // SAFETY: norm2 weights/biases are [h] FP16; hidden_a_f32 is FP32, norm_buf is FP16.
-                unsafe {
-                    ffi::warp34_vision_layernorm_f32_to_f16(
-                        &ex,
-                        hidden_a_f32.ptr as *const f32,
-                        blk.norm2_weight as *const c_void,
-                        blk.norm2_bias as *const c_void,
-                        norm_buf.ptr,
-                        total_patches as i32,
-                        h as i32,
-                        ln_eps,
-                    )
-                },
-                "muse_glimmer vision norm2",
-            )?;
-            let deferred_fc1_bias = forward_bias_maybe_defer(
-                &blk.mlp_fc1,
-                &ex,
-                cublas,
-                self.marlin_ws.addr(),
-                self.marlin_ws_ints,
-                norm_buf.addr(),
-                blk.mlp_fc1_bias,
-                mlp_buf.addr(),
-                total_patches,
-                true,
-            )?;
-            check_rc(
-                // SAFETY: mlp_buf is [total_patches, interm] FP16.
-                unsafe {
-                    ffi::warp34_vision_bias_gelu_f16(
-                        &ex,
-                        mlp_buf.ptr as *const c_void,
-                        deferred_fc1_bias,
-                        mlp_buf.ptr,
-                        total_patches as i32,
-                        interm as i32,
-                        0, // exact erf GELU
-                    )
-                },
-                "muse_glimmer vision mlp gelu",
-            )?;
-            // Final block's mlp.fc2 output reaches ~2e5 (> FP16 max 65504) before ln_post.
-            // Pre-scale its input by an exact power-of-2 (1/32) and unscale by 32 in the
-            // FP32 residual add so the FP16 GEMM never overflows and mantissa bits are preserved.
-            let fc2_unscale = if layer_idx + 1 == num_blocks {
+            // Chunked token-wise MLP: norm2 (FP32 -> FP16) -> fc1 + exact GELU -> fc2 + FP32 residual
+            for start in (0..total_patches).step_by(chunk_rows) {
+                let rows = (total_patches - start).min(chunk_rows);
+                // SAFETY: start * h + rows * h <= total_patches * h, within hidden_a_f32.
+                let h_f32_ptr = unsafe { (hidden_a_f32.ptr as *mut f32).add(start * h) };
                 check_rc(
-                    // SAFETY: mlp_buf has total_patches * interm FP16 elements.
+                    // SAFETY: norm2 weights/biases are [h] FP16; h_f32_ptr is [rows, h] FP32, norm_buf is [>=rows, h] FP16.
                     unsafe {
-                        ffi::warp34_vision_scale_f16(
+                        ffi::warp34_vision_layernorm_f32_to_f16(
                             &ex,
-                            mlp_buf.ptr as *const c_void,
-                            mlp_buf.ptr,
-                            total_patches * interm,
-                            1.0 / 32.0,
+                            h_f32_ptr as *const f32,
+                            blk.norm2_weight as *const c_void,
+                            blk.norm2_bias as *const c_void,
+                            norm_buf.ptr,
+                            rows as i32,
+                            h as i32,
+                            ln_eps,
                         )
                     },
-                    "muse_glimmer vision final fc2 prescale",
+                    "muse_glimmer vision norm2",
                 )?;
-                32.0f32
-            } else {
-                1.0f32
-            };
-            blk.mlp_fc2.forward(
-                &ex,
-                cublas,
-                self.marlin_ws.addr(),
-                self.marlin_ws_ints,
-                mlp_buf.addr(),
-                norm_buf.addr(),
-                total_patches,
-            )?;
-            check_rc(
-                // SAFETY: norm_buf is [total_patches, h] FP16; hidden_a_f32 is [total_patches, h] FP32.
-                unsafe {
-                    ffi::warp34_vision_scale_bias_add_f16_to_f32(
-                        &ex,
-                        norm_buf.ptr as *const c_void,
-                        blk.mlp_fc2_bias as *const c_void,
-                        hidden_a_f32.ptr as *const f32,
-                        hidden_a_f32.ptr as *mut f32,
-                        total_patches as i32,
-                        h as i32,
-                        fc2_unscale,
-                    )
-                },
-                "muse_glimmer vision mlp residual",
-            )?;
+                let deferred_fc1_bias = forward_bias_maybe_defer(
+                    &blk.mlp_fc1,
+                    &ex,
+                    cublas,
+                    self.marlin_ws.addr(),
+                    self.marlin_ws_ints,
+                    norm_buf.addr(),
+                    blk.mlp_fc1_bias,
+                    mlp_buf.addr(),
+                    rows,
+                    true,
+                )?;
+                check_rc(
+                    // SAFETY: mlp_buf is [>=rows, interm] FP16.
+                    unsafe {
+                        ffi::warp34_vision_bias_gelu_f16(
+                            &ex,
+                            mlp_buf.ptr as *const c_void,
+                            deferred_fc1_bias,
+                            mlp_buf.ptr,
+                            rows as i32,
+                            interm as i32,
+                            0, // exact erf GELU
+                        )
+                    },
+                    "muse_glimmer vision mlp gelu",
+                )?;
+                // Final block's mlp.fc2 output reaches ~2e5 (> FP16 max 65504) before ln_post.
+                // Pre-scale its input by an exact power-of-2 (1/32) and unscale by 32 in the
+                // FP32 residual add so the FP16 GEMM never overflows and mantissa bits are preserved.
+                let fc2_unscale = if layer_idx + 1 == num_blocks {
+                    check_rc(
+                        // SAFETY: mlp_buf has >= rows * interm FP16 elements.
+                        unsafe {
+                            ffi::warp34_vision_scale_f16(
+                                &ex,
+                                mlp_buf.ptr as *const c_void,
+                                mlp_buf.ptr,
+                                rows * interm,
+                                1.0 / 32.0,
+                            )
+                        },
+                        "muse_glimmer vision final fc2 prescale",
+                    )?;
+                    32.0f32
+                } else {
+                    1.0f32
+                };
+                blk.mlp_fc2.forward(
+                    &ex,
+                    cublas,
+                    self.marlin_ws.addr(),
+                    self.marlin_ws_ints,
+                    mlp_buf.addr(),
+                    norm_buf.addr(),
+                    rows,
+                )?;
+                check_rc(
+                    // SAFETY: norm_buf is [>=rows, h] FP16; h_f32_ptr is [rows, h] FP32.
+                    unsafe {
+                        ffi::warp34_vision_scale_bias_add_f16_to_f32(
+                            &ex,
+                            norm_buf.ptr as *const c_void,
+                            blk.mlp_fc2_bias as *const c_void,
+                            h_f32_ptr as *const f32,
+                            h_f32_ptr,
+                            rows as i32,
+                            h as i32,
+                            fc2_unscale,
+                        )
+                    },
+                    "muse_glimmer vision mlp residual",
+                )?;
+            }
         }
 
+        // Release block-loop buffers before inverse permute / adapter / projection.
+        drop(qkv_buf);
+        drop(attn_out);
+        drop(mlp_buf);
+        drop(pos_wh_d);
+        drop(global_cu_d);
+        drop(sparse_cu_d);
+
         // 4. Inverse permute (FP32) + ln_post (FP32 -> FP16)
-        if let Some(ref inv_d) = inv_ord_d {
+        if let Some(inv_d) = inv_ord_d {
+            let mut hidden_b_f32 = DeviceBuffer::alloc(self.device_id, hidden_f32_bytes)?;
             check_rc(
                 // SAFETY: inv_d maps 0..total_patches -> 0..total_patches; hidden_a/b_f32 are [total_patches, h] FP32.
                 unsafe {
@@ -868,6 +964,8 @@ impl MuseGlimmerVisionEncoder {
                 "muse_glimmer vision inverse permute",
             )?;
             std::mem::swap(&mut hidden_a_f32, &mut hidden_b_f32);
+            drop(hidden_b_f32);
+            drop(inv_d);
         }
         check_rc(
             // SAFETY: ln_post weights/biases are [h] FP16; hidden_a_f32 is FP32, norm_buf is FP16.
@@ -885,6 +983,7 @@ impl MuseGlimmerVisionEncoder {
             },
             "muse_glimmer vision ln_post",
         )?;
+        drop(hidden_a_f32);
 
         // 5. Pixel-shuffle 2x2 downsample: [total_patches, h] -> [total_merged, h * merge_sq = out_h]
         let merged_buf = DeviceBuffer::alloc(self.device_id, total_merged * out_h * 2)?;
@@ -903,85 +1002,93 @@ impl MuseGlimmerVisionEncoder {
             },
             "muse_glimmer vision pixel_shuffle",
         )?;
+        drop(norm_buf);
+        drop(shuffle_d);
 
-        // 6. vision_adapter: gelu(fc2(gelu(fc1(merged))))
-        let adapter_a = DeviceBuffer::alloc(self.device_id, total_merged * proj_h * 2)?;
-        let adapter_b = DeviceBuffer::alloc(self.device_id, total_merged * proj_h * 2)?;
-        self.adapter_fc1.forward(
-            &ex,
-            cublas,
-            self.marlin_ws.addr(),
-            self.marlin_ws_ints,
-            merged_buf.addr(),
-            adapter_a.addr(),
-            total_merged,
-        )?;
-        check_rc(
-            // SAFETY: adapter_a is [total_merged, proj_h] FP16.
-            unsafe {
-                ffi::warp34_vision_bias_gelu_f16(
-                    &ex,
-                    adapter_a.ptr as *const c_void,
-                    std::ptr::null(),
-                    adapter_a.ptr,
-                    total_merged as i32,
-                    proj_h as i32,
-                    0,
-                )
-            },
-            "muse_glimmer vision adapter fc1 gelu",
-        )?;
-        self.adapter_fc2.forward(
-            &ex,
-            cublas,
-            self.marlin_ws.addr(),
-            self.marlin_ws_ints,
-            adapter_a.addr(),
-            adapter_b.addr(),
-            total_merged,
-        )?;
-        check_rc(
-            // SAFETY: adapter_b is [total_merged, proj_h] FP16.
-            unsafe {
-                ffi::warp34_vision_bias_gelu_f16(
-                    &ex,
-                    adapter_b.ptr as *const c_void,
-                    std::ptr::null(),
-                    adapter_b.ptr,
-                    total_merged as i32,
-                    proj_h as i32,
-                    0,
-                )
-            },
-            "muse_glimmer vision adapter fc2 gelu",
-        )?;
-
-        // 7. vision_projection + weightless perception_emb_norm
+        // 6-7. Chunked vision_adapter + vision_projection + weightless perception_emb_norm
+        let adapter_a = DeviceBuffer::alloc(self.device_id, merged_chunk_rows * proj_h * 2)?;
+        let adapter_b = DeviceBuffer::alloc(self.device_id, merged_chunk_rows * proj_h * 2)?;
         let out_buf = DeviceBuffer::alloc(self.device_id, total_merged * text_h * 2)?;
-        self.vision_projection.forward(
-            &ex,
-            cublas,
-            self.marlin_ws.addr(),
-            self.marlin_ws_ints,
-            adapter_b.addr(),
-            out_buf.addr(),
-            total_merged,
-        )?;
-        check_rc(
-            // SAFETY: out_buf is [total_merged, text_h] FP16.
-            unsafe {
-                ffi::warp34_rms_norm_weightless_f16(
-                    &ex,
-                    out_buf.ptr as *const c_void,
-                    out_buf.ptr,
-                    std::ptr::null(),
-                    total_merged as i32,
-                    text_h as i32,
-                    self.text_rms_norm_eps,
-                )
-            },
-            "muse_glimmer perception_emb_norm",
-        )?;
+        for start in (0..total_merged).step_by(merged_chunk_rows) {
+            let rows = (total_merged - start).min(merged_chunk_rows);
+            self.adapter_fc1.forward(
+                &ex,
+                cublas,
+                self.marlin_ws.addr(),
+                self.marlin_ws_ints,
+                merged_buf.addr() + (start * out_h * 2) as u64,
+                adapter_a.addr(),
+                rows,
+            )?;
+            check_rc(
+                // SAFETY: adapter_a is [>=rows, proj_h] FP16.
+                unsafe {
+                    ffi::warp34_vision_bias_gelu_f16(
+                        &ex,
+                        adapter_a.ptr as *const c_void,
+                        std::ptr::null(),
+                        adapter_a.ptr,
+                        rows as i32,
+                        proj_h as i32,
+                        0,
+                    )
+                },
+                "muse_glimmer vision adapter fc1 gelu",
+            )?;
+            self.adapter_fc2.forward(
+                &ex,
+                cublas,
+                self.marlin_ws.addr(),
+                self.marlin_ws_ints,
+                adapter_a.addr(),
+                adapter_b.addr(),
+                rows,
+            )?;
+            check_rc(
+                // SAFETY: adapter_b is [>=rows, proj_h] FP16.
+                unsafe {
+                    ffi::warp34_vision_bias_gelu_f16(
+                        &ex,
+                        adapter_b.ptr as *const c_void,
+                        std::ptr::null(),
+                        adapter_b.ptr,
+                        rows as i32,
+                        proj_h as i32,
+                        0,
+                    )
+                },
+                "muse_glimmer vision adapter fc2 gelu",
+            )?;
+            let out_chunk_addr = out_buf.addr() + (start * text_h * 2) as u64;
+            let out_chunk_ptr = out_chunk_addr as *mut c_void;
+            self.vision_projection.forward(
+                &ex,
+                cublas,
+                self.marlin_ws.addr(),
+                self.marlin_ws_ints,
+                adapter_b.addr(),
+                out_chunk_addr,
+                rows,
+            )?;
+            check_rc(
+                // SAFETY: out_chunk_ptr is [rows, text_h] FP16 within out_buf.
+                unsafe {
+                    ffi::warp34_rms_norm_weightless_f16(
+                        &ex,
+                        out_chunk_ptr as *const c_void,
+                        out_chunk_ptr,
+                        std::ptr::null(),
+                        rows as i32,
+                        text_h as i32,
+                        self.text_rms_norm_eps,
+                    )
+                },
+                "muse_glimmer perception_emb_norm",
+            )?;
+        }
+        drop(adapter_a);
+        drop(adapter_b);
+        drop(merged_buf);
 
         stream.synchronize()?;
         Ok(out_buf)
