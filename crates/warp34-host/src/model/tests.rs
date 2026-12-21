@@ -2722,11 +2722,20 @@ mod serving_capacity_tests {
 
     #[test]
     fn has_vision_weights_detects_muse_glimmer_vit_tower() {
-        use super::rank_capacity::has_vision_weights;
+        use super::rank_capacity::{
+            MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES, has_vision_weights, vision_lazy_reserve_bytes,
+        };
         use std::io::Write as _;
 
         let mut cfg = sample_qwen4_exp_config();
+        cfg.model_type = "muse_glimmer".to_string();
+        cfg.num_experts = 0;
         cfg.vision_config = Some(serde_json::from_str("{}").unwrap());
+        assert_eq!(
+            vision_lazy_reserve_bytes(&cfg, 1),
+            MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES,
+            "Muse Glimmer must reserve 2.0 GiB for ViT-G/14 weights + multi-image activation scratch"
+        );
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "warp34_muse_vision_detect_{}_{}",
@@ -2737,14 +2746,15 @@ mod serving_capacity_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
-        let write_safetensors = |path: &std::path::Path, tensor_name: &str| {
+        let write_safetensors = |path: &std::path::Path, tensor_name: &str, bytes: usize| {
             let hdr = format!(
-                r#"{{"{tensor_name}":{{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}}}"#
+                r#"{{"{tensor_name}":{{"dtype":"F16","shape":[{}],"data_offsets":[0,{bytes}]}}}}"#,
+                bytes / 2
             );
             let mut f = std::fs::File::create(path).unwrap();
             f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
             f.write_all(hdr.as_bytes()).unwrap();
-            f.write_all(&[0u8; 4]).unwrap();
+            f.write_all(&vec![0u8; bytes]).unwrap();
         };
 
         let muse_dir = tmp_dir.join("muse");
@@ -2752,6 +2762,7 @@ mod serving_capacity_tests {
         write_safetensors(
             &muse_dir.join("model.safetensors"),
             "model.vision_tower.patch_embedder.patch_embedding.weight",
+            4 * 1024 * 1024,
         );
         let muse_archive = crate::loader::SafetensorsArchive::open(&muse_dir).unwrap();
         assert!(
@@ -2764,11 +2775,17 @@ mod serving_capacity_tests {
         write_safetensors(
             &text_dir.join("model.safetensors"),
             "model.embed_tokens.weight",
+            4,
         );
         let text_archive = crate::loader::SafetensorsArchive::open(&text_dir).unwrap();
         assert!(
             !has_vision_weights(&cfg, &text_archive),
             "text-only archive must not report vision weights"
+        );
+        assert_eq!(
+            Qwen3_5ModelRank::estimate_weight_arena_bytes(&cfg, &muse_archive, 1, None),
+            Qwen3_5ModelRank::estimate_weight_arena_bytes(&cfg, &text_archive, 1, None),
+            "estimate_weight_arena_bytes must skip model.vision_tower.* so vision weights are not double-counted"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

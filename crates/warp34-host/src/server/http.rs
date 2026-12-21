@@ -1481,6 +1481,10 @@ fn prepare(
             template_kwargs.insert("reasoning_effort".into(), Value::String(effort.clone()));
         } else if !thinking && s.worker.chat_template.is_qwen4() {
             template_kwargs.insert("reasoning_effort".into(), Value::String("off".into()));
+        } else if !thinking && s.worker.model_family == crate::loader::ModelFamily::MuseGlimmer {
+            // Muse Glimmer's template only accepts low/medium/high/xhigh and defaults to xhigh
+            // when omitted; pin to the minimum supported effort when thinking is disabled.
+            template_kwargs.insert("reasoning_effort".into(), Value::String("low".into()));
         } else {
             template_kwargs.remove("reasoning_effort");
         }
@@ -1496,7 +1500,7 @@ fn prepare(
             .filter(|v| !v.is_null() && !tools_disabled);
         let msg_cnt = messages.len();
         let tool_cnt = active_tools.and_then(Value::as_array).map_or(0, Vec::len);
-        let rendered = if s.worker.vision_preprocessor.is_muse_glimmer && !images.is_empty() {
+        let mut rendered = if s.worker.vision_preprocessor.is_muse_glimmer && !images.is_empty() {
             // Muse Glimmer's chat_template escapes `<|` in string content, so pass structured
             // content parts (`image_url` stripped of payload) to emit unescaped `<|patch|>`
             // placeholders, which are expanded to per-image merged token counts after tokenization.
@@ -1509,7 +1513,21 @@ fn prepare(
                 .chat_template
                 .render(&messages, active_tools, true, &template_kwargs)?
         };
-        let effective_thinking = thinking && !rendered.trim_end().ends_with("</think>");
+        if s.worker.model_family == crate::loader::ModelFamily::MuseGlimmer
+            && !thinking
+            && rendered.trim_end().ends_with("<|start|>assistant")
+        {
+            // Muse Glimmer's generation prompt ends at `<|start|>assistant` and ignores
+            // `enable_thinking: false`; open the `user` answer channel directly so no-thinking
+            // requests and byte-0 grammars (e.g. `root ::= [ABCDEFGH]`) skip `to=self`.
+            rendered.push_str(" to=user<|message|>");
+        }
+        let effective_thinking = if s.worker.model_family == crate::loader::ModelFamily::MuseGlimmer
+        {
+            thinking && !rendered.trim_end().ends_with("to=user<|message|>")
+        } else {
+            thinking && !rendered.trim_end().ends_with("</think>")
+        };
         (
             rendered,
             images,
@@ -2280,10 +2298,60 @@ async fn generate(
 const CONTEXT_ASSESS_CLOUD_THRESHOLD: f64 = 0.65;
 
 /// Close an open `<think>` tag at the tail of a rendered assistant generation prompt
-/// (e.g. `<|im_start|>assistant\n<think>\n`) by appending `\n</think>\n\n` so the very next
-/// token is the `LOCAL`/`CLOUD` answer — preserving 100% of the warm conversation radix KV
-/// prefix without mutating the leading `reasoning_effort` system turn.
-fn append_think_close_suffix(prompt: &mut Vec<i32>, tokenizer: &tokenizers::Tokenizer) {
+/// (e.g. `<|im_start|>assistant\n<think>\n`) by appending `\n</think>\n\n` — or, for
+/// Muse Glimmer (`<|start|>assistant`), open the user answer channel (` to=user<|message|>`) —
+/// so the very next token is the `LOCAL`/`CLOUD` answer while preserving 100% of the warm
+/// conversation radix KV prefix without mutating the leading `reasoning_effort` system turn.
+fn append_think_close_suffix(
+    prompt: &mut Vec<i32>,
+    tokenizer: &tokenizers::Tokenizer,
+    model_family: crate::loader::ModelFamily,
+) {
+    if model_family == crate::loader::ModelFamily::MuseGlimmer {
+        let Some(start_tok) = tokenizer.token_to_id("<|start|>").map(|id| id as i32) else {
+            return;
+        };
+        let Some(msg_tok) = tokenizer.token_to_id("<|message|>").map(|id| id as i32) else {
+            return;
+        };
+        let tail_start = prompt.len().saturating_sub(16);
+        let tail = &prompt[tail_start..];
+        let last_start = tail.iter().rposition(|&t| t == start_tok);
+        let last_msg = tail.iter().rposition(|&t| t == msg_tok);
+        match (last_start, last_msg) {
+            (Some(s), Some(m)) if m > s => {
+                // If the trailing header opened `to=self<|message|>`, close it and open `to=user`.
+                let eom_tok = tokenizer.token_to_id("<|eom|>").map(|id| id as i32);
+                let header_text = tokenizer
+                    .decode(
+                        &tail[s + 1..m]
+                            .iter()
+                            .map(|&id| id as u32)
+                            .collect::<Vec<_>>(),
+                        false,
+                    )
+                    .unwrap_or_default();
+                if header_text.contains("to=self") {
+                    if let Some(eom) = eom_tok {
+                        prompt.push(eom);
+                    }
+                    prompt.push(start_tok);
+                    if let Ok(enc) = tokenizer.encode("assistant to=user", false) {
+                        prompt.extend(enc.get_ids().iter().map(|&id| id as i32));
+                    }
+                    prompt.push(msg_tok);
+                }
+            }
+            (Some(_), None) | (Some(_), Some(_)) => {
+                if let Ok(enc) = tokenizer.encode(" to=user", false) {
+                    prompt.extend(enc.get_ids().iter().map(|&id| id as i32));
+                }
+                prompt.push(msg_tok);
+            }
+            _ => {}
+        }
+        return;
+    }
     let Some(think_start) = tokenizer.token_to_id("<think>").map(|id| id as i32) else {
         return;
     };
@@ -2445,7 +2513,11 @@ async fn run_context_assessment(
                 .tokenizer
                 .as_ref()
                 .ok_or_else(|| PrepareError::BadRequest("tokenizer unavailable".to_string()))?;
-            append_think_close_suffix(&mut prepared.prompt, tokenizer);
+            append_think_close_suffix(
+                &mut prepared.prompt,
+                tokenizer,
+                prep_state.worker.model_family,
+            );
             let (candidate_ids, local_count) = resolve_local_cloud_candidate_tokens(tokenizer)
                 .map_err(PrepareError::BadRequest)?;
             Ok((prepared, candidate_ids, local_count))
@@ -4940,19 +5012,51 @@ mod tests {
 
         // Open `<think>` at tail gets closed without touching earlier prefix tokens.
         let mut prompt = vec![1, 2, 3, 10, 12];
-        super::append_think_close_suffix(&mut prompt, &tok);
+        super::append_think_close_suffix(&mut prompt, &tok, crate::loader::ModelFamily::Qwen3_5);
         assert_eq!(&prompt[..5], &[1, 2, 3, 10, 12]);
         assert!(prompt[5..].contains(&11));
 
         // Already closed `<think>...</think>` is a no-op.
         let mut closed = vec![1, 2, 10, 12, 11, 13];
         let orig = closed.clone();
-        super::append_think_close_suffix(&mut closed, &tok);
+        super::append_think_close_suffix(&mut closed, &tok, crate::loader::ModelFamily::Qwen3_5);
         assert_eq!(closed, orig);
 
         // Candidate token resolution produces disjoint LOCAL and CLOUD groups.
         let (ids, local_count) = super::resolve_local_cloud_candidate_tokens(&tok).unwrap();
         assert_eq!(local_count, 2);
         assert_eq!(ids, vec![14, 15, 16, 17]);
+
+        // Muse Glimmer `<|start|>assistant` tail opens ` to=user<|message|>` without mutating prefix.
+        let mut mv = HashMap::new();
+        mv.insert("<|start|>".to_string(), 20u32);
+        mv.insert("<|message|>".to_string(), 21u32);
+        mv.insert("assistant".to_string(), 22u32);
+        mv.insert("to=user".to_string(), 23u32);
+        mv.insert("<unk>".to_string(), 0u32);
+        let m_tok = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(mv.into_iter().collect())
+                .unk_token("<unk>".to_string())
+                .build()
+                .unwrap(),
+        );
+        let mut m_prompt = vec![1, 2, 20, 22];
+        super::append_think_close_suffix(
+            &mut m_prompt,
+            &m_tok,
+            crate::loader::ModelFamily::MuseGlimmer,
+        );
+        assert_eq!(&m_prompt[..4], &[1, 2, 20, 22]);
+        assert_eq!(m_prompt.last().copied(), Some(21));
+
+        // Already in `to=user<|message|>` is a no-op.
+        let m_closed_orig = m_prompt.clone();
+        super::append_think_close_suffix(
+            &mut m_prompt,
+            &m_tok,
+            crate::loader::ModelFamily::MuseGlimmer,
+        );
+        assert_eq!(m_prompt, m_closed_orig);
     }
 }

@@ -88,6 +88,11 @@ pub const LARGE_MODEL_WEIGHT_THRESHOLD_BYTES: usize = 15 * 1024 * 1024 * 1024;
 #[cfg(any(test, feature = "cuda"))]
 pub(super) const VISION_ENCODER_LAZY_RESERVE_BYTES: usize = 1536 * 1024 * 1024;
 
+/// Dedicated VRAM reserve (`2.0 GiB`) for lazy Muse Glimmer ViT-G/14 vision loading
+/// (~980 MiB raw 50-layer weights + Marlin repack/FP32 activation workspace for multi-image turns).
+#[cfg(any(test, feature = "cuda"))]
+pub(super) const MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES: usize = 2048 * 1024 * 1024;
+
 /// Lazy `Qwen3VisionEncoder` reserve (`320 MiB`) for single-GPU tiered-MoE checkpoints (`qwen4_exp`),
 /// covering `Qwen3VisionEncoder::try_load` peak arena + repack staging (~262 MiB on HGPTQ, ~294 MiB
 /// raw+slack) plus ViT activation workspace while preserving `hot_per_layer = 128` and 131K TQ4
@@ -104,7 +109,9 @@ pub(super) const TIERED_MOE_TP1_LONGCTX_HEADROOM_BYTES: usize = 200 * 1024 * 102
 #[cfg(any(test, feature = "cuda"))]
 #[inline]
 pub(super) fn vision_lazy_reserve_bytes(cfg: &ModelConfig, tp_size: usize) -> usize {
-    if cfg.uses_tiered_moe() && tp_size == 1 {
+    if cfg.is_muse_glimmer() {
+        MUSE_GLIMMER_VISION_LAZY_RESERVE_BYTES
+    } else if cfg.uses_tiered_moe() && tp_size == 1 {
         TIERED_MOE_VISION_LAZY_RESERVE_BYTES
     } else {
         VISION_ENCODER_LAZY_RESERVE_BYTES

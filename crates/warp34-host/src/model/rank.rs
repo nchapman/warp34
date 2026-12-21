@@ -707,6 +707,12 @@ impl Qwen3_5ModelRank {
         for (name, info) in archive.iter_entries() {
             if name.starts_with("visual.")
                 || name.contains(".visual.")
+                || name.starts_with("vision_tower.")
+                || name.contains(".vision_tower.")
+                || name.starts_with("vision_adapter.")
+                || name.contains(".vision_adapter.")
+                || name.starts_with("vision_projection.")
+                || name.contains(".vision_projection.")
                 || name.starts_with("mtp.")
                 || name.contains(".mtp.")
                 || name.contains("embed_tokens.")
